@@ -24,6 +24,10 @@ export interface LogicMcpServerConfig {
   mcpAppHtml?: string;
   /** Optional pre-seeded documents when running statelessly via CLI/in-memory. */
   initialDocuments?: readonly LogicDocument[];
+  /** Persist authoring changes as drafts through versioned storage. HTTP always enables this. */
+  draftOnly?: boolean;
+  /** Project sensitive response data before sending it to clients. HTTP always enables this. */
+  redactNetworkResponses?: boolean;
 }
 
 export interface OAuthMetadataConfig {

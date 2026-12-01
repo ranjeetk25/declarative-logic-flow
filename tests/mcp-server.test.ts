@@ -269,11 +269,212 @@ function parseToolJsonText(rpcResponse: Record<string, unknown>): {
 }
 
 describe("MCP server, HTTP transport, OAuth discovery, and stdio", () => {
+  test("HTTP requires credentials and a flow capability by default", async () => {
+    const catalog = buildTestCatalog();
+    const unconfigured = createLogicMcpHttpHandler({ catalog });
+    expect(
+      (await unconfigured(new Request("http://localhost/api/flows"))).status,
+    ).toBe(401);
+
+    const handler = createLogicMcpHttpHandler({
+      catalog,
+      verifyBearerToken: async () => ({ subject: "test", permissions: [] }),
+    });
+    const headers = { authorization: "Bearer test" };
+    expect(
+      (await handler(new Request("http://localhost/api/flows", { headers })))
+        .status,
+    ).toBe(403);
+    expect(
+      (await handler(new Request("http://localhost/agent-prompt.md"))).status,
+    ).toBe(401);
+    expect(
+      hasLogicMcpWritePermission({ subject: "test", permissions: ["write"] }),
+    ).toBe(false);
+  });
+
+  test("HTTP accepts configured browser origins and enforces a body budget", async () => {
+    const origin = "https://studio.example.test";
+    const handler = createLogicMcpHttpHandler({
+      catalog: buildTestCatalog(),
+      allowUnauthenticated: true,
+      allowedOrigins: [origin],
+      maxRequestBytes: 32,
+    });
+    const preflight = await handler(
+      new Request("http://localhost/api/validate", {
+        method: "OPTIONS",
+        headers: { origin },
+      }),
+    );
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers.get("access-control-allow-origin")).toBe(origin);
+    const unrelatedOrigin = await handler(
+      new Request("http://localhost/api/flows", {
+        headers: { origin: "https://unrelated.example.test" },
+      }),
+    );
+    expect(unrelatedOrigin.status).toBe(403);
+
+    for (const path of ["/mcp", "/api/validate"]) {
+      const res = await handler(
+        new Request(`http://localhost${path}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            description: "An ordinary length test value.",
+          }),
+        }),
+      );
+      expect(res.status).toBe(413);
+    }
+  });
+
+  test("bulk diagnostics validates case budgets before generating cases", async () => {
+    const catalog = buildTestCatalog();
+    const operations = createLogicMcpOperations(
+      { catalog },
+      new MemoryStorageAdapter([buildCounsellingReminderDoc()]),
+    );
+    await expect(
+      operations.generateAndRunBulkTests({
+        flowId: "counselling-reminder",
+        cartesianLimit: 1_001,
+      }),
+    ).rejects.toThrow("Bulk test counts must be between 1 and 1000.");
+  });
+
+  test("network documents, previews and conformance reports omit stored fixture values", async () => {
+    const document = buildCounsellingReminderDoc();
+    const marker = "synthetic-fixture-probe";
+    const baseCatalog = buildTestCatalog();
+    const factId = "req.fixtureProbe";
+    const catalog = {
+      ...baseCatalog,
+      facts: {
+        ...baseCatalog.facts,
+        [factId]: {
+          id: factId,
+          namespace: "req" as const,
+          label: "Fixture probe",
+          valueType: "enum" as const,
+          sensitivity: "secret" as const,
+          allowedValues: [{ value: marker, label: "Probe value" }],
+        },
+      },
+    };
+    const logic = {
+      ...document.logic,
+      initialState: "fixture_probe",
+      variables: {
+        ...document.logic.variables,
+        req: [...document.logic.variables.req, factId],
+      },
+      states: {
+        ...document.logic.states,
+        fixture_probe: {
+          kind: "branch" as const,
+          rules: [
+            {
+              id: "probe_set",
+              when: { op: "isSet" as const, fact: factId },
+              target: document.logic.initialState,
+            },
+          ],
+          defaultTarget: document.logic.initialState,
+        },
+      },
+    };
+    const vector = document.contract.conformanceVectors[0];
+    if (!vector) throw new Error("Missing test fixture.");
+    const seeded: LogicDocument = {
+      ...document,
+      logic,
+      contract: {
+        ...document.contract,
+        logicHash: computeLogicHash(logic),
+        conformanceVectors: [
+          {
+            ...vector,
+            snapshot: {
+              ...vector.snapshot,
+              req: { ...vector.snapshot.req, [factId]: marker },
+            },
+            expected: { ...vector.expected, outcome: { fixtureProbe: marker } },
+          },
+        ],
+      },
+    };
+    const handler = createLogicMcpHttpHandler({
+      catalog,
+      allowUnauthenticated: true,
+      initialDocuments: [seeded],
+    });
+    for (const path of ["/api/flows/counselling-reminder", "/api/evaluate"]) {
+      const res = await handler(
+        new Request(
+          `http://localhost${path}`,
+          path === "/api/evaluate"
+            ? {
+                method: "POST",
+                body: JSON.stringify({
+                  flowId: seeded.id,
+                  snapshot: { req: { [factId]: marker } },
+                }),
+              }
+            : undefined,
+        ),
+      );
+      expect(res.status).toBe(200);
+      const result = await res.json();
+      expect(JSON.stringify(result)).not.toContain(marker);
+      expect(result.document.contract.conformanceVectors).toEqual([]);
+      expect(
+        decodeFlowHashUrl(result.shareUrl).contract.conformanceVectors,
+      ).toEqual([]);
+    }
+    for (const uri of [
+      `logic-flow://flows/${seeded.id}`,
+      LOGIC_FLOW_APP_RESOURCE_URI,
+      "logic-flow://fact-catalog",
+    ]) {
+      const res = await postMcpRpc(handler, {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "resources/read",
+        params: { uri },
+      });
+      expect(res.json.result).toBeDefined();
+      expect(JSON.stringify(res.json.result)).not.toContain(marker);
+    }
+    const bulk = await postMcpRpc(handler, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "generate_and_run_bulk_tests",
+        arguments: { flowId: seeded.id },
+      },
+    });
+    const { payload } = parseToolJsonText(bulk.json);
+    expect(payload.conformance).toMatchObject({ ok: false, checkedCount: 1 });
+    expect(JSON.stringify(payload)).not.toContain(marker);
+    const local = createLogicMcpOperations(
+      { catalog },
+      new MemoryStorageAdapter([seeded]),
+    );
+    expect(
+      (await local.getFlow({ flowId: seeded.id })).document.contract
+        .conformanceVectors,
+    ).toHaveLength(1);
+  });
+
   test("MCP JSON-RPC end-to-end: initialize, tools/list, tools/call, and MCP App resources", async () => {
     const catalog = buildTestCatalog();
     const initialDoc = buildCounsellingReminderDoc();
     const handler = createLogicMcpHttpHandler({
       name: "test-logic-mcp",
+      allowUnauthenticated: true,
       version: "1.2.3",
       catalog,
       initialDocuments: [initialDoc],
@@ -678,7 +879,7 @@ describe("MCP server, HTTP transport, OAuth discovery, and stdio", () => {
       (extractPayload.parent as LogicDocument).logic.states.slot_window_matrix,
     ).toBeUndefined();
 
-    // Extracted parent still evaluates identically via storage subflow resolution!
+    // Preview the drafts together without activating either flow.
     const dryExtractedParent = await postMcpRpc(handler, {
       jsonrpc: "2.0",
       id: 14,
@@ -686,7 +887,8 @@ describe("MCP server, HTTP transport, OAuth discovery, and stdio", () => {
       params: {
         name: "dry_run_flow",
         arguments: {
-          flowId: "counselling-reminder",
+          document: extractPayload.parent,
+          subflows: { "slot-window-child": extractPayload.child },
           snapshot: {
             db: {
               "db.qualifier.counsellingTier": "T1",
@@ -729,7 +931,7 @@ describe("MCP server, HTTP transport, OAuth discovery, and stdio", () => {
     expect(canvasResource?.mimeType).toBe("text/html;profile=mcp-app");
     expect(
       resources.some((r) => r.uri === "logic-flow://flows/slot-window-child"),
-    ).toBe(true);
+    ).toBe(false);
 
     const readCanvasRes = await postMcpRpc(handler, {
       jsonrpc: "2.0",
@@ -764,7 +966,7 @@ describe("MCP server, HTTP transport, OAuth discovery, and stdio", () => {
       jsonrpc: "2.0",
       id: 18,
       method: "resources/read",
-      params: { uri: "logic-flow://flows/slot-window-child" },
+      params: { uri: "logic-flow://flows/counselling-reminder" },
     });
     const flowContents = (
       readFlowRes.json.result as {
@@ -773,7 +975,7 @@ describe("MCP server, HTTP transport, OAuth discovery, and stdio", () => {
     ).contents;
     expect(flowContents[0]?.mimeType).toBe("application/json");
     expect(JSON.parse(flowContents[0]?.text ?? "{}").id).toBe(
-      "slot-window-child",
+      "counselling-reminder",
     );
   });
 
@@ -851,9 +1053,11 @@ describe("MCP server, HTTP transport, OAuth discovery, and stdio", () => {
       "https://auth.example.test/oauth/register",
     );
 
-    // 3. Public discovery endpoints (/llms.txt, /agent-prompt.md, /openapi.json)
+    // 3. Catalog-bearing discovery requires read access.
     const llmsRes = await handler(
-      new Request("https://api.example.test/logic/llms.txt"),
+      new Request("https://api.example.test/logic/llms.txt", {
+        headers: { authorization: "Bearer reader-token" },
+      }),
     );
     expect(llmsRes.status).toBe(200);
     expect(llmsRes.headers.get("content-type")).toContain("text/plain");
@@ -862,7 +1066,9 @@ describe("MCP server, HTTP transport, OAuth discovery, and stdio", () => {
     expect(llmsText).not.toContain("secret_profile_table");
 
     const promptRes = await handler(
-      new Request("https://api.example.test/logic/agent-prompt.md"),
+      new Request("https://api.example.test/logic/agent-prompt.md", {
+        headers: { authorization: "Bearer reader-token" },
+      }),
     );
     expect(promptRes.status).toBe(200);
     expect(promptRes.headers.get("content-type")).toContain("text/markdown");
@@ -1024,7 +1230,8 @@ describe("MCP server, HTTP transport, OAuth discovery, and stdio", () => {
     );
     expect(writerSaveRest.status).toBe(200);
     const savedJson = (await writerSaveRest.json()) as Record<string, unknown>;
-    expect(savedJson.version).toBe(2);
+    expect(savedJson.version).toBe(1);
+    expect(savedJson.draftHash).toEqual(expect.any(String));
 
     const getRest = await handler(
       new Request(
@@ -1039,8 +1246,21 @@ describe("MCP server, HTTP transport, OAuth discovery, and stdio", () => {
       version: number;
       document: LogicDocument;
     };
-    expect(gotJson.version).toBe(2);
-    expect(gotJson.document.name).toBe("Updated via REST");
+    expect(gotJson.version).toBe(1);
+    expect(gotJson.document.name).toBe(initialDoc.name);
+
+    const draftRest = await handler(
+      new Request(
+        "https://api.example.test/logic/api/flows/counselling-reminder?version=draft",
+        { headers: { authorization: "Bearer writer-token" } },
+      ),
+    );
+    expect(draftRest.status).toBe(200);
+    expect(await draftRest.json()).toMatchObject({
+      baseVersion: 1,
+      draftHash: savedJson.draftHash,
+      document: { name: "Updated via REST" },
+    });
 
     // 7. Unknown flow returns 404 on REST
     const missingFlowRest = await handler(
@@ -1058,7 +1278,7 @@ describe("MCP server, HTTP transport, OAuth discovery, and stdio", () => {
     expect(hasLogicMcpWritePermission(undefined)).toBe(true);
     expect(
       hasLogicMcpWritePermission({ subject: "a", permissions: ["*"] }),
-    ).toBe(true);
+    ).toBe(false);
     expect(
       hasLogicMcpWritePermission({
         subject: "a",
@@ -1076,7 +1296,7 @@ describe("MCP server, HTTP transport, OAuth discovery, and stdio", () => {
         subject: "a",
         permissions: ["write"],
       }),
-    ).toBe(true);
+    ).toBe(false);
     expect(
       hasLogicMcpWritePermission({
         subject: "a",
@@ -1180,10 +1400,12 @@ describe("MCP server, HTTP transport, OAuth discovery, and stdio", () => {
     // Stateful MCP HTTP session lifecycle
     const statefulHandler = createLogicMcpHttpHandler({
       catalog,
+      allowUnauthenticated: true,
       enableStatefulSessions: true,
+      maxSessions: 1,
     });
 
-    const initStateful = await postMcpRpc(statefulHandler, {
+    const initialize = {
       jsonrpc: "2.0",
       id: 1,
       method: "initialize",
@@ -1192,10 +1414,14 @@ describe("MCP server, HTTP transport, OAuth discovery, and stdio", () => {
         capabilities: {},
         clientInfo: { name: "stateful-client", version: "1.0.0" },
       },
-    });
+    };
+    const initStateful = await postMcpRpc(statefulHandler, initialize);
     expect(initStateful.status).toBe(200);
     const sessionId = initStateful.headers.get("mcp-session-id");
     expect(sessionId).toBeTruthy();
+    expect(
+      (await postMcpRpc(statefulHandler, { ...initialize, id: 2 })).status,
+    ).toBe(503);
 
     const listWithSession = await postMcpRpc(
       statefulHandler,
@@ -1327,7 +1553,7 @@ describe("MCP server, HTTP transport, OAuth discovery, and stdio", () => {
           : { subject: "writer", permissions: ["logic_flow_write"] },
     });
 
-    // 1. save_flow bumps version 1 -> 2, list_flows & get_flow fetch v1 vs v2 with custom studioBaseUrl
+    // 1. save_flow starts a draft and leaves version 1 accessible.
     const saveRes = await postMcpRpc(
       handler,
       {
@@ -1344,7 +1570,8 @@ describe("MCP server, HTTP transport, OAuth discovery, and stdio", () => {
       { headers: { authorization: "Bearer wr" } },
     );
     const { payload: savePayload } = parseToolJsonText(saveRes.json);
-    expect(savePayload.version).toBe(2);
+    expect(savePayload.version).toBe(1);
+    expect(savePayload.draftHash).toEqual(expect.any(String));
 
     const listRes = await postMcpRpc(
       handler,
@@ -1559,6 +1786,7 @@ describe("MCP server, HTTP transport, OAuth discovery, and stdio", () => {
     const doc = buildCounsellingReminderDoc();
     const handler = createLogicMcpHttpHandler({
       catalog,
+      allowUnauthenticated: true,
       initialDocuments: [doc],
     });
 
@@ -1813,7 +2041,10 @@ describe("MCP server, HTTP transport, OAuth discovery, and stdio", () => {
     }
 
     // Reject __proto__ / constructor in subflows map via MCP tool calls & direct ops
-    const handler = createLogicMcpHttpHandler({ catalog });
+    const handler = createLogicMcpHttpHandler({
+      catalog,
+      allowUnauthenticated: true,
+    });
     const doc = buildCounsellingReminderDoc();
     const poisonedSubflows = JSON.parse(
       `{"__proto__": ${JSON.stringify(doc)}}`,
@@ -1938,6 +2169,7 @@ describe("MCP server, HTTP transport, OAuth discovery, and stdio", () => {
     const catalog = buildTestCatalog();
     const handler = createLogicMcpHttpHandler({
       catalog,
+      allowUnauthenticated: true,
       initialDocuments: [docWithScriptTag],
     });
     const shareRes = await postMcpRpc(handler, {

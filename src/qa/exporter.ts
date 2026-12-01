@@ -1,8 +1,9 @@
 import { runBulkSuite } from "../contract";
 import { canonicalizeJson } from "../core/canonical";
-import type { FactCatalog } from "../core/catalog";
+import { type FactCatalog, isSensitiveFact } from "../core/catalog";
 import { evaluateFlow } from "../core/evaluator";
 import { extractFactManifest } from "../core/manifest";
+import { createShareableLogicDocument } from "../core/redact";
 import { formatSubflowKey } from "../core/subflow";
 import type {
   EvaluationResult,
@@ -456,6 +457,46 @@ export function generateQaAutomationPack(
   rawDoc: LogicDocument,
   options: QaExportOptions,
 ): QaAutomationPack {
+  return buildQaAutomationPack(rawDoc, options, true);
+}
+
+/** Network exports omit stored fixtures and exclude sensitive fact definitions. */
+export function generateShareableQaAutomationPack(
+  document: LogicDocument,
+  options: QaExportOptions,
+): QaAutomationPack {
+  const manifest = extractFactManifest(document, options.catalog);
+  const hasSensitiveInputs = [
+    ...manifest.dbFactIds,
+    ...manifest.reqFactIds,
+    ...manifest.derivedFactIds,
+  ].some((id) => isSensitiveFact(options.catalog.facts[id]));
+  const catalog = {
+    ...options.catalog,
+    facts: Object.fromEntries(
+      Object.entries(options.catalog.facts).filter(
+        ([, fact]) => !isSensitiveFact(fact),
+      ),
+    ),
+  };
+  return buildQaAutomationPack(
+    createShareableLogicDocument(document, options.catalog),
+    {
+      catalog,
+      baseUrl: options.baseUrl,
+      endpointPath: options.endpointPath,
+      dryRunTarget: options.dryRunTarget,
+      generatorOptions: { bounded: true },
+    },
+    !hasSensitiveInputs,
+  );
+}
+
+function buildQaAutomationPack(
+  rawDoc: LogicDocument,
+  options: QaExportOptions,
+  includeGeneratedCases: boolean,
+): QaAutomationPack {
   const doc = parseLogicDocument(rawDoc);
   const defaultTimezone =
     doc.timezone ?? options.catalog.defaultTimezone ?? "UTC";
@@ -494,8 +535,10 @@ export function generateQaAutomationPack(
   }
 
   try {
-    const bulk = runBulkSuite(doc, options.catalog, options.generatorOptions);
-    for (const { testCase, result } of bulk.cases) {
+    const cases = includeGeneratedCases
+      ? runBulkSuite(doc, options.catalog, options.generatorOptions).cases
+      : [];
+    for (const { testCase, result } of cases) {
       if (result.status === "error") continue;
       const caseId = makeUniqueCaseId(testCase.id, seenCaseIds);
       vectors.push({

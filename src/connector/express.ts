@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer";
 import { ZodError, z } from "zod";
 import { LogicMetrics } from "../core/observability";
 import {
@@ -17,17 +18,23 @@ import type {
   LogicDocument,
   StaticDiagnostic,
 } from "../core/types";
-import { generateQaAutomationPack } from "../qa";
+import {
+  generateQaAutomationPack,
+  generateShareableQaAutomationPack,
+} from "../qa/exporter";
 import type { QaAutomationPack } from "../qa/types";
 import {
   type CreateDynamicLogicRunnerOptions,
   type DynamicLogicRunner,
+  LegacyEffectIdempotencyKeyRequiredError,
   createDynamicLogicRunner,
 } from "./dynamicRunner";
 import {
   HttpBadRequestError,
+  type LiveExecutionContextResolver,
   handleManagementRoute,
   matchManagementRoute,
+  prepareLiveExecution,
   redactHttpEvaluation,
 } from "./management";
 import { type CreateLogicRunnerOptions, createLogicRunner } from "./runner";
@@ -54,15 +61,21 @@ interface SharedLogicHttpHandlerOptions
   defaultFlowId?: string;
   /** Optional base path prefix to strip before matching `/execute`, `/dry-run`, `/qa-pack`. */
   basePath?: string;
+  /** Maximum raw body bytes. A host Express parser must enforce its own limit. */
+  maxRequestBytes?: number;
   /** Optional base URL embedded into `GET /qa-pack` artifacts. */
   qaBaseUrl?: string;
   /** Optional endpoint path embedded into `GET /qa-pack` artifacts. */
   qaEndpointPath?: string;
   /** Optional authorization guard; returning `false` responds with HTTP 403. */
   authorize?: (ctx: LogicHttpRequestContext) => boolean | Promise<boolean>;
+  /** Enable legacy routes only on mounts already secured by host middleware. */
+  trustCompatibilityMount?: boolean;
   authenticate?: (
     ctx: LogicHttpRequestContext,
   ) => FlowPrincipal | null | Promise<FlowPrincipal | null>;
+  /** Resolve trusted state and time for a live HTTP execution. */
+  resolveLiveExecutionContext?: LiveExecutionContextResolver;
   searchEntities?: (
     flowId: string,
     query: string,
@@ -78,7 +91,8 @@ function requiredCapability(method: string, path: string): FlowCapability {
   )
     return "releaser";
   if (/\/(executions|entities)$/.test(path)) return "debugger";
-  if (path.endsWith("/export-bundle")) return "author";
+  if (path.endsWith("/export-bundle") || path.endsWith("/qa-pack"))
+    return "author";
   if (method !== "GET" && !path.endsWith("/dry-run")) return "author";
   return "viewer";
 }
@@ -117,7 +131,9 @@ async function authenticateRequest(
     return (await options.authorize(context))
       ? { actor: "legacy", capability: "releaser" }
       : null;
-  return modern ? null : { actor: "legacy", capability: "releaser" };
+  return !modern && options.trustCompatibilityMount === true
+    ? { actor: "legacy", capability: "releaser" }
+    : null;
 }
 
 export interface LogicHttpHandlerOptions extends SharedLogicHttpHandlerOptions {
@@ -193,8 +209,10 @@ export type LogicManagementExpressRouter = Omit<
 
 const ExecuteBodySchema = z
   .object({
-    entityIds: z.record(z.union([z.string(), z.number()])).optional(),
-    req: z.record(z.unknown()).optional(),
+    entityIds: z
+      .record(z.string(), z.union([z.string(), z.number()]))
+      .optional(),
+    req: z.record(z.string(), z.unknown()).optional(),
     clock: z
       .object({
         nowIso: z.string().min(1),
@@ -210,7 +228,7 @@ const ExecuteBodySchema = z
     requestId: z.string().max(191).optional(),
     idempotencyKey: z.string().min(1).max(512).optional(),
     actor: z.string().max(191).optional(),
-    overrideDbSnapshot: z.record(z.unknown()).optional(),
+    overrideDbSnapshot: z.record(z.string(), z.unknown()).optional(),
   })
   .passthrough();
 
@@ -218,6 +236,14 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 class HttpForbiddenError extends Error {}
+class HttpPayloadTooLargeError extends Error {}
+
+function requestBodyLimit(options: HandlerOptions): number {
+  const limit = options.maxRequestBytes ?? 1024 * 1024;
+  if (!Number.isSafeInteger(limit) || limit <= 0)
+    throw new RangeError("maxRequestBytes must be a positive safe integer");
+  return limit;
+}
 
 function normalizeBasePath(basePath: string | undefined): string {
   if (!basePath) return "";
@@ -292,8 +318,7 @@ function validateExecuteBody(rawBody: unknown): LogicRunnerExecuteInput {
   return parsed.data as LogicRunnerExecuteInput;
 }
 
-async function readFetchJsonObject(req: Request): Promise<unknown> {
-  const text = await req.text();
+function parseRequestJson(text: string): unknown {
   if (!text.trim()) {
     throw new HttpBadRequestError(
       "Request body must be a non-empty JSON object.",
@@ -306,14 +331,41 @@ async function readFetchJsonObject(req: Request): Promise<unknown> {
   }
 }
 
-async function readExpressBody(req: ExpressLikeRequest): Promise<unknown> {
+async function readFetchJsonObject(
+  req: Request,
+  limit: number,
+): Promise<unknown> {
+  const reader = req.body?.getReader();
+  if (!reader) return parseRequestJson("");
+  const decoder = new TextDecoder();
+  let text = "";
+  let totalBytes = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      if (totalBytes > limit) {
+        void reader.cancel().catch(() => undefined);
+        throw new HttpPayloadTooLargeError();
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return parseRequestJson(text + decoder.decode());
+}
+
+async function readExpressBody(
+  req: ExpressLikeRequest,
+  limit: number,
+): Promise<unknown> {
   if (req.body !== undefined) {
     if (typeof req.body === "string") {
-      try {
-        return JSON.parse(req.body);
-      } catch {
-        throw new HttpBadRequestError("Malformed JSON request body.");
-      }
+      if (Buffer.byteLength(req.body) > limit)
+        throw new HttpPayloadTooLargeError();
+      return parseRequestJson(req.body);
     }
     return req.body;
   }
@@ -323,28 +375,33 @@ async function readExpressBody(req: ExpressLikeRequest): Promise<unknown> {
   }
 
   const raw = await new Promise<string>((resolveBody, rejectBody) => {
-    const chunks: string[] = [];
+    const decoder = new TextDecoder();
+    let text = "";
+    let totalBytes = 0;
     req.on?.("data", (chunk) => {
-      chunks.push(typeof chunk === "string" ? chunk : String(chunk));
+      if (totalBytes > limit) return;
+      const data = chunk instanceof Uint8Array ? chunk : String(chunk);
+      totalBytes +=
+        typeof data === "string" ? Buffer.byteLength(data) : data.byteLength;
+      if (totalBytes > limit) {
+        text = "";
+        rejectBody(new HttpPayloadTooLargeError());
+        return;
+      }
+      text +=
+        typeof data === "string"
+          ? decoder.decode() + data
+          : decoder.decode(data, { stream: true });
     });
     req.on?.("end", () => {
-      resolveBody(chunks.join(""));
+      if (totalBytes <= limit) resolveBody(text + decoder.decode());
     });
     req.on?.("error", (err) => {
       rejectBody(err);
     });
   });
 
-  if (!raw.trim()) {
-    throw new HttpBadRequestError(
-      "Request body must be a non-empty JSON object.",
-    );
-  }
-  try {
-    return JSON.parse(raw);
-  } catch {
-    throw new HttpBadRequestError("Malformed JSON request body.");
-  }
+  return parseRequestJson(raw);
 }
 
 function resolveHandlers(options: HandlerOptions) {
@@ -368,6 +425,7 @@ function resolveHandlers(options: HandlerOptions) {
 
   return {
     runner,
+    rootFlowId: defaultFlowId ?? runner?.document.id,
     hasRoot: runner !== undefined || defaultFlowId !== undefined,
     dynamicRunner,
     async execute(input: LogicRunnerExecuteInput) {
@@ -376,7 +434,7 @@ function resolveHandlers(options: HandlerOptions) {
       if (runner) return runner.execute(input);
       throw new FlowNotFoundError("Default flow was not configured");
     },
-    async qaPack(): Promise<QaAutomationPack> {
+    async qaPack(shareable = false): Promise<QaAutomationPack> {
       const document =
         defaultFlowId !== undefined && dynamicRunner
           ? (await dynamicRunner.resolve(defaultFlowId))?.document
@@ -385,10 +443,17 @@ function resolveHandlers(options: HandlerOptions) {
         throw new FlowNotFoundError(
           "Default flow has no active declarative document",
         );
-      return generateQaAutomationPack(document, {
+      const generate = shareable
+        ? generateShareableQaAutomationPack
+        : generateQaAutomationPack;
+      return generate(document, {
         catalog: options.catalog,
         baseUrl: options.qaBaseUrl,
-        endpointPath: options.qaEndpointPath,
+        endpointPath:
+          options.qaEndpointPath ??
+          (shareable
+            ? `${normalizeBasePath(options.basePath)}/dry-run`
+            : undefined),
       });
     },
     findManagementRoute(method: string, path: string | null) {
@@ -446,8 +511,14 @@ function mapErrorResponse(err: unknown): {
 } {
   if (err instanceof HttpForbiddenError)
     return { status: 403, body: { error: "Forbidden" } };
+  if (err instanceof HttpPayloadTooLargeError)
+    return { status: 413, body: { error: "Request body too large" } };
   const error = err instanceof Error ? err.message : String(err);
-  if (err instanceof HttpBadRequestError || err instanceof ZodError) {
+  if (
+    err instanceof HttpBadRequestError ||
+    err instanceof LegacyEffectIdempotencyKeyRequiredError ||
+    err instanceof ZodError
+  ) {
     return { status: 400, body: { error } };
   }
   if (err instanceof FlowNotFoundError) return { status: 404, body: { error } };
@@ -474,6 +545,7 @@ export function createFetchHandler(
   };
   const handlers = resolveHandlers(options);
   const normalizedBase = normalizeBasePath(options.basePath);
+  const bodyLimit = requestBodyLimit(options);
 
   return async (req: Request): Promise<Response> => {
     const url = new URL(req.url, "http://localhost");
@@ -527,7 +599,7 @@ export function createFetchHandler(
             management,
             url.searchParams,
             async () => {
-              const body = await readFetchJsonObject(req);
+              const body = await readFetchJsonObject(req, bodyLimit);
               if (
                 isPlainObject(body) &&
                 (((body.target === "draft" ||
@@ -561,22 +633,14 @@ export function createFetchHandler(
         );
       }
       if (routePath === "/qa-pack") {
-        return jsonResponse(200, await handlers.qaPack());
+        return jsonResponse(200, await handlers.qaPack(true));
       }
 
-      const rawBody = await readFetchJsonObject(req);
+      const rawBody = await readFetchJsonObject(req, bodyLimit);
       const body = validateExecuteBody(rawBody);
       const forceDryRun = routePath === "/dry-run";
       if (forceDryRun) validateViewerDryRun(principal, body);
-      if (
-        !forceDryRun &&
-        options.defaultFlowId &&
-        body.overrideDbSnapshot !== undefined
-      )
-        throw new HttpBadRequestError(
-          "Live execution cannot override the database snapshot",
-        );
-      const result = await handlers.execute({
+      const input = {
         ...body,
         ...(options.authenticate && { actor: principal.actor }),
         requestId: req.headers.get("x-request-id") ?? body.requestId,
@@ -584,7 +648,17 @@ export function createFetchHandler(
         idempotencyKey:
           req.headers.get("idempotency-key") ?? body.idempotencyKey,
         dryRun: forceDryRun,
-      });
+      };
+      const result = await handlers.execute(
+        forceDryRun
+          ? input
+          : await prepareLiveExecution(
+              input,
+              handlers.rootFlowId ?? "",
+              principal,
+              options.resolveLiveExecutionContext,
+            ),
+      );
       return jsonResponse(200, redactHttpEvaluation(result, options.catalog));
     } catch (err) {
       const { status, body } = mapErrorResponse(err);
@@ -613,6 +687,7 @@ export function createExpressRouter(
   };
   const handlers = resolveHandlers(options);
   const normalizedBase = normalizeBasePath(options.basePath);
+  const bodyLimit = requestBodyLimit(options);
 
   async function checkAuthorized(
     method: string,
@@ -645,26 +720,28 @@ export function createExpressRouter(
     const principal = await checkAuthorized("POST", routePath, req, res);
     if (!principal) return;
     try {
-      const rawBody = await readExpressBody(req);
+      const rawBody = await readExpressBody(req, bodyLimit);
       const body = validateExecuteBody(rawBody);
       if (forceDryRun) validateViewerDryRun(principal, body);
-      if (
-        !forceDryRun &&
-        options.defaultFlowId &&
-        body.overrideDbSnapshot !== undefined
-      )
-        throw new HttpBadRequestError(
-          "Live execution cannot override the database snapshot",
-        );
       const headers = headersToRecord(req.headers);
-      const result = await handlers.execute({
+      const input = {
         ...body,
         ...(options.authenticate && { actor: principal.actor }),
         requestId: headers["x-request-id"] ?? body.requestId,
         traceparent: headers.traceparent ?? body.traceparent,
         idempotencyKey: headers["idempotency-key"] ?? body.idempotencyKey,
         dryRun: forceDryRun,
-      });
+      };
+      const result = await handlers.execute(
+        forceDryRun
+          ? input
+          : await prepareLiveExecution(
+              input,
+              handlers.rootFlowId ?? "",
+              principal,
+              options.resolveLiveExecutionContext,
+            ),
+      );
       sendExpressJson(res, 200, redactHttpEvaluation(result, options.catalog));
     } catch (err) {
       const { status, body } = mapErrorResponse(err);
@@ -678,7 +755,7 @@ export function createExpressRouter(
   ): Promise<void> {
     if (!(await checkAuthorized("GET", "/qa-pack", req, res))) return;
     try {
-      sendExpressJson(res, 200, await handlers.qaPack());
+      sendExpressJson(res, 200, await handlers.qaPack(true));
     } catch (err) {
       const { status, body } = mapErrorResponse(err);
       sendExpressJson(res, status, body);
@@ -723,7 +800,7 @@ export function createExpressRouter(
           management,
           query,
           async () => {
-            const raw = await readExpressBody(req);
+            const raw = await readExpressBody(req, bodyLimit);
             if (
               isPlainObject(raw) &&
               (((raw.target === "draft" ||

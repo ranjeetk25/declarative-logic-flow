@@ -8,8 +8,10 @@ import {
   McpError,
 } from "@modelcontextprotocol/sdk/types.js";
 import { ZodError, type ZodIssue, z } from "zod";
+import { redactHttpEvaluation } from "../connector/management";
 import { MemoryStorageAdapter } from "../connector/storage";
 import {
+  BulkGenerationLimitError,
   type BulkGenerationStrategy,
   type CoverageReport,
   type ParityCheckReport,
@@ -18,12 +20,31 @@ import {
   verifyConformanceBundle,
 } from "../contract";
 import { analyzeLogicDocument } from "../core/analyzer";
-import { computeLogicHash, isForbiddenObjectKey } from "../core/canonical";
-import type { FactCatalog, FactDef, FactNamespace } from "../core/catalog";
+import {
+  canonicalizeJson,
+  computeLogicHash,
+  isForbiddenObjectKey,
+} from "../core/canonical";
+import {
+  type FactCatalog,
+  type FactDef,
+  type FactNamespace,
+  isSensitiveFact,
+} from "../core/catalog";
 import { evaluateFlow } from "../core/evaluator";
 import { createLogicDocument, extractFactManifest } from "../core/manifest";
 import { flowToMermaid } from "../core/mermaid";
-import type { FlowSummary, StorageAdapter } from "../core/ports";
+import {
+  type FlowSummary,
+  type StorageAdapter,
+  VersionConflictError,
+  type VersionedStorageAdapter,
+} from "../core/ports";
+import {
+  createShareableLogicDocument,
+  redactFactSnapshot,
+  redactStaticDiagnostics,
+} from "../core/redact";
 import {
   extractSubflowFromSelection,
   formatSubflowKey,
@@ -62,6 +83,13 @@ const UI_TOOL_META = {
 };
 
 const MAX_SAMPLE_TRACES = 20;
+const MAX_BULK_TEST_COUNT = 1_000;
+const WRITE_PERMISSIONS = new Set([
+  "logic_flow_write",
+  "flows:write",
+  "form_builder_management",
+]);
+const READ_PERMISSIONS = new Set(["logic_flow_read", "flows:read"]);
 
 // ============================================================================
 // Error & Authorization Helpers
@@ -102,16 +130,16 @@ export function hasLogicMcpWritePermission(
   claims?: LogicMcpAuthClaims,
 ): boolean {
   if (!claims) return true;
-  return claims.permissions.some((rawPerm) => {
-    const perm = rawPerm.trim();
-    return (
-      perm === "*" ||
-      perm === "write" ||
-      perm === "logic_flow_write" ||
-      perm === "form_builder_management" ||
-      perm.endsWith(":write")
-    );
-  });
+  return claims.permissions.some((permission) =>
+    WRITE_PERMISSIONS.has(permission),
+  );
+}
+
+export function hasLogicMcpReadPermission(claims: LogicMcpAuthClaims): boolean {
+  return (
+    hasLogicMcpWritePermission(claims) ||
+    claims.permissions.some((permission) => READ_PERMISSIONS.has(permission))
+  );
 }
 
 /**
@@ -122,7 +150,7 @@ export function assertLogicMcpWritePermission(
 ): void {
   if (!hasLogicMcpWritePermission(claims)) {
     throw new LogicMcpPermissionError(
-      `Permission denied for "${claims?.subject ?? "caller"}": write capability ("logic_flow_write", "form_builder_management", "*:write", "write", or "*") is required.`,
+      "Permission denied. The logic_flow_write capability is required.",
     );
   }
 }
@@ -148,6 +176,9 @@ const StrictPredicateSchema = z.object({
     "any",
     "isSet",
     "isNotSet",
+    "truthy",
+    "falsy",
+    "isValid",
     "eq",
     "neq",
     "in",
@@ -284,6 +315,9 @@ function normalizeStrictPredicate(
 
     case "isSet":
     case "isNotSet":
+    case "truthy":
+    case "falsy":
+    case "isValid":
     case "isEmpty":
     case "isNotEmpty":
       return { op: pred.op, fact: resolvedFact ?? "" };
@@ -618,6 +652,8 @@ export interface GetFlowResult {
   mermaid: string;
   shareUrl: string;
   previewUrl: string;
+  draftHash?: string;
+  baseVersion?: number | null;
 }
 
 export interface SaveFlowResult {
@@ -631,6 +667,8 @@ export interface SaveFlowResult {
   diagnostics: StaticDiagnostic[];
   mermaid: string;
   document: LogicDocument;
+  draftHash?: string;
+  baseVersion?: number | null;
 }
 
 export interface DryRunFlowResult extends EvaluationResult {
@@ -698,11 +736,10 @@ export interface LogicMcpOperations {
     format?: "prompt" | "llms" | "openai_strict_schema";
   }): GuideResult;
   listFlows(): Promise<{ flows: FlowSummary[]; count: number }>;
-  getFlow(input: {
-    flowId: string;
-    version?: string;
-    studioBaseUrl?: string;
-  }): Promise<GetFlowResult>;
+  getFlow(
+    input: { flowId: string; version?: string; studioBaseUrl?: string },
+    authClaims?: LogicMcpAuthClaims,
+  ): Promise<GetFlowResult>;
   validateAndAnalyzeFlow(input: {
     document?: unknown;
     strictDocument?: unknown;
@@ -714,6 +751,7 @@ export interface LogicMcpOperations {
       document?: unknown;
       strictDocument?: unknown;
       expectedVersion?: number;
+      expectedDraftHash?: string | null;
       bumpVersion?: boolean;
       studioBaseUrl?: string;
     },
@@ -933,6 +971,47 @@ function buildShareUrl(
   return encodeFlowHashUrl(safeBase, doc);
 }
 
+function requireDraftStorage(storage: StorageAdapter): VersionedStorageAdapter {
+  const versioned = storage as Partial<VersionedStorageAdapter> &
+    StorageAdapter;
+  if (
+    typeof versioned.saveDraft !== "function" ||
+    typeof versioned.getRelease !== "function"
+  ) {
+    throw new LogicMcpValidationError(
+      "Authoring requires versioned draft storage.",
+    );
+  }
+  return versioned as VersionedStorageAdapter;
+}
+
+export function networkDiscoveryConfig(
+  config: LogicMcpServerConfig,
+): LogicMcpServerConfig {
+  if (!config.redactNetworkResponses) return config;
+  const facts = Object.fromEntries(
+    Object.entries(config.catalog.facts).map(([id, fact]) => [
+      id,
+      isSensitiveFact(fact) ? { ...fact, allowedValues: undefined } : fact,
+    ]),
+  );
+  return { ...config, catalog: { ...config.catalog, facts } };
+}
+
+function responseDocument(
+  doc: LogicDocument,
+  config: LogicMcpServerConfig,
+): LogicDocument {
+  if (!config.redactNetworkResponses) return doc;
+  try {
+    return createShareableLogicDocument(doc, config.catalog);
+  } catch {
+    throw new LogicMcpPermissionError(
+      "This flow contains sensitive comparisons and cannot be shared.",
+    );
+  }
+}
+
 /**
  * Create the shared operational engine used by both MCP tool handlers
  * and HTTP JSON Action endpoints.
@@ -941,10 +1020,15 @@ export function createLogicMcpOperations(
   config: LogicMcpServerConfig,
   storage: StorageAdapter,
 ): LogicMcpOperations {
+  const discoveryConfig = networkDiscoveryConfig(config);
+  const responseDiagnostics = (diagnostics: StaticDiagnostic[]) =>
+    config.redactNetworkResponses
+      ? redactStaticDiagnostics(diagnostics, config.catalog)
+      : diagnostics;
   return {
     listFactCatalog(input) {
-      const allFacts = Object.values(config.catalog.facts).sort((a, b) =>
-        a.id.localeCompare(b.id),
+      const allFacts = Object.values(discoveryConfig.catalog.facts).sort(
+        (a, b) => a.id.localeCompare(b.id),
       );
 
       const filtered = allFacts.filter((fact) => {
@@ -974,8 +1058,8 @@ export function createLogicMcpOperations(
       const format = input?.format ?? "prompt";
       const markdown =
         format === "llms"
-          ? buildLlmsTxt(config)
-          : buildAgentPromptMarkdown(config);
+          ? buildLlmsTxt(discoveryConfig)
+          : buildAgentPromptMarkdown(discoveryConfig);
       return {
         format,
         catalogVersion: config.catalog.version,
@@ -993,11 +1077,19 @@ export function createLogicMcpOperations(
       return { flows, count: flows.length };
     },
 
-    async getFlow(input) {
-      const doc = await storage.getFlow(
-        input.flowId,
-        input.version ? { version: input.version } : undefined,
-      );
+    async getFlow(input, authClaims) {
+      if (input.version === "draft") assertLogicMcpWritePermission(authClaims);
+      const draft =
+        input.version === "draft"
+          ? (await requireDraftStorage(storage).getRelease(input.flowId))?.draft
+          : undefined;
+      const doc =
+        input.version === "draft"
+          ? draft?.document
+          : await storage.getFlow(
+              input.flowId,
+              input.version ? { version: input.version } : undefined,
+            );
       if (!doc) {
         throw new LogicMcpNotFoundError(
           `Flow "${input.flowId}"${input.version ? ` (version ${input.version})` : ""} not found.`,
@@ -1011,17 +1103,22 @@ export function createLogicMcpOperations(
       });
       const diagnostics = analyzeLogicDocument(doc, config.catalog, subflows);
       const mermaid = flowToMermaid(doc);
-      const shareUrl = buildShareUrl(doc, input.studioBaseUrl, config);
+      const shareable = responseDocument(doc, config);
+      const shareUrl = buildShareUrl(shareable, input.studioBaseUrl, config);
 
       return {
         flowId: doc.id,
-        version: doc.version ?? 1,
+        version: draft ? (draft.baseVersion ?? 0) : (doc.version ?? 1),
         logicHash: doc.contract.logicHash,
-        document: doc,
-        diagnostics,
+        document: shareable,
+        diagnostics: responseDiagnostics(diagnostics),
         mermaid,
         shareUrl,
         previewUrl: shareUrl,
+        ...(draft && {
+          draftHash: draft.draftHash,
+          baseVersion: draft.baseVersion,
+        }),
       };
     },
 
@@ -1075,21 +1172,18 @@ export function createLogicMcpOperations(
         subflows,
       );
       const mermaid = flowToMermaid(normalizedDoc);
-      const shareUrl = buildShareUrl(
-        normalizedDoc,
-        input.studioBaseUrl,
-        config,
-      );
+      const shareable = responseDocument(normalizedDoc, config);
+      const shareUrl = buildShareUrl(shareable, input.studioBaseUrl, config);
       const hasErrors = diagnostics.some((d) => d.severity === "error");
 
       return {
         valid: !hasErrors,
         logicHash: normalizedDoc.contract.logicHash,
-        diagnostics,
+        diagnostics: responseDiagnostics(diagnostics),
         mermaid,
         shareUrl,
         previewUrl: shareUrl,
-        document: normalizedDoc,
+        document: shareable,
       };
     },
 
@@ -1111,14 +1205,30 @@ export function createLogicMcpOperations(
         throw err;
       }
 
-      const saved = await storage.saveFlow(parsedDoc, {
-        expectedVersion: input.expectedVersion,
-        author: authClaims?.subject,
-      });
+      const shareable = responseDocument(parsedDoc, config);
+      const draft = config.draftOnly
+        ? await requireDraftStorage(storage).saveDraft(
+            parsedDoc.id,
+            parsedDoc,
+            {
+              actor: authClaims?.subject ?? "mcp",
+              reason: "MCP draft save",
+              expectedActiveVersion:
+                input.expectedVersion === 0 ? null : input.expectedVersion,
+              expectedDraftHash: input.expectedDraftHash,
+            },
+          )
+        : undefined;
+      const saved = draft
+        ? { version: draft.baseVersion ?? 0, logicHash: draft.logicHash }
+        : await storage.saveFlow(parsedDoc, {
+            expectedVersion: input.expectedVersion,
+            author: authClaims?.subject,
+          });
 
       const savedDoc: LogicDocument = {
-        ...parsedDoc,
-        version: saved.version,
+        ...shareable,
+        ...(!draft && { version: saved.version }),
         contract: {
           ...parsedDoc.contract,
           logicHash: saved.logicHash,
@@ -1151,14 +1261,19 @@ export function createLogicMcpOperations(
           version: saved.version,
           logicHash: saved.logicHash,
         },
-        diagnostics,
+        diagnostics: responseDiagnostics(diagnostics),
         mermaid,
         document: savedDoc,
+        ...(draft && {
+          draftHash: draft.draftHash,
+          baseVersion: draft.baseVersion,
+        }),
       };
     },
 
     async dryRunFlow(input) {
       const doc = await resolveDocumentInput(input, config.catalog, storage);
+      const shareable = responseDocument(doc, config);
       const subflows = await resolveSubflowsMap({
         rootDoc: doc,
         explicitSubflows: input.subflows,
@@ -1192,29 +1307,53 @@ export function createLogicMcpOperations(
 
       const diagnostics = analyzeLogicDocument(doc, config.catalog, subflows);
       const mermaid = flowToMermaid(doc);
-      const shareUrl = buildShareUrl(doc, input.studioBaseUrl, config);
+      const shareUrl = buildShareUrl(shareable, input.studioBaseUrl, config);
 
       return {
-        ...evaluation,
+        ...(config.redactNetworkResponses
+          ? redactHttpEvaluation(evaluation, config.catalog)
+          : evaluation),
         flowId: doc.id,
         logicHash: doc.contract.logicHash,
         mermaid,
-        diagnostics,
+        diagnostics: responseDiagnostics(diagnostics),
         shareUrl,
         previewUrl: shareUrl,
-        document: doc,
+        document: shareable,
       };
     },
 
     async generateAndRunBulkTests(input) {
+      for (const count of [input.cartesianLimit, input.fuzzCount]) {
+        if (
+          count !== undefined &&
+          (!Number.isSafeInteger(count) ||
+            count < 1 ||
+            count > MAX_BULK_TEST_COUNT)
+        ) {
+          throw new LogicMcpValidationError(
+            `Bulk test counts must be between 1 and ${MAX_BULK_TEST_COUNT}.`,
+          );
+        }
+      }
       const doc = await resolveDocumentInput(input, config.catalog, storage);
-      const bulkResult = runBulkSuite(doc, config.catalog, {
-        strategy: input.strategy,
-        cartesianLimit: input.cartesianLimit,
-        fuzzSeed: input.fuzzSeed,
-        fuzzCount: input.fuzzCount,
-        anchorClock: input.anchorClock,
-      });
+      responseDocument(doc, config);
+      let bulkResult: ReturnType<typeof runBulkSuite>;
+      try {
+        bulkResult = runBulkSuite(doc, config.catalog, {
+          strategy: input.strategy,
+          cartesianLimit: input.cartesianLimit,
+          fuzzSeed: input.fuzzSeed,
+          fuzzCount: input.fuzzCount,
+          anchorClock: input.anchorClock,
+          bounded: config.redactNetworkResponses,
+        });
+      } catch (error) {
+        if (error instanceof BulkGenerationLimitError) {
+          throw new LogicMcpValidationError(error.message);
+        }
+        throw error;
+      }
 
       const conformance = verifyConformanceBundle(doc, config.catalog);
       const sampleTraces: BulkSampleTraceSummary[] = bulkResult.cases
@@ -1222,8 +1361,12 @@ export function createLogicMcpOperations(
         .map(({ testCase, result }) => ({
           id: testCase.id,
           source: testCase.source,
-          description: testCase.description,
-          snapshot: testCase.snapshot,
+          description: config.redactNetworkResponses
+            ? testCase.source
+            : testCase.description,
+          snapshot: config.redactNetworkResponses
+            ? redactFactSnapshot(testCase.snapshot, config.catalog)
+            : testCase.snapshot,
           clock: testCase.clock,
           status: result.status,
           finalState: result.finalState,
@@ -1237,7 +1380,17 @@ export function createLogicMcpOperations(
         logicHash: doc.contract.logicHash,
         totalCases: bulkResult.cases.length,
         coverage: bulkResult.coverage,
-        conformance,
+        conformance: config.redactNetworkResponses
+          ? {
+              ...conformance,
+              mismatches: conformance.mismatches.map((_, index) => ({
+                vectorId: `check-${index + 1}`,
+                tierA: "expected",
+                tierB: "evaluator",
+                diffs: ["Conformance check failed."],
+              })),
+            }
+          : conformance,
         sampleTraces,
       };
     },
@@ -1253,6 +1406,11 @@ export function createLogicMcpOperations(
         config.catalog,
         storage,
       );
+      if (input.subflowId === parentDoc.id) {
+        throw new LogicMcpValidationError(
+          "The child flow ID must differ from the parent flow ID.",
+        );
+      }
 
       const { updatedParent, extractedChild } = extractSubflowFromSelection({
         parent: parentDoc,
@@ -1264,8 +1422,39 @@ export function createLogicMcpOperations(
 
       let finalChild = parseLogicDocument(extractedChild);
       let finalParent = parseLogicDocument(updatedParent);
+      const shareableChild = responseDocument(finalChild, config);
+      const shareableParent = responseDocument(finalParent, config);
 
-      if (input.persist) {
+      if (input.persist && config.draftOnly) {
+        const versioned = requireDraftStorage(storage);
+        const actor = authClaims?.subject ?? "mcp";
+        const parentRelease = await versioned.getRelease(finalParent.id);
+        const childRelease = await versioned.getRelease(finalChild.id);
+        const existingChildDraft = childRelease?.draft;
+        if (!childRelease) {
+          await versioned.saveDraft(finalChild.id, finalChild, {
+            actor,
+            reason: "MCP subflow extraction",
+            expectedActiveVersion: null,
+            expectedDraftHash: null,
+          });
+        } else if (
+          childRelease.activeVersion !== null ||
+          existingChildDraft?.updatedBy !== actor ||
+          canonicalizeJson(existingChildDraft.document) !==
+            canonicalizeJson(finalChild)
+        ) {
+          throw new VersionConflictError(
+            "Subflow extraction requires a new child flow ID.",
+          );
+        }
+        await versioned.saveDraft(finalParent.id, finalParent, {
+          actor,
+          reason: "MCP subflow extraction",
+          expectedActiveVersion: parentRelease?.activeVersion ?? null,
+          expectedDraftHash: parentRelease?.draft?.draftHash ?? null,
+        });
+      } else if (input.persist) {
         const savedChild = await storage.saveFlow(finalChild, {
           author: authClaims?.subject,
         });
@@ -1320,25 +1509,25 @@ export function createLogicMcpOperations(
       const parentMermaid = flowToMermaid(finalParent);
       const childMermaid = flowToMermaid(finalChild);
       const parentShareUrl = buildShareUrl(
-        finalParent,
+        config.redactNetworkResponses ? shareableParent : finalParent,
         input.studioBaseUrl,
         config,
       );
       const childShareUrl = buildShareUrl(
-        finalChild,
+        config.redactNetworkResponses ? shareableChild : finalChild,
         input.studioBaseUrl,
         config,
       );
 
       return {
         persisted: Boolean(input.persist),
-        parent: finalParent,
-        child: finalChild,
-        document: finalParent,
+        parent: config.redactNetworkResponses ? shareableParent : finalParent,
+        child: config.redactNetworkResponses ? shareableChild : finalChild,
+        document: config.redactNetworkResponses ? shareableParent : finalParent,
         mermaid: parentMermaid,
         childMermaid,
-        diagnostics: parentDiagnostics,
-        childDiagnostics,
+        diagnostics: responseDiagnostics(parentDiagnostics),
+        childDiagnostics: responseDiagnostics(childDiagnostics),
         shareUrl: parentShareUrl,
         previewUrl: parentShareUrl,
         childShareUrl,
@@ -1377,7 +1566,9 @@ function errorToolResult(err: unknown): CallToolResult {
         ? "NOT_FOUND"
         : err instanceof LogicMcpValidationError
           ? "VALIDATION_ERROR"
-          : "ERROR";
+          : err instanceof VersionConflictError
+            ? "VERSION_CONFLICT"
+            : "ERROR";
 
   return {
     isError: true,
@@ -1522,13 +1713,19 @@ export function createLogicMcpServer(
         "Fetch a persisted LogicDocument by flowId and optional version, returning static diagnostics, Mermaid diagram, and shareable #pako URL.",
       inputSchema: {
         flowId: z.string().min(1),
-        version: z.string().optional(),
+        version: z
+          .string()
+          .optional()
+          .describe('Published version or "draft" with write access'),
         studioBaseUrl: z.string().optional(),
       },
       annotations: { readOnlyHint: true },
       _meta: UI_TOOL_META,
     },
-    async (args) => runToolSafely(() => ops.getFlow(args)),
+    async (args, extra) =>
+      runToolSafely(() =>
+        ops.getFlow(args, resolveToolAuthClaims(authClaims, extra)),
+      ),
   );
 
   server.registerTool(
@@ -1540,7 +1737,7 @@ export function createLogicMcpServer(
       inputSchema: {
         document: z.unknown().optional(),
         strictDocument: z.unknown().optional(),
-        subflows: z.record(z.unknown()).optional(),
+        subflows: z.record(z.string(), z.unknown()).optional(),
         studioBaseUrl: z.string().optional(),
       },
       annotations: { readOnlyHint: true },
@@ -1553,12 +1750,14 @@ export function createLogicMcpServer(
     "save_flow",
     {
       title: "Save Flow",
-      description:
-        "Validate a canonical or OpenAI Strict flow document, recompute its RFC 8785 logicHash, and persist it via StorageAdapter.",
+      description: config.draftOnly
+        ? "Validate and save a canonical or OpenAI Strict flow document as a draft. Supply expectedDraftHash for optimistic draft concurrency."
+        : "Validate a canonical or OpenAI Strict flow document, recompute its RFC 8785 logicHash, and persist it via StorageAdapter.",
       inputSchema: {
         document: z.unknown().optional(),
         strictDocument: z.unknown().optional(),
         expectedVersion: z.number().int().nonnegative().optional(),
+        expectedDraftHash: z.string().nullable().optional(),
         bumpVersion: z.boolean().optional(),
         studioBaseUrl: z.string().optional(),
       },
@@ -1583,13 +1782,13 @@ export function createLogicMcpServer(
         strictDocument: z.unknown().optional(),
         snapshot: z
           .object({
-            db: z.record(z.unknown()).optional(),
-            req: z.record(z.unknown()).optional(),
-            derived: z.record(z.unknown()).optional(),
+            db: z.record(z.string(), z.unknown()).optional(),
+            req: z.record(z.string(), z.unknown()).optional(),
+            derived: z.record(z.string(), z.unknown()).optional(),
           })
           .optional(),
-        db: z.record(z.unknown()).optional(),
-        req: z.record(z.unknown()).optional(),
+        db: z.record(z.string(), z.unknown()).optional(),
+        req: z.record(z.string(), z.unknown()).optional(),
         clock: z
           .object({
             nowIso: z.string().min(1),
@@ -1599,7 +1798,7 @@ export function createLogicMcpServer(
         currentState: z.string().optional(),
         event: z.string().optional(),
         allowStubs: z.boolean().optional(),
-        subflows: z.record(z.unknown()).optional(),
+        subflows: z.record(z.string(), z.unknown()).optional(),
         studioBaseUrl: z.string().optional(),
       },
       annotations: { readOnlyHint: true },
@@ -1677,21 +1876,32 @@ export function createLogicMcpServer(
         "Self-contained interactive MCP App canvas for flow graphs, decision tables, and dry-run trace playback.",
       mimeType: "text/html;profile=mcp-app",
     },
-    async (uri) => ({
-      contents: [
-        {
-          uri: uri.toString(),
-          mimeType: "text/html;profile=mcp-app",
-          text:
-            config.mcpAppHtml ??
-            buildLogicFlowAppHtml({
-              title: config.name ?? "Logic Flow Canvas",
-              studioBaseUrl: config.studioBaseUrl,
-              initialDocument: config.initialDocuments?.[0],
-            }),
-        },
-      ],
-    }),
+    async (uri) => {
+      let initialDocument = config.initialDocuments?.[0];
+      if (initialDocument && config.redactNetworkResponses) {
+        try {
+          initialDocument = responseDocument(initialDocument, config);
+        } catch (error) {
+          if (!(error instanceof LogicMcpPermissionError)) throw error;
+          initialDocument = undefined;
+        }
+      }
+      return {
+        contents: [
+          {
+            uri: uri.toString(),
+            mimeType: "text/html;profile=mcp-app",
+            text:
+              config.mcpAppHtml ??
+              buildLogicFlowAppHtml({
+                title: config.name ?? "Logic Flow Canvas",
+                studioBaseUrl: config.studioBaseUrl,
+                initialDocument,
+              }),
+          },
+        ],
+      };
+    },
   );
 
   server.registerResource(
@@ -1708,7 +1918,7 @@ export function createLogicMcpServer(
         {
           uri: uri.toString(),
           mimeType: "text/plain",
-          text: buildLlmsTxt(config),
+          text: buildLlmsTxt(networkDiscoveryConfig(config)),
         },
       ],
     }),
@@ -1794,7 +2004,7 @@ export function createLogicMcpServer(
           {
             uri: uri.toString(),
             mimeType: "application/json",
-            text: JSON.stringify(doc, null, 2),
+            text: JSON.stringify(responseDocument(doc, config), null, 2),
           },
         ],
       };

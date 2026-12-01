@@ -63,6 +63,8 @@ export interface DynamicLogicRunner {
   dispose(): void;
 }
 
+export class LegacyEffectIdempotencyKeyRequiredError extends Error {}
+
 interface RuntimeSelection extends ResolvedLiveFlow {
   shadowDocument: LogicDocument | null;
 }
@@ -244,6 +246,14 @@ export function createDynamicLogicRunner(
     }).execute(input);
   }
 
+  function executeLegacy(flowId: string, input: LogicRunnerExecuteInput) {
+    if (input.requireEffectIdempotencyKey && !input.idempotencyKey)
+      throw new LegacyEffectIdempotencyKeyRequiredError(
+        "Legacy live execution requires an idempotency key",
+      );
+    return options.executeLegacy?.(flowId, input) ?? null;
+  }
+
   function withShadowSummary(
     live: RuntimeLiveFlowRecord,
   ): RuntimeLiveFlowRecord {
@@ -295,7 +305,7 @@ export function createDynamicLogicRunner(
         : selection.live.bindingStatus === "legacy_fallback" &&
             !input.dryRun &&
             options.executeLegacy
-          ? await options.executeLegacy(flowId, input)
+          ? await executeLegacy(flowId, input)
           : null;
       if (!result)
         throw new FlowNotFoundError(
@@ -308,7 +318,7 @@ export function createDynamicLogicRunner(
         options.executionPolicy?.onTimeout === "fallback" &&
         options.executeLegacy
       ) {
-        result = await options.executeLegacy(flowId, input);
+        result = (await executeLegacy(flowId, input)) ?? result;
       }
 
       const version = selection.live.activeVersion;

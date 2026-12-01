@@ -430,7 +430,9 @@ export function buildLlmsTxt(
     "- `list_flows` — List persisted flow summaries from storage",
     "- `get_flow` — Fetch a persisted `LogicDocument` by `flowId` and optional `version`, with diagnostics, Mermaid, and `#pako` share URL",
     "- `validate_and_analyze_flow` — Validate a `LogicDocument` (canonical or OpenAI Strict format), returning diagnostics, `logicHash`, Mermaid graph, and Studio preview URL",
-    "- `save_flow` — Validate and persist a `LogicDocument` with optimistic version checking",
+    config.draftOnly
+      ? "- `save_flow` — Validate and save a `LogicDocument` draft. Use `expectedDraftHash` for optimistic draft concurrency."
+      : "- `save_flow` — Validate and persist a `LogicDocument` with optimistic version checking",
     "- `dry_run_flow` — Evaluate a flow against `db`, `req`, and `clock` inputs without side effects, returning outcome, effects, derived values, and full execution trace",
     "- `generate_and_run_bulk_tests` — Generate bulk test suites (`cartesian`, `pairwise`, `fuzz`, `dateBoundaries`, `hybrid`), measure coverage, and verify conformance vectors",
     "- `extract_subflow` — Extract a contiguous selection of states into a standalone child flow and replace with a pinned `subflow` node",
@@ -542,7 +544,8 @@ export function buildAgentPromptMarkdown(
     "### State Node Kinds (`logic.states[stateId]`)",
     "- `branch`: Ordered `rules: [{ id, label?, enabled?, when: ConditionNode, target, output?, effects? }]` + `defaultTarget` + optional `defaultOutput`, `defaultEffects`.",
     `- \`decisionTable\`: \`{ hitPolicy: "FIRST" | "UNIQUE" | "COLLECT" | "PRIORITY", inputs: string[], rows: [{ id, label?, enabled?, priority?, cells: Record<factId, ConditionPredicate>, target?, output?, effects? }], defaultTarget?, defaultOutput?, defaultEffects? }\`. Omitted cells act as wildcard \`any\`.`,
-    "- `compute`: `{ assignments: [{ id, key, expr: DerivedExpr }], next }`. `DerivedExpr` supports `fact`, `const`, `sum`, `weightedSum`, `clamp`, `coalesce`, `mapValue`, and `dateDiff`.",
+    "- `compute`: `{ assignments: [{ id, key, expr: DerivedExpr }], next }`. `DerivedExpr` supports `fact`, `const`, `sum`, `weightedSum`, `clamp`, `coalesce`, `mapValue`, `dateDiff`, and `dateAdd`.",
+    "- Branch rules, decision rows, transitions, and terminals accept an `outputExpressions` object keyed by outcome field. Branch, decision, and step defaults use `defaultOutputExpressions`. Use `truthy` and `falsy` for raw JavaScript truthiness and `isValid` to check a catalog fact's value type.",
     `- \`step\`: Interactive wait state \`{ screen?, transitions: [{ id, label?, event, when?, target, output?, effects? }], defaultOutput?, defaultEffects? }\`. Halts with \`status: "waiting_for_event"\` until resumed with \`currentState\` + \`event\`.`,
     "- `subflow`: Invokes a child flow `{ flowRef: { flowId, version?, pinnedLogicHash? }, inputMap?, outputRoutes: Record<exitPort, targetStateId>, defaultTarget?, stub? }`.",
     "- `terminal`: `{ exitPort, output?, effects? }`.",

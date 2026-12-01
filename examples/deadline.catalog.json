@@ -1,0 +1,25 @@
+{
+  "version": "1",
+  "defaultTimezone": "Asia/Kolkata",
+  "sources": {},
+  "facts": {
+    "req.applicationAt": {
+      "namespace": "req",
+      "label": "Application date",
+      "valueType": "date",
+      "storedTimezone": "Asia/Kolkata"
+    },
+    "req.deadlineDays": {
+      "namespace": "req",
+      "label": "Days from application",
+      "valueType": "number",
+      "coercion": "numericString"
+    },
+    "req.fixedAt": {
+      "namespace": "req",
+      "label": "Fixed deadline",
+      "valueType": "date",
+      "storedTimezone": "Asia/Kolkata"
+    }
+  }
+}

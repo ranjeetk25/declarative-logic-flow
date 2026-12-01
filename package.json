@@ -1,6 +1,6 @@
 {
   "name": "declarative-logic-flow",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Portable declarative state-flow and decision-matrix engine with MySQL JSON adapters, shadcn/ui visual studio, bulk contract testing, QA spec export, and cross-app MCP/AI authoring.",
   "license": "MIT",
   "type": "module",
@@ -55,6 +55,7 @@
   },
   "files": [
     "dist",
+    "examples",
     "README.md",
     "LICENSE"
   ],
@@ -62,18 +63,14 @@
     "test": "bun test",
     "typecheck": "tsgo --noEmit && tsgo -p tsconfig.core.json --noEmit",
     "lint": "biome check src tests",
-    "build": "tsup"
+    "build": "tsup && bun run build:studio",
+    "build:studio": "esbuild src/studio/client.tsx --bundle --minify --define:global=globalThis --outfile=dist/studio/studio.js && tailwindcss --config src/studio/tailwind.config.cjs --input src/studio/studio.css --output dist/studio/studio.css --minify"
   },
   "dependencies": {
-    "class-variance-authority": "^0.7.1",
-    "clsx": "^2.1.1",
-    "covertable": "^2.2.1",
-    "elkjs": "^0.10.0",
     "fast-check": "^3.23.2",
     "pako": "^2.1.0",
-    "tailwind-merge": "^2.6.0",
-    "zod": "^3.25.76",
-    "zod-to-json-schema": "^3.25.2"
+    "re2js": "^2.10.0",
+    "zod": "^4.6.7"
   },
   "peerDependencies": {
     "@modelcontextprotocol/ext-apps": "^2.0.0",
@@ -86,26 +83,74 @@
     "@radix-ui/react-tabs": "^1.1.0",
     "@radix-ui/react-tooltip": "^1.1.0",
     "@xyflow/react": "^12.12.0",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "elkjs": "^0.10.0",
     "lucide-react": "^0.456.0",
     "mysql2": "^3.11.4",
     "react": "^18.3.1 || ^19.0.0",
-    "react-dom": "^18.3.1 || ^19.0.0"
+    "react-dom": "^18.3.1 || ^19.0.0",
+    "tailwind-merge": "^2.6.0"
   },
   "peerDependenciesMeta": {
-    "@modelcontextprotocol/ext-apps": { "optional": true },
-    "@modelcontextprotocol/sdk": { "optional": true },
-    "@radix-ui/react-dialog": { "optional": true },
-    "@radix-ui/react-popover": { "optional": true },
-    "@radix-ui/react-select": { "optional": true },
-    "@radix-ui/react-slider": { "optional": true },
-    "@radix-ui/react-slot": { "optional": true },
-    "@radix-ui/react-tabs": { "optional": true },
-    "@radix-ui/react-tooltip": { "optional": true },
-    "@xyflow/react": { "optional": true },
-    "lucide-react": { "optional": true },
-    "mysql2": { "optional": true },
-    "react": { "optional": true },
-    "react-dom": { "optional": true }
+    "@modelcontextprotocol/ext-apps": {
+      "optional": true
+    },
+    "@modelcontextprotocol/sdk": {
+      "optional": true
+    },
+    "@radix-ui/react-dialog": {
+      "optional": true
+    },
+    "@radix-ui/react-popover": {
+      "optional": true
+    },
+    "@radix-ui/react-select": {
+      "optional": true
+    },
+    "@radix-ui/react-slider": {
+      "optional": true
+    },
+    "@radix-ui/react-slot": {
+      "optional": true
+    },
+    "@radix-ui/react-tabs": {
+      "optional": true
+    },
+    "@radix-ui/react-tooltip": {
+      "optional": true
+    },
+    "@xyflow/react": {
+      "optional": true
+    },
+    "class-variance-authority": {
+      "optional": true
+    },
+    "clsx": {
+      "optional": true
+    },
+    "elkjs": {
+      "optional": true
+    },
+    "lucide-react": {
+      "optional": true
+    },
+    "mysql2": {
+      "optional": true
+    },
+    "react": {
+      "optional": true
+    },
+    "react-dom": {
+      "optional": true
+    },
+    "tailwind-merge": {
+      "optional": true
+    }
+  },
+  "overrides": {
+    "cross-spawn": "^7.1.2",
+    "esbuild": "^0.28.2"
   },
   "devDependencies": {
     "@biomejs/biome": "^1.9.4",
@@ -123,10 +168,18 @@
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
     "@xyflow/react": "^12.12.1",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "covertable": "^2.2.1",
+    "dayjs": "^1.11.23",
+    "elkjs": "^0.10.0",
+    "esbuild": "^0.28.2",
     "lucide-react": "^0.456.0",
     "mysql2": "^3.24.6",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
+    "tailwind-merge": "^2.6.0",
+    "tailwindcss": "^3.4.17",
     "tsup": "^8.5.1",
     "typescript": "^5.6.2"
   }

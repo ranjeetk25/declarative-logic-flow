@@ -104,6 +104,8 @@ export interface FactDef {
   description?: string;
   group?: string;
   valueType: FactValueType;
+  /** Opt in to accepting finite numbers encoded as nonblank strings. */
+  coercion?: "numericString";
   nullable?: boolean;
   allowedValues?: readonly FactEnumOption[];
   /** For `namespace === "db"`: source ID from `FactCatalog.sources`. */

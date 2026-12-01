@@ -134,9 +134,10 @@ export class MemoryStorageAdapter
   }
 
   async recordExecution(receipt: ExecutionReceipt): Promise<void> {
-    if (this.executions.has(receipt.traceId))
-      throw new Error(`Execution trace "${receipt.traceId}" already exists.`);
-    this.executions.set(receipt.traceId, structuredClone(receipt));
+    const id = receipt.executionId ?? receipt.traceId;
+    if (this.executions.has(id))
+      throw new Error(`Execution receipt "${id}" already exists.`);
+    this.executions.set(id, structuredClone(receipt));
   }
   async listExecutions(
     flowId: string,
@@ -340,24 +341,30 @@ class FileReleaseStore implements ReleaseStore {
     );
   }
 
-  mirrorLegacyFiles(flowId: string, version: number): Promise<void> {
+  mirrorLegacyFiles(flowId: string, version?: number): Promise<void> {
     return this.writes.run(() =>
       this.withDirectoryLock(async () => {
         const snapshot = await this.read(flowId);
-        const record = snapshot?.versions.find(
-          (item) => item.version === version,
+        if (!snapshot) return;
+        const records = snapshot.versions.filter(
+          (record) => version === undefined || record.version === version,
         );
-        if (!record) return;
+        if (!records.length) return;
         await mkdir(this.versionsDir, { recursive: true });
-        await atomicWrite(
-          join(this.versionsDir, `${flowId}.v${version}${FLOW_EXTENSION}`),
-          record.document,
-        );
-        if (snapshot?.release.activeVersion === version) {
+        for (const record of records) {
           await atomicWrite(
-            join(this.directory, `${flowId}${FLOW_EXTENSION}`),
+            join(
+              this.versionsDir,
+              `${flowId}.v${record.version}${FLOW_EXTENSION}`,
+            ),
             record.document,
           );
+          if (snapshot.release.activeVersion === record.version) {
+            await atomicWrite(
+              join(this.directory, `${flowId}${FLOW_EXTENSION}`),
+              record.document,
+            );
+          }
         }
       }),
     );
@@ -380,9 +387,10 @@ export class FileStorageAdapter
   }
 
   async recordExecution(receipt: ExecutionReceipt): Promise<void> {
-    assertSafeFlowId(receipt.traceId);
+    const id = receipt.executionId ?? receipt.traceId;
+    assertSafeFlowId(id);
     await mkdir(this.executionDir, { recursive: true });
-    const target = join(this.executionDir, `${receipt.traceId}.json`);
+    const target = join(this.executionDir, `${id}.json`);
     const temporary = `${target}.${randomUUID()}.tmp`;
     try {
       await writeFile(temporary, JSON.stringify(receipt), {
@@ -434,7 +442,17 @@ export class FileStorageAdapter
   ) {
     assertSafeFlowId(document.id);
     const saved = await super.saveFlow(document, opts);
-    await this.files.mirrorLegacyFiles(document.id, saved.version);
+    try {
+      await this.files.mirrorLegacyFiles(document.id, saved.version);
+    } catch {
+      // The release is committed. Repair projections separately without retrying the save.
+    }
     return saved;
+  }
+
+  /** Rebuild legacy projections from the authoritative release after a mirror failure. */
+  repairLegacyFiles(flowId: string): Promise<void> {
+    assertSafeFlowId(flowId);
+    return this.files.mirrorLegacyFiles(flowId);
   }
 }

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   MemoryStorageAdapter,
   createDynamicLogicRunner,
+  createExpressRouter,
   createFetchHandler,
   createLogicRunner,
 } from "../src/connector";
@@ -149,6 +150,10 @@ describe("ground of truth connector", () => {
         .status,
     ).toBe(403);
     expect(
+      (await viewer(new Request("http://localhost/flows/example/qa-pack")))
+        .status,
+    ).toBe(403);
+    expect(
       (
         await viewer(
           new Request("http://localhost/flows/example/execute", {
@@ -173,7 +178,107 @@ describe("ground of truth connector", () => {
     ).toBe(400);
   });
 
-  test("phase-three timeouts are typed and effects receive deterministic keys", async () => {
+  test("compatibility routes need authorization and use trusted live execution context", async () => {
+    const closed = createFetchHandler({ catalog, document });
+    const execute = () =>
+      new Request("http://localhost/execute", { method: "POST", body: "{}" });
+    expect((await closed(execute())).status).toBe(403);
+    const trusted = createFetchHandler({
+      catalog,
+      document,
+      authenticate: () => ({ actor: "releaser", capability: "releaser" }),
+      resolveLiveExecutionContext(_input, flowId, principal) {
+        expect(flowId).toBe(document.id);
+        expect(principal.actor).toBe("releaser");
+        return { clock: { nowIso: "2026-01-01T12:00:00.000Z" } };
+      },
+    });
+    const response = await trusted(execute());
+    expect(response.status).toBe(200);
+    expect((await response.json()).trace.clock.nowIso).toBe(
+      "2026-01-01T12:00:00.000Z",
+    );
+  });
+
+  test("managed dry runs and publishing accept stored documents without optional payload fields", async () => {
+    const storage = new MemoryStorageAdapter([document]);
+    const active = await storage.getRelease(document.id);
+    await storage.saveDraft(document.id, document, {
+      actor: "author",
+      expectedActiveVersion: active?.activeVersion,
+    });
+    const handler = createFetchHandler({
+      catalog,
+      storage,
+      authenticate: () => ({ actor: "author", capability: "author" }),
+    });
+    const request = (action: string, body: object) =>
+      handler(
+        new Request(`http://localhost/flows/${document.id}/${action}`, {
+          method: "POST",
+          body: JSON.stringify(body),
+        }),
+      );
+    expect((await request("dry-run", { target: "draft" })).status).toBe(200);
+    expect((await request("publish", {})).status).toBe(200);
+  });
+
+  test("enforces raw request limits on both HTTP adapters", async () => {
+    const config = {
+      catalog,
+      document,
+      authorize: () => true,
+      maxRequestBytes: 24,
+    };
+    const body = JSON.stringify({ req: { name: "Example" } });
+    const fetch = createFetchHandler(config);
+    const response = await fetch(
+      new Request("http://localhost/dry-run", { method: "POST", body }),
+    );
+    expect(response.status).toBe(413);
+    const express = createExpressRouter(config);
+    const callbacks = new Map<string, (chunk?: unknown) => void>();
+    const res = { statusCode: 0 };
+    const request = express(
+      {
+        method: "POST",
+        path: "/dry-run",
+        on: (event, next) => {
+          callbacks.set(event, next);
+        },
+      },
+      res,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(callbacks.has("data")).toBe(true);
+    callbacks.get("data")?.(body.slice(0, 12));
+    callbacks.get("data")?.(body.slice(12));
+    callbacks.get("end")?.();
+    await request;
+    expect(res.statusCode).toBe(413);
+  });
+
+  test("records individual receipts in a shared trace", async () => {
+    const storage = new MemoryStorageAdapter([document]);
+    const runner = createLogicRunner({
+      catalog,
+      document,
+      executionAuditStore: storage,
+    });
+    const traceId = "12345678901234567890123456789012";
+    await runner.execute({ traceId, dryRun: true });
+    await runner.execute({ traceId });
+    const receipts = await storage.listExecutions(document.id);
+    expect(receipts.map((receipt) => receipt.traceId)).toEqual([
+      traceId,
+      traceId,
+    ]);
+    expect(new Set(receipts.map((receipt) => receipt.executionId)).size).toBe(
+      2,
+    );
+  });
+
+  test("phase-three timeouts are typed and effects need stable request keys for HTTP", async () => {
     const withEffect = createLogicDocument({
       id: "effects",
       name: "Effects",
@@ -191,6 +296,7 @@ describe("ground of truth connector", () => {
       },
     });
     const seen: string[] = [];
+    let waitForTimeout = false;
     const runner = createLogicRunner({
       document: withEffect,
       catalog,
@@ -199,18 +305,35 @@ describe("ground of truth connector", () => {
       effectExecutor: {
         async execute(effects) {
           seen.push(effects[0]?.idempotencyKey ?? "");
-          await new Promise(() => {});
+          if (waitForTimeout) await new Promise(() => {});
         },
       },
     });
     const result = await runner.execute({
       traceId: "12345678901234567890123456789012",
+      requireEffectIdempotencyKey: true,
     });
-    expect(result.cause).toEqual({
+    expect(result.cause).toMatchObject({ code: "IDEMPOTENCY_KEY_REQUIRED" });
+    expect(seen).toHaveLength(0);
+    const request = {
+      requireEffectIdempotencyKey: true,
+      idempotencyKey: "application-decision-42",
+      actor: "worker",
+      entityIds: { applicationId: "42" },
+    };
+    await runner.execute(request);
+    await runner.execute(request);
+    await runner.execute({ ...request, actor: "other-worker" });
+    expect(seen).toHaveLength(3);
+    expect(seen[0]).toBe(seen[1]);
+    expect(seen[0]).not.toBe(seen[2]);
+    expect(seen[0]).toEndWith(":0:notify");
+    waitForTimeout = true;
+    const timedOut = await runner.execute(request);
+    expect(timedOut.cause).toEqual({
       kind: "Timeout",
       phase: "executeEffects",
       timeoutMs: 5,
     });
-    expect(seen).toEqual(["12345678901234567890123456789012:0:notify"]);
   });
 });

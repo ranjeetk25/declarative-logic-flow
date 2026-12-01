@@ -196,6 +196,7 @@ export interface SaveDraftOptions {
   actor: string;
   reason?: string;
   expectedDraftHash?: string | null;
+  expectedActiveVersion?: number | null;
   ownership?: FlowOwnership;
 }
 
@@ -249,6 +250,8 @@ export interface ImportBundleOptions extends FlowTransition {
 
 export type ExecutionMode = "active" | "shadow" | "dry_run";
 export interface ExecutionReceipt {
+  /** Unique execution identity. Older receipts are keyed by trace ID. */
+  executionId?: string;
   traceId: string;
   flowId: string;
   version: number | null;
@@ -406,6 +409,8 @@ export interface LogicRunnerExecuteInput {
   traceId?: string;
   /** Stable host request key for retries across different traces. */
   idempotencyKey?: string;
+  /** Require a stable key before dispatching effects. */
+  requireEffectIdempotencyKey?: boolean;
   requestId?: string;
   actor?: string;
 }

@@ -1,4 +1,7 @@
-import { make as makeCovertable } from "covertable";
+import {
+  makeAsync as iterateCovertable,
+  make as makeCovertable,
+} from "covertable";
 import * as fc from "fast-check";
 import { canonicalizeJson, isForbiddenObjectKey } from "../core/canonical";
 import type { FactCatalog, FactDef } from "../core/catalog";
@@ -8,6 +11,7 @@ import {
   parseToEpochMs,
   toCalendarDateString,
 } from "../core/dates";
+import { logicDocumentBudgetError } from "../core/logicDocumentBudget";
 import { extractFactManifest } from "../core/manifest";
 import {
   type ClockInput,
@@ -18,16 +22,23 @@ import {
   type LogicDocument,
   NOT_SET_SENTINEL,
 } from "../core/types";
-import type {
-  BulkGeneratorOptions,
-  DomainConstraint,
-  GeneratedTestCase,
+import {
+  BulkGenerationLimitError,
+  type BulkGeneratorOptions,
+  type DomainConstraint,
+  type GeneratedTestCase,
 } from "./types";
 
 const DEFAULT_ANCHOR_NOW_ISO = "2026-11-25T12:00:00.000Z";
 const DEFAULT_CARTESIAN_LIMIT = 1000;
 const DEFAULT_FUZZ_SEED = 42;
 const DEFAULT_FUZZ_COUNT = 30;
+const MAX_BOUNDED_FACTS = 24;
+const MAX_BOUNDED_DOMAIN_VALUES = 64;
+const MAX_BOUNDED_AST_ENTRIES = 256;
+const MAX_BOUNDED_PAIR_COMBINATIONS = 1_024;
+const MAX_BOUNDED_OPTIONS_COUNT = 1_000;
+const MAX_BOUNDED_CASES = 2_000;
 const MS_PER_HOUR = 3_600_000;
 const MS_PER_DAY = 86_400_000;
 
@@ -36,6 +47,18 @@ const MS_PER_DAY = 86_400_000;
  * generated `db`/`req` snapshot (used to exercise missing-key fuzzing & `isNotSet`).
  */
 export const OMITTED_FACT_SENTINEL: unique symbol = Symbol("OMITTED_FACT");
+
+function checkGenerationBudget(
+  bounded: boolean | undefined,
+  count: number,
+  max: number,
+  label: string,
+): void {
+  if (bounded && count > max)
+    throw new BulkGenerationLimitError(
+      `Bulk generation exceeds the ${max} ${label} limit.`,
+    );
+}
 
 interface ScannedPredicate {
   factId?: string;
@@ -476,14 +499,36 @@ export function buildCandidateDomains(
   catalog: FactCatalog,
   options?: BulkGeneratorOptions,
 ): Record<string, unknown[]> {
+  if (options?.bounded) {
+    const message = logicDocumentBudgetError(doc);
+    if (message) throw new BulkGenerationLimitError(message);
+  }
   const inputFactIds = collectInputFactIds(doc, catalog);
+  checkGenerationBudget(
+    options?.bounded,
+    inputFactIds.length,
+    MAX_BOUNDED_FACTS,
+    "input facts",
+  );
   const scan = scanDocumentAst(doc);
+  checkGenerationBudget(
+    options?.bounded,
+    scan.predicates.length + scan.dateDiffs.length,
+    MAX_BOUNDED_AST_ENTRIES,
+    "predicates and date operations",
+  );
   const anchor = resolveAnchorClock(doc, catalog, options);
   const domains: Record<string, unknown[]> = {};
 
   for (const factId of inputFactIds) {
     const override = options?.domainOverrides?.[factId];
     if (override && override.length > 0) {
+      checkGenerationBudget(
+        options?.bounded,
+        override.length,
+        MAX_BOUNDED_DOMAIN_VALUES,
+        "values per input domain",
+      );
       domains[factId] = deduplicateValues(override);
       continue;
     }
@@ -502,6 +547,12 @@ export function buildCandidateDomains(
         break;
       }
       case "enum": {
+        checkGenerationBudget(
+          options?.bounded,
+          factDef.allowedValues?.length ?? 0,
+          MAX_BOUNDED_DOMAIN_VALUES,
+          "values per input domain",
+        );
         const enumVals: unknown[] = (factDef.allowedValues ?? []).map(
           (v) => v.value,
         );
@@ -585,6 +636,14 @@ export function buildCandidateDomains(
     }
   }
 
+  for (const domain of Object.values(domains)) {
+    checkGenerationBudget(
+      options?.bounded,
+      domain.length,
+      MAX_BOUNDED_DOMAIN_VALUES,
+      "values per input domain",
+    );
+  }
   return domains;
 }
 
@@ -728,6 +787,7 @@ function generatePairwiseRows(
   factIds: readonly string[],
   domains: Readonly<Record<string, readonly unknown[]>>,
   constraints?: readonly DomainConstraint[],
+  bounded?: boolean,
 ): Record<string, unknown>[] {
   if (factIds.length === 0) {
     const empty: Record<string, unknown> = {};
@@ -749,13 +809,24 @@ function generatePairwiseRows(
   }
 
   const factors: Record<string, unknown[]> = {};
+  let values = 0;
+  let pairs = 0;
   for (const id of factIds) {
     const domain = domains[id];
-    factors[id] = domain && domain.length > 0 ? [...domain] : [null];
+    const effectiveDomain = domain && domain.length > 0 ? [...domain] : [null];
+    pairs += values * effectiveDomain.length;
+    values += effectiveDomain.length;
+    checkGenerationBudget(
+      bounded,
+      pairs,
+      MAX_BOUNDED_PAIR_COMBINATIONS,
+      "pairwise combinations",
+    );
+    factors[id] = effectiveDomain;
   }
 
   const hasConstraints = Boolean(constraints && constraints.length > 0);
-  const rawRows = makeCovertable(factors, {
+  const pairwiseOptions = {
     postFilter: hasConstraints
       ? (row: Record<string, unknown>) => {
           for (const id of factIds) {
@@ -766,9 +837,25 @@ function generatePairwiseRows(
           return passesConstraints(row, constraints);
         }
       : undefined,
-  });
+  };
+  if (bounded) {
+    const rows: Record<string, unknown>[] = [];
+    let generated = 0;
+    for (const row of iterateCovertable(factors, pairwiseOptions)) {
+      checkGenerationBudget(
+        true,
+        ++generated,
+        MAX_BOUNDED_CASES,
+        "pairwise cases",
+      );
+      if (passesConstraints(row, constraints)) rows.push(row);
+    }
+    return rows;
+  }
 
-  return rawRows.filter((row) => passesConstraints(row, constraints));
+  return makeCovertable(factors, pairwiseOptions).filter((row) =>
+    passesConstraints(row, constraints),
+  );
 }
 
 function buildFuzzArbitraryForFact(factDef?: FactDef): fc.Arbitrary<unknown> {
@@ -872,8 +959,8 @@ export function generateDateBoundaryTestCases(
   catalog: FactCatalog,
   options?: BulkGeneratorOptions,
 ): GeneratedTestCase[] {
-  const inputFactIds = collectInputFactIds(doc, catalog);
   const domains = buildCandidateDomains(doc, catalog, options);
+  const inputFactIds = collectInputFactIds(doc, catalog);
   const baseline = pickBaselineFlatFacts(
     inputFactIds,
     domains,
@@ -889,12 +976,19 @@ export function generateDateBoundaryTestCases(
   const cases: GeneratedTestCase[] = [];
   const seenSignatures = new Set<string>();
   let seq = 1;
+  let attempts = 0;
 
   const pushDateCase = (
     flat: Record<string, unknown>,
     clock: ClockInput,
     description: string,
   ) => {
+    checkGenerationBudget(
+      options?.bounded,
+      ++attempts,
+      MAX_BOUNDED_CASES,
+      "date cases",
+    );
     if (!passesConstraints(flat, options?.constraints)) return;
     const snapshot = splitFlatFactsToSnapshot(flat);
     const sig = canonicalizeJson({ snapshot, clock });
@@ -1073,8 +1167,8 @@ export function generateAstSeedTestCases(
   catalog: FactCatalog,
   options?: BulkGeneratorOptions,
 ): GeneratedTestCase[] {
-  const inputFactIds = collectInputFactIds(doc, catalog);
   const domains = buildCandidateDomains(doc, catalog, options);
+  const inputFactIds = collectInputFactIds(doc, catalog);
   const baseline = pickBaselineFlatFacts(
     inputFactIds,
     domains,
@@ -1088,8 +1182,15 @@ export function generateAstSeedTestCases(
   };
 
   const seedsByFact = new Map<string, unknown[]>();
+  let attempts = 0;
   const addSeed = (factId: string | undefined, value: unknown) => {
     if (!factId || factId.startsWith("derived.")) return;
+    checkGenerationBudget(
+      options?.bounded,
+      ++attempts,
+      MAX_BOUNDED_CASES,
+      "AST seeds",
+    );
     const list = seedsByFact.get(factId) ?? [];
     list.push(value);
     seedsByFact.set(factId, list);
@@ -1160,6 +1261,22 @@ export function generateAstSeedTestCases(
         addSeed(factId, null);
         addSeed(factId, "");
         addSeed(factId, baseline[factId] ?? "present");
+        break;
+      case "truthy":
+      case "falsy":
+      case "isValid":
+        for (const value of [
+          OMITTED_FACT_SENTINEL,
+          null,
+          "",
+          0,
+          "0",
+          false,
+          "invalid",
+          baseline[factId],
+        ]) {
+          addSeed(factId, value);
+        }
         break;
       case "isEmpty":
       case "isNotEmpty":
@@ -1269,8 +1386,27 @@ export function generateBulkTestCases(
 ): GeneratedTestCase[] {
   const strategy = options?.strategy ?? "hybrid";
   const cartesianLimit = options?.cartesianLimit ?? DEFAULT_CARTESIAN_LIMIT;
-  const inputFactIds = collectInputFactIds(doc, catalog);
+  if (options?.bounded) {
+    const fuzzCount = options.fuzzCount ?? DEFAULT_FUZZ_COUNT;
+    if (
+      !Number.isSafeInteger(cartesianLimit) ||
+      cartesianLimit < 1 ||
+      !Number.isSafeInteger(fuzzCount) ||
+      fuzzCount < 0
+    ) {
+      throw new BulkGenerationLimitError(
+        "Bulk generation requires valid integer case counts.",
+      );
+    }
+    checkGenerationBudget(
+      true,
+      Math.max(cartesianLimit, fuzzCount),
+      MAX_BOUNDED_OPTIONS_COUNT,
+      "requested cases per strategy",
+    );
+  }
   const domains = buildCandidateDomains(doc, catalog, options);
+  const inputFactIds = collectInputFactIds(doc, catalog);
   const anchor = resolveAnchorClock(doc, catalog, options);
   const clock: ClockInput = {
     nowIso: anchor.nowIso,
@@ -1292,6 +1428,7 @@ export function generateBulkTestCases(
         inputFactIds,
         domains,
         options?.constraints,
+        options?.bounded,
       );
       return rowsToCases(rows, "pairwise", clock);
     }
@@ -1321,7 +1458,12 @@ export function generateBulkTestCases(
               clock,
             )
           : rowsToCases(
-              generatePairwiseRows(inputFactIds, domains, options?.constraints),
+              generatePairwiseRows(
+                inputFactIds,
+                domains,
+                options?.constraints,
+                options?.bounded,
+              ),
               "pairwise",
               clock,
             );
@@ -1334,6 +1476,15 @@ export function generateBulkTestCases(
         clock,
       );
 
+      checkGenerationBudget(
+        options?.bounded,
+        combinatorialCases.length +
+          dateCases.length +
+          astCases.length +
+          fuzzCases.length,
+        MAX_BOUNDED_CASES,
+        "total cases",
+      );
       return [...combinatorialCases, ...dateCases, ...astCases, ...fuzzCases];
     }
   }

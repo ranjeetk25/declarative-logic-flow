@@ -1,0 +1,37 @@
+@import "@xyflow/react/dist/style.css";
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    color-scheme: light;
+    --background: 216 28% 96%;
+    --foreground: 218 38% 16%;
+    --card: 0 0% 100%;
+    --card-foreground: 218 38% 16%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 218 38% 16%;
+    --primary: 206 72% 33%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 210 28% 89%;
+    --secondary-foreground: 218 38% 16%;
+    --muted: 215 30% 92%;
+    --muted-foreground: 218 23% 36%;
+    --accent: 203 58% 90%;
+    --accent-foreground: 218 38% 16%;
+    --destructive: 1 67% 42%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 214 23% 80%;
+    --input: 214 23% 74%;
+    --ring: 206 72% 33%;
+  }
+
+  * {
+    @apply border-border;
+  }
+  body {
+    @apply bg-background text-foreground antialiased;
+  }
+}

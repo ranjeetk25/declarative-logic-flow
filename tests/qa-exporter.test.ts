@@ -8,6 +8,7 @@ import { defineFactCatalog } from "../src/core/catalog";
 import { createLogicDocument } from "../src/core/manifest";
 import type { LogicDocument } from "../src/core/types";
 import { generateQaAutomationPack } from "../src/qa";
+import { generateShareableQaAutomationPack } from "../src/qa/exporter";
 
 const tempDirs: string[] = [];
 
@@ -274,6 +275,23 @@ function buildQaDocV2(): LogicDocument {
 }
 
 describe("generateQaAutomationPack", () => {
+  test("shareable automation uses synthetic cases and omits stored fixtures", () => {
+    const doc = buildQaDocV1();
+    const pack = generateShareableQaAutomationPack(doc, {
+      catalog: buildQaCatalog(),
+      endpointPath: "/flows/qa-flow/dry-run",
+      dryRunTarget: "v1",
+    });
+    expect(pack.vectors.length).toBeGreaterThan(0);
+    expect(pack.vectors.every((vector) => vector.source !== "golden")).toBe(
+      true,
+    );
+    expect(JSON.stringify(pack)).not.toContain(
+      doc.contract.conformanceVectors[0]?.description,
+    );
+    expect(pack.playwrightSpecTs).toContain('target: "v1",');
+  });
+
   test("produces OpenAPI 3.1.0 derived from manifest, catalog, exitPorts, and outputs", () => {
     const catalog = buildQaCatalog();
     const doc = buildQaDocV1();

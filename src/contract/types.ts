@@ -22,6 +22,8 @@ export interface DomainConstraint {
 
 export interface BulkGeneratorOptions {
   strategy?: BulkGenerationStrategy;
+  /** Bound synthesis for untrusted documents and network requests. */
+  bounded?: boolean;
   cartesianLimit?: number;
   fuzzSeed?: number;
   fuzzCount?: number;
@@ -30,6 +32,8 @@ export interface BulkGeneratorOptions {
   /** Custom fact value overrides for specific fact IDs. */
   domainOverrides?: Readonly<Record<string, readonly unknown[]>>;
 }
+
+export class BulkGenerationLimitError extends RangeError {}
 
 export interface GeneratedTestCase {
   id: string;

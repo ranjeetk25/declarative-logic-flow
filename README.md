@@ -2,10 +2,86 @@
 
 Portable, declarative state-flow & decision-matrix engine with MySQL 8 JSON adapters, shadcn/ui visual studio, bulk property/combinatorial testing, QA spec exporters, and cross-app MCP + OAuth 2.1 + OpenAPI 3.1 AI authoring (ChatGPT, Claude, and Gemini).
 
+## Try the deadline flow
+
+```sh
+npm install declarative-logic-flow
+cd node_modules/declarative-logic-flow
+node dist/cli.js test examples/deadline.flow.json --catalog examples/deadline.catalog.json
+node dist/cli.js studio examples/deadline.flow.json --catalog examples/deadline.catalog.json
+```
+
+Open the loopback URL printed by Studio. Select **Select fee deadline** on the canvas to see each rule's conditions and computed output. **Save** downloads the edited JSON. The CLI ships the browser bundle and styles.
+
+### Compute a deadline in the flow
+
+The example has a fixed MIT deadline followed by a days-from-application MIT deadline. The two row IDs identify their paths in the trace. Both return the business rule `MIT`.
+
+```ts
+import { evaluateFlowWithOutput, type BranchRule } from "declarative-logic-flow/core";
+import { z } from "zod";
+
+const outcome = z.object({
+  rule: z.enum(["MIT", "FALLBACK"]),
+  deadline: z.string().nullable(),
+});
+
+const applicationRule = {
+  id: "mit-application-days",
+  when: {
+    op: "all",
+    conditions: [
+      { op: "truthy", fact: "req.applicationAt" },
+      { op: "truthy", fact: "req.deadlineDays" },
+    ],
+  },
+  target: "done",
+  output: { rule: "MIT" },
+  outputExpressions: {
+    deadline: {
+      kind: "dateAdd",
+      fact: "req.applicationAt",
+      days: { kind: "fact", fact: "req.deadlineDays" },
+      timezone: "Asia/Kolkata",
+      endOfDay: true,
+    },
+  },
+} satisfies BranchRule<Pick<z.infer<typeof outcome>, "rule">>;
+
+const result = evaluateFlowWithOutput(flow, {
+  snapshot: {
+    db: {},
+    req: { applicationAt: "2026-11-25 23:30:00", deadlineDays: "5" },
+  },
+  clock: { nowIso: "2026-12-01T00:00:00Z" },
+}, outcome, catalog);
+
+if (result.status === "completed") {
+  const { rule, deadline } = result.outcome;
+  // "MIT", "2026-11-30T18:29:59.999Z"
+}
+```
+
+Load `flow` with `LogicDocumentSchema.parse` from `declarative-logic-flow/schema` and construct `catalog` with `defineFactCatalog` from `declarative-logic-flow/core`. See the [flow](examples/deadline.flow.json) and the [catalog](examples/deadline.catalog.json) for the complete inputs.
+
+- `dateAdd` accepts a signed day count or `direction: -1` for subtraction. It rounds fractional days with `Math.round` after applying the direction. It returns a UTC ISO timestamp or `null` for invalid dates or offsets. The fact's `storedTimezone` determines how timestamps without offsets are read. The expression or flow timezone determines the local calendar day.
+- `truthy` and `falsy` read the raw JavaScript value. `isValid` checks the value against its catalog type. With `coercion: "numericString"` on a number fact, `"0"` stays truthy while numeric conditions and expressions see `0`. Invalid numeric text remains available to raw truthiness checks.
+- `outputExpressions` can be used on branch rules, decision rows, step transitions, and terminals. Defaults use `defaultOutputExpressions`. A computed field wins over a static field of the same name.
+- Omit `logic.variables` and `interface.inputs` when calling `createLogicDocument` to populate them from referenced facts. Use `inferFlowInputs` to inspect the minimal input list for an existing flow that still declares extra variables.
+
+## Install integrations
+
+Core, contract testing, QA export, and the standalone Studio CLI work with a plain install. Use `declarative-logic-flow/core` for the engine alone. Install peer dependencies for the integration you import.
+
+- For the MySQL adapter, run `npm install mysql2`.
+- For the MCP server or CLI, run `npm install @modelcontextprotocol/sdk @modelcontextprotocol/ext-apps`.
+- For the embedded React Studio, run `npm install react react-dom @xyflow/react elkjs lucide-react class-variance-authority clsx tailwind-merge @radix-ui/react-dialog @radix-ui/react-popover @radix-ui/react-select @radix-ui/react-slider @radix-ui/react-slot @radix-ui/react-tabs @radix-ui/react-tooltip`.
+- To run a generated Playwright spec, run `npm install --save-dev @playwright/test` in the project that will run it.
+
 ## Package Subpaths
 
 - `declarative-logic-flow/core` — Zero-DOM/zero-Node deterministic evaluator, RFC 8785 canonicalizer & `logicHash`, hyperrectangle static analyzer, signed date-offset evaluator (`Asia/Kolkata`, `UTC`, etc.), subflow extraction (`extractSubflowFromSelection`), and Mermaid generator.
-- `declarative-logic-flow/schema` — Zod v3 validators and OpenAI Structured Outputs (`additionalProperties: false`) strict JSON schema helper (`getOpenAiStrictJsonSchema`).
+- `declarative-logic-flow/schema` — Zod v4 validators, Draft-07 JSON Schema, and OpenAI Structured Outputs (`additionalProperties: false`) strict JSON schema helper (`getOpenAiStrictJsonSchema`).
 - `declarative-logic-flow/contract` — 4-tier bulk test generator (`cartesian`, `covertable` pairwise, `fast-check` fuzz, date/AST boundary seeds), coverage heatmaps, 3-tier trace parity assertions (`runMultiTierParityCheck`, `assertTraceParity`), and `#pako:` share URL codec.
 - `declarative-logic-flow/mysql` — Parameterized SQL query builder (`mysql2/promise` `.execute()` / `.query()` compatible) with polymorphic `{ answer, question }` normalization.
 - `declarative-logic-flow/connector` — Versioned memory and file storage, fixed and dynamic runners, and Fetch and Express adapters.
@@ -24,6 +100,14 @@ Use the Fetch or Express handler's `authenticate` hook to return the caller's ve
 Use the runner's `spanExporter` option to send completed spans to a host tracing system. Receipts include a redacted snapshot, its SHA-256 digest, and the selected branch's static output. Keep sensitive data in catalog-declared facts and use opaque request IDs for correlation.
 
 See [Ground of Truth](docs/GROUND_OF_TRUTH_PRD.md) for the full contract.
+
+## Upgrading to 0.1.1
+
+- Rule regexes use the RE2 syntax supported by RE2JS. Patterns have a 512-code-unit limit and a combined counted-repeat expansion limit of 128. Input strings have a 64 Ki-code-unit limit. Unsupported patterns, including backreferences and lookaround assertions, produce an evaluation error. Review existing regex rules before rollout.
+- Share links allow up to 512 KiB of encoded text and 2 MiB of decoded JSON. Document validation limits nesting to 64 levels and the total number of values to 50,000. The published package omits source maps.
+- Network bulk tests and QA exports cap input domains, pairwise planning, and synthesized cases. Direct callers can opt into the same budgets with `bounded: true` in `BulkGeneratorOptions`.
+- Configure the connector's `authenticate` guard for network routes. Use `trustCompatibilityMount: true` only when host middleware already protects the compatibility routes. Live HTTP requests reject caller-supplied clock and state. Use `resolveLiveExecutionContext` to provide server-owned values. Network QA packs require author access.
+- MCP HTTP requires a bearer verifier by default. For trusted local use, set `allowUnauthenticated: true` explicitly. Configure `allowedHosts` for hosts beyond loopback and `allowedOrigins` for cross-origin browser clients. Verified tokens need the appropriate `logic_flow_read` or `logic_flow_write` scope. HTTP saves stage drafts. Use the release workflow to publish and activate. `/llms.txt` and `/agent-prompt.md` require authentication by default. Set `protectDiscoveryEndpoints: true` to protect `/openapi.json` as well.
 
 ## Supported Logic Types
 

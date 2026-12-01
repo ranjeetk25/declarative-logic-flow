@@ -32,7 +32,7 @@ import {
   type StaticDiagnostic,
   type SubflowRef,
 } from "../core/types";
-import { parseLogicDocument } from "../schema";
+import { assertBoundedLogicDocument, parseLogicDocument } from "../schema";
 
 export interface ReleaseSnapshot {
   release: FlowReleaseState;
@@ -330,6 +330,15 @@ export class ReleaseLifecycle implements VersionedStorageAdapter {
     const document = prepareDocument(raw, flowId);
     return this.update(flowId, async (current) => {
       checkDraftHash(current, options.expectedDraftHash);
+      if (
+        options.expectedActiveVersion !== undefined &&
+        options.expectedActiveVersion !==
+          (current?.release.activeVersion ?? null)
+      ) {
+        throw new VersionConflictError(
+          `Active version changed for flow "${flowId}".`,
+        );
+      }
       const snapshot = current ?? emptySnapshot(document);
       const { release } = snapshot;
       if (options.ownership) {
@@ -509,6 +518,7 @@ export class ReleaseLifecycle implements VersionedStorageAdapter {
     requireTransition(options);
     const signer = this.options?.promotionSigner;
     if (!signer) throw new Error("Promotion signer is required.");
+    assertBoundedLogicDocument(bundle);
     await verifyLogicPromotionBundle(bundle, signer);
     const flowId = options.targetFlowId ?? bundle.document.id;
     const { version: _version, ...bundleDraft } = bundle.document;
@@ -598,6 +608,11 @@ export class ReleaseLifecycle implements VersionedStorageAdapter {
     raw: LogicDocument,
     opts?: { expectedVersion?: number; author?: string },
   ): Promise<{ version: number; logicHash: string }> {
+    if (this.options?.requireIndependentReleaser) {
+      throw new VersionConflictError(
+        "saveFlow cannot activate a version when independent release is required. Save a draft, publish it, and have an independent releaser activate it.",
+      );
+    }
     const document = prepareDocument(raw, raw.id);
     return this.update(document.id, async (current, reader) => {
       const currentVersion = latestVersion(current);

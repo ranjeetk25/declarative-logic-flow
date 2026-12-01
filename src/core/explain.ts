@@ -35,6 +35,12 @@ export function describeConditionNode(
       return `${subject} is set`;
     case "isNotSet":
       return `${subject} is missing`;
+    case "truthy":
+      return `${subject} is truthy`;
+    case "falsy":
+      return `${subject} is falsy`;
+    case "isValid":
+      return `${subject} has a valid value`;
     case "isEmpty":
       return `${subject} is empty`;
     case "isNotEmpty":

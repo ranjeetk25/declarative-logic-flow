@@ -27,7 +27,7 @@ import {
   type LogicDocument,
   MAX_SUBFLOW_DEPTH,
 } from "../core/types";
-import { generateQaAutomationPack } from "../qa";
+import { generateShareableQaAutomationPack } from "../qa/exporter";
 import { parseLogicDocument } from "../schema";
 import {
   type DynamicLogicRunner,
@@ -68,7 +68,7 @@ const PublishSchema = z
     activateImmediately: z.boolean().optional(),
     expectedDraftHash: Hash,
     parityStatus: z.enum(["unverified", "passed", "failed"]).optional(),
-    paritySummary: z.unknown(),
+    paritySummary: z.unknown().optional(),
   })
   .superRefine((body, ctx) => {
     if (body.activateImmediately && !body.reason?.trim())
@@ -87,11 +87,51 @@ const ModeSchema = TransitionSchema.extend({
 });
 const DryRunSchema = z.object({
   target: z.string().optional(),
-  document: z.unknown(),
+  document: z.unknown().optional(),
 });
 
 export class HttpBadRequestError extends Error {
   override name = "HttpBadRequestError";
+}
+
+export type LiveExecutionContextResolver = (
+  input: Readonly<LogicRunnerExecuteInput>,
+  flowId: string,
+  principal: FlowPrincipal,
+) =>
+  | Pick<LogicRunnerExecuteInput, "clock" | "currentState">
+  | Promise<Pick<LogicRunnerExecuteInput, "clock" | "currentState">>;
+
+export async function prepareLiveExecution(
+  input: LogicRunnerExecuteInput,
+  flowId: string,
+  principal?: FlowPrincipal,
+  resolveContext?: LiveExecutionContextResolver,
+): Promise<LogicRunnerExecuteInput> {
+  if (input.overrideDbSnapshot !== undefined)
+    throw new HttpBadRequestError(
+      "Live execution cannot override the database snapshot",
+    );
+  if (input.currentState !== undefined || input.clock !== undefined)
+    throw new HttpBadRequestError(
+      "Live execution requires server-controlled state and time",
+    );
+  if (
+    input.idempotencyKey !== undefined &&
+    (input.idempotencyKey.trim().length === 0 ||
+      input.idempotencyKey.length > 512)
+  )
+    throw new HttpBadRequestError("Invalid idempotency key");
+  const context =
+    principal && (await resolveContext?.(input, flowId, principal));
+  return {
+    ...input,
+    actor: principal?.actor,
+    currentState: context?.currentState,
+    clock: context?.clock,
+    dryRun: false,
+    requireEffectIdempotencyKey: true,
+  };
 }
 
 function normalizeTarget(target: string | null | undefined): string {
@@ -219,6 +259,7 @@ interface ManagementOptions {
     query: string,
   ) => Promise<EntitySearchResult[]>;
   principal?: FlowPrincipal;
+  resolveLiveExecutionContext?: LiveExecutionContextResolver;
 }
 
 async function describeSubflows(
@@ -395,6 +436,7 @@ export async function handleManagementRoute(
             limit: Math.min(100, Math.max(1, Number(query.get("limit")) || 20)),
           })) ?? []
         ).map((receipt) => ({
+          executionId: receipt.executionId,
           traceId: receipt.traceId,
           flowId: receipt.flowId,
           version: receipt.version,
@@ -580,12 +622,16 @@ export async function handleManagementRoute(
     }
     case "execute": {
       const input = validateInput(await readBody());
-      if (input.overrideDbSnapshot !== undefined)
-        throw new HttpBadRequestError(
-          "Live execution cannot override the database snapshot",
-        );
       return redactHttpEvaluation(
-        await runner.execute(flowId, { ...input, dryRun: false }),
+        await runner.execute(
+          flowId,
+          await prepareLiveExecution(
+            input,
+            flowId,
+            options.principal,
+            options.resolveLiveExecutionContext,
+          ),
+        ),
         catalog,
       );
     }
@@ -602,12 +648,13 @@ export async function handleManagementRoute(
         throw new FlowNotFoundError(
           `Flow "${flowId}" has no active declarative document`,
         );
-      return generateQaAutomationPack(document, {
+      return generateShareableQaAutomationPack(document, {
         catalog,
         baseUrl: options.qaBaseUrl,
         endpointPath:
           options.qaEndpointPath ??
-          `/flows/${encodeURIComponent(flowId)}/execute`,
+          `/flows/${encodeURIComponent(flowId)}/dry-run`,
+        dryRunTarget: target,
       });
     }
   }

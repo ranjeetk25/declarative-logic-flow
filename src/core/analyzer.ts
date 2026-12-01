@@ -1,5 +1,6 @@
 import { type FactCatalog, factNamespaceOf } from "./catalog";
 import { calendarDateToDayNumber, toCalendarDateString } from "./dates";
+import { INVALID_REGEX_MESSAGE, compileSafeRegex } from "./safeRegex";
 import { formatSubflowKey } from "./subflow";
 import {
   type ConditionNode,
@@ -108,6 +109,10 @@ function walkDerivedExprFacts(
     case "mapValue":
     case "dateDiff":
       visit(expr.fact);
+      break;
+    case "dateAdd":
+      visit(expr.fact);
+      walkDerivedExprFacts(expr.days, visit);
       break;
     case "sum":
     case "coalesce":
@@ -710,13 +715,8 @@ function stringMatchesPattern(
   >,
 ): boolean {
   if (pred.op === "regex") {
-    if (pred.value.length > 512) return false;
-    try {
-      const re = new RegExp(pred.value, pred.ignoreCase ? "i" : "");
-      return re.test(candidate);
-    } catch {
-      return false;
-    }
+    const matches = compileSafeRegex(pred.value, pred.ignoreCase ? "i" : "");
+    return matches?.(candidate) ?? false;
   }
   const hay = pred.ignoreCase ? candidate.toLowerCase() : candidate;
   const needle = pred.ignoreCase ? pred.value.toLowerCase() : pred.value;
@@ -1896,6 +1896,20 @@ export function analyzeLogicDocument(
       stateId: string,
       opts: { ruleId?: string; rowId?: string; fallbackFact?: string },
     ) => {
+      if (
+        pred.op === "regex" &&
+        !compileSafeRegex(pred.value, pred.ignoreCase ? "i" : "")
+      ) {
+        diagnostics.push({
+          severity: "error",
+          code: "INVALID_REGEX",
+          message: INVALID_REGEX_MESSAGE,
+          factId: pred.fact,
+          stateId,
+          ruleId: opts.ruleId,
+          rowId: opts.rowId,
+        });
+      }
       const factId =
         pred.op === "any" ? (pred.fact ?? opts.fallbackFact) : pred.fact;
       if (!factId) return;
@@ -1941,9 +1955,19 @@ export function analyzeLogicDocument(
     };
 
     for (const [stateId, state] of Object.entries(states)) {
+      const checkOutput = (
+        output: Readonly<Record<string, DerivedExpr>> | undefined,
+      ) => {
+        for (const expr of Object.values(output ?? {})) {
+          walkDerivedExprFacts(expr, (id) => checkFact(id, stateId));
+        }
+      };
+      if ("defaultOutputExpressions" in state)
+        checkOutput(state.defaultOutputExpressions);
       switch (state.kind) {
         case "branch":
           for (const rule of state.rules) {
+            checkOutput(rule.outputExpressions);
             walkConditionPredicates(rule.when, (pred) =>
               checkPredicateCatalog(pred, stateId, { ruleId: rule.id }),
             );
@@ -1952,6 +1976,7 @@ export function analyzeLogicDocument(
         case "decisionTable":
           for (const col of state.inputs) checkFact(col, stateId);
           for (const row of state.rows) {
+            checkOutput(row.outputExpressions);
             for (const [colKey, cell] of Object.entries(row.cells)) {
               checkPredicateCatalog(cell, stateId, {
                 rowId: row.id,
@@ -1969,6 +1994,7 @@ export function analyzeLogicDocument(
           break;
         case "step":
           for (const tr of state.transitions) {
+            checkOutput(tr.outputExpressions);
             if (tr.when) {
               walkConditionPredicates(tr.when, (pred) =>
                 checkPredicateCatalog(pred, stateId, { ruleId: tr.id }),
@@ -1984,6 +2010,7 @@ export function analyzeLogicDocument(
           }
           break;
         case "terminal":
+          checkOutput(state.outputExpressions);
           break;
       }
     }
