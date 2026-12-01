@@ -110,6 +110,10 @@ function walkDerivedExprFacts(
     case "dateDiff":
       visit(expr.fact);
       break;
+    case "dateAdd":
+      visit(expr.fact);
+      walkDerivedExprFacts(expr.days, visit);
+      break;
     case "sum":
     case "coalesce":
       for (const item of expr.inputs) walkDerivedExprFacts(item, visit);
@@ -1951,9 +1955,19 @@ export function analyzeLogicDocument(
     };
 
     for (const [stateId, state] of Object.entries(states)) {
+      const checkOutput = (
+        output: Readonly<Record<string, DerivedExpr>> | undefined,
+      ) => {
+        for (const expr of Object.values(output ?? {})) {
+          walkDerivedExprFacts(expr, (id) => checkFact(id, stateId));
+        }
+      };
+      if ("defaultOutputExpressions" in state)
+        checkOutput(state.defaultOutputExpressions);
       switch (state.kind) {
         case "branch":
           for (const rule of state.rules) {
+            checkOutput(rule.outputExpressions);
             walkConditionPredicates(rule.when, (pred) =>
               checkPredicateCatalog(pred, stateId, { ruleId: rule.id }),
             );
@@ -1962,6 +1976,7 @@ export function analyzeLogicDocument(
         case "decisionTable":
           for (const col of state.inputs) checkFact(col, stateId);
           for (const row of state.rows) {
+            checkOutput(row.outputExpressions);
             for (const [colKey, cell] of Object.entries(row.cells)) {
               checkPredicateCatalog(cell, stateId, {
                 rowId: row.id,
@@ -1979,6 +1994,7 @@ export function analyzeLogicDocument(
           break;
         case "step":
           for (const tr of state.transitions) {
+            checkOutput(tr.outputExpressions);
             if (tr.when) {
               walkConditionPredicates(tr.when, (pred) =>
                 checkPredicateCatalog(pred, stateId, { ruleId: tr.id }),
@@ -1994,6 +2010,7 @@ export function analyzeLogicDocument(
           }
           break;
         case "terminal":
+          checkOutput(state.outputExpressions);
           break;
       }
     }

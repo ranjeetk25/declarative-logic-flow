@@ -43,6 +43,9 @@ const OPERATOR_GROUPS: ReadonlyArray<{
     options: [
       { op: "any", label: "* (Any / Wildcard)" },
       { op: "isSet", label: "is set" },
+      { op: "truthy", label: "is truthy" },
+      { op: "falsy", label: "is falsy" },
+      { op: "isValid", label: "has a valid value" },
       { op: "isNotSet", label: "is not set" },
     ],
   },
@@ -129,6 +132,9 @@ function defaultPredicateForOp(
     case "any":
       return { op: "any", fact: factId || undefined };
     case "isSet":
+    case "truthy":
+    case "falsy":
+    case "isValid":
     case "isNotSet":
     case "isEmpty":
     case "isNotEmpty":
@@ -696,6 +702,9 @@ export function PredicateEditor({
     switch (value.op) {
       case "any":
       case "isSet":
+      case "truthy":
+      case "falsy":
+      case "isValid":
       case "isNotSet":
       case "isEmpty":
       case "isNotEmpty":

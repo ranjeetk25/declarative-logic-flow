@@ -58,6 +58,10 @@ function walkDerivedExpr(
     case "dateDiff":
       visitFact(expr.fact);
       break;
+    case "dateAdd":
+      visitFact(expr.fact);
+      walkDerivedExpr(expr.days, visitFact);
+      break;
     case "sum":
     case "coalesce":
       for (const item of expr.inputs) walkDerivedExpr(item, visitFact);
@@ -94,6 +98,12 @@ export function extractFactManifest(
 
   const visitFact = (factId: string | undefined) =>
     recordFact(factId, db, req, derived, unknown, catalog);
+  const visitOutput = (
+    output: Readonly<Record<string, DerivedExpr>> | undefined,
+  ) => {
+    for (const expr of Object.values(output ?? {}))
+      walkDerivedExpr(expr, visitFact);
+  };
 
   for (const id of [...db, ...req]) {
     if (catalog && !catalog.facts[id]) unknown.add(id);
@@ -104,16 +114,20 @@ export function extractFactManifest(
       case "branch": {
         for (const rule of state.rules) {
           walkCondition(rule.when, visitFact);
+          visitOutput(rule.outputExpressions);
         }
+        visitOutput(state.defaultOutputExpressions);
         break;
       }
       case "decisionTable": {
         for (const col of state.inputs) visitFact(col);
         for (const row of state.rows) {
+          visitOutput(row.outputExpressions);
           for (const [colKey, cell] of Object.entries(row.cells)) {
             visitFact(cell.fact ?? colKey);
           }
         }
+        visitOutput(state.defaultOutputExpressions);
         break;
       }
       case "compute": {
@@ -130,7 +144,9 @@ export function extractFactManifest(
       case "step": {
         for (const tr of state.transitions) {
           if (tr.when) walkCondition(tr.when, visitFact);
+          visitOutput(tr.outputExpressions);
         }
+        visitOutput(state.defaultOutputExpressions);
         break;
       }
       case "subflow": {
@@ -147,6 +163,7 @@ export function extractFactManifest(
         break;
       }
       case "terminal":
+        visitOutput(state.outputExpressions);
         break;
     }
   }
@@ -160,6 +177,19 @@ export function extractFactManifest(
   };
 }
 
+/** Find referenced inputs without carrying over explicit variable declarations. */
+export function inferFlowInputs(input: LogicDocument | LogicGraph): {
+  db: readonly string[];
+  req: readonly string[];
+} {
+  const graph = "logic" in input ? input.logic : input;
+  const { dbFactIds, reqFactIds } = extractFactManifest({
+    ...graph,
+    variables: { db: [], req: [] },
+  });
+  return { db: dbFactIds, req: reqFactIds };
+}
+
 export interface CreateLogicDocumentOptions {
   id: string;
   name: string;
@@ -167,8 +197,12 @@ export interface CreateLogicDocumentOptions {
   version?: number;
   factCatalogVersion: string;
   timezone?: string;
-  interface?: FlowInterfaceSpec;
-  logic: LogicGraph;
+  interface?: Omit<FlowInterfaceSpec, "inputs"> & {
+    inputs?: readonly string[];
+  };
+  logic: Omit<LogicGraph, "variables"> & {
+    variables?: LogicGraph["variables"];
+  };
   ui?: LogicUiLayout;
   conformanceVectors?: LogicContractBundle["conformanceVectors"];
 }
@@ -180,6 +214,13 @@ export interface CreateLogicDocumentOptions {
 export function createLogicDocument(
   opts: CreateLogicDocumentOptions,
 ): LogicDocument {
+  const baseGraph: LogicGraph = {
+    ...opts.logic,
+    variables: opts.logic.variables ?? { db: [], req: [] },
+  };
+  const logic = opts.logic.variables
+    ? baseGraph
+    : { ...baseGraph, variables: inferFlowInputs(baseGraph) };
   const exitPorts: Record<
     string,
     { description?: string; outputKeys?: string[] }
@@ -196,15 +237,26 @@ export function createLogicDocument(
     for (const state of Object.values(opts.logic.states)) {
       if (state.kind === "terminal" && !isForbiddenObjectKey(state.exitPort)) {
         exitPorts[state.exitPort] ??= {
-          outputKeys: state.output ? Object.keys(state.output) : undefined,
+          outputKeys:
+            state.output || state.outputExpressions
+              ? [
+                  ...new Set([
+                    ...Object.keys(state.output ?? {}),
+                    ...Object.keys(state.outputExpressions ?? {}),
+                  ]),
+                ]
+              : undefined,
         };
       }
     }
   }
 
-  const manifest = extractFactManifest(opts.logic);
-  const iface: FlowInterfaceSpec = opts.interface ?? {
-    inputs: [...manifest.dbFactIds, ...manifest.reqFactIds],
+  const manifest = extractFactManifest(logic);
+  const iface: FlowInterfaceSpec = {
+    inputs: opts.interface?.inputs ?? [
+      ...manifest.dbFactIds,
+      ...manifest.reqFactIds,
+    ],
     exitPorts,
   };
 
@@ -217,13 +269,13 @@ export function createLogicDocument(
     factCatalogVersion: opts.factCatalogVersion,
     timezone: opts.timezone ?? "UTC",
     interface: iface,
-    logic: opts.logic,
+    logic,
     ui: opts.ui ?? {
       viewport: { x: 0, y: 0, zoom: 1 },
       positions: {},
     },
     contract: {
-      logicHash: computeLogicHash(opts.logic),
+      logicHash: computeLogicHash(logic),
       conformanceVectors: opts.conformanceVectors ?? [],
     },
   };

@@ -1,6 +1,7 @@
 import { computeLogicHash, isForbiddenObjectKey } from "./canonical";
 import { type FactCatalog, factNamespaceOf, isSensitiveFact } from "./catalog";
 import {
+  addCalendarDays,
   calendarDateToDayNumber,
   computeDateOffset,
   isValidTimezone,
@@ -176,18 +177,38 @@ function getRawFactValue(
   factId: string,
   ctx: EvaluateConditionContext,
 ): unknown {
-  const value = resolveFactValue(factId, ctx);
-  return !(value instanceof Redacted) &&
+  const raw = resolveFactValue(factId, ctx);
+  return !(raw instanceof Redacted) &&
     isSensitiveFact(ctx.catalog?.facts[factId])
-    ? Redacted.make(value)
-    : value;
+    ? Redacted.make(raw)
+    : raw;
+}
+
+function getCoercedFactValue(
+  factId: string,
+  ctx: EvaluateConditionContext,
+): unknown {
+  const raw = getRawFactValue(factId, ctx);
+  const fact = ctx.catalog?.facts[factId];
+  const redacted = raw instanceof Redacted;
+  let value = redacted ? Redacted.value(raw) : raw;
+  if (
+    fact?.valueType === "number" &&
+    fact.coercion === "numericString" &&
+    typeof value === "string" &&
+    value.trim() !== ""
+  ) {
+    const number = Number(value);
+    if (Number.isFinite(number)) value = number;
+  }
+  return redacted ? Redacted.make(value) : value;
 }
 
 export function getFactValue(
   factId: string,
   ctx: EvaluateConditionContext,
 ): unknown {
-  const value = getRawFactValue(factId, ctx);
+  const value = getCoercedFactValue(factId, ctx);
   return value instanceof Redacted ? Redacted.value(value) : value;
 }
 
@@ -275,6 +296,23 @@ function evalDerivedRecursive(
       }
       return expr.fallback ?? null;
     }
+    case "dateAdd": {
+      const timezone =
+        expr.timezone ?? ctx.timezone ?? ctx.catalog?.defaultTimezone ?? "UTC";
+      const anchor = parseToEpochMs(
+        readFact(expr.fact),
+        resolveStoredTimezone(ctx.catalog, expr.fact),
+      );
+      const days = evalDerivedRecursive(expr.days, ctx, depth + 1, readFact);
+      return anchor === null || typeof days !== "number"
+        ? null
+        : addCalendarDays(
+            anchor,
+            days * (expr.direction ?? 1),
+            timezone,
+            expr.endOfDay,
+          );
+    }
     case "dateDiff": {
       const storedTimezone = resolveStoredTimezone(ctx.catalog, expr.fact);
       const evalTimezone = normalizeTimezone(
@@ -304,7 +342,7 @@ export function evaluateDerivedExpr(
 ): unknown {
   let sensitive = false;
   const value = evalDerivedRecursive(expr, ctx, 0, (factId) => {
-    const fact = getRawFactValue(factId, ctx);
+    const fact = getCoercedFactValue(factId, ctx);
     if (!(fact instanceof Redacted)) return fact;
     sensitive = true;
     return Redacted.value(fact);
@@ -328,6 +366,51 @@ function evaluatePredicate(
       };
     }
 
+    case "truthy":
+    case "falsy": {
+      const raw = resolveFactValue(pred.fact, ctx);
+      const actual = raw instanceof Redacted ? Redacted.value(raw) : raw;
+      return {
+        fact: pred.fact,
+        op: pred.op,
+        actual,
+        passed: Boolean(actual) === (pred.op === "truthy"),
+      };
+    }
+    case "isValid": {
+      const actual = getFactValue(pred.fact, ctx);
+      const fact = ctx.catalog?.facts[pred.fact];
+      let passed = false;
+      switch (fact?.valueType) {
+        case "date":
+          passed =
+            parseToEpochMs(
+              actual,
+              resolveStoredTimezone(ctx.catalog, pred.fact),
+            ) !== null;
+          break;
+        case "number":
+          passed = typeof actual === "number" && Number.isFinite(actual);
+          break;
+        case "boolean":
+          passed = typeof actual === "boolean";
+          break;
+        case "string":
+          passed = typeof actual === "string";
+          break;
+        case "enum":
+          passed =
+            typeof actual === "string" &&
+            Boolean(fact.allowedValues?.some(({ value }) => value === actual));
+          break;
+        case "string[]":
+          passed =
+            Array.isArray(actual) &&
+            actual.every((value) => typeof value === "string");
+          break;
+      }
+      return { fact: pred.fact, op: pred.op, actual, passed };
+    }
     case "isSet": {
       const actual = getFactValue(pred.fact, ctx);
       return {
@@ -752,6 +835,17 @@ function mergeOutput(
   }
 }
 
+function mergeOutputExpressions(
+  target: Record<string, unknown>,
+  expressions: Readonly<Record<string, DerivedExpr>> | undefined,
+  ctx: EvaluateConditionContext,
+): void {
+  for (const [key, expr] of Object.entries(expressions ?? {})) {
+    if (!isForbiddenObjectKey(key))
+      target[key] = evaluateDerivedExpr(expr, ctx);
+  }
+}
+
 function appendEffects(
   list: DeclarativeEffect[],
   incoming?: readonly DeclarativeEffect[],
@@ -932,6 +1026,7 @@ function evaluateFlowInternal(
 
           if (matchedRule) {
             mergeOutput(outcome, matchedRule.output);
+            mergeOutputExpressions(outcome, matchedRule.outputExpressions, ctx);
             appendEffects(effects, matchedRule.effects);
             steps.push({
               stateId: currentStateId,
@@ -944,6 +1039,11 @@ function evaluateFlowInternal(
             currentStateId = matchedRule.target;
           } else {
             mergeOutput(outcome, state.defaultOutput);
+            mergeOutputExpressions(
+              outcome,
+              state.defaultOutputExpressions,
+              ctx,
+            );
             appendEffects(effects, state.defaultEffects);
             steps.push({
               stateId: currentStateId,
@@ -1050,12 +1150,18 @@ function evaluateFlowInternal(
 
           if (matchedEntries.length === 0) {
             mergeOutput(outcome, state.defaultOutput);
+            mergeOutputExpressions(
+              outcome,
+              state.defaultOutputExpressions,
+              ctx,
+            );
             appendEffects(effects, state.defaultEffects);
             nextState = state.defaultTarget;
           } else if (state.hitPolicy === "COLLECT") {
             for (const entry of matchedEntries) {
               entry.trace.selected = true;
               mergeOutput(outcome, entry.row.output);
+              mergeOutputExpressions(outcome, entry.row.outputExpressions, ctx);
               appendEffects(effects, entry.row.effects);
             }
             selectedRowIds = matchedEntries.map((e) => e.row.id);
@@ -1087,6 +1193,7 @@ function evaluateFlowInternal(
             }
             chosen.trace.selected = true;
             mergeOutput(outcome, chosen.row.output);
+            mergeOutputExpressions(outcome, chosen.row.outputExpressions, ctx);
             appendEffects(effects, chosen.row.effects);
             selectedRowIds = [chosen.row.id];
             nextState = chosen.row.target ?? state.defaultTarget;
@@ -1169,6 +1276,11 @@ function evaluateFlowInternal(
           if (matchedTransition) {
             internal.eventRef.consumed = true;
             mergeOutput(outcome, matchedTransition.output);
+            mergeOutputExpressions(
+              outcome,
+              matchedTransition.outputExpressions,
+              ctx,
+            );
             appendEffects(effects, matchedTransition.effects);
             steps.push({
               stateId: currentStateId,
@@ -1182,6 +1294,11 @@ function evaluateFlowInternal(
             currentStateId = matchedTransition.target;
           } else {
             mergeOutput(outcome, state.defaultOutput);
+            mergeOutputExpressions(
+              outcome,
+              state.defaultOutputExpressions,
+              ctx,
+            );
             appendEffects(effects, state.defaultEffects);
             steps.push({
               stateId: currentStateId,
@@ -1429,6 +1546,7 @@ function evaluateFlowInternal(
 
         case "terminal": {
           mergeOutput(outcome, state.output);
+          mergeOutputExpressions(outcome, state.outputExpressions, ctx);
           appendEffects(effects, state.effects);
           steps.push({
             stateId: currentStateId,
@@ -1478,4 +1596,26 @@ export function evaluateFlow(
     callStack: initialCallStack,
     eventRef: { consumed: false },
   });
+}
+
+/** Validate completed outcomes against a caller-owned schema (for example, Zod). */
+export function evaluateFlowWithOutput<Output extends object>(
+  flow: LogicDocument | LogicGraph,
+  input: EvaluationInput,
+  schema: { parse(value: unknown): Output },
+  catalog?: FactCatalog,
+):
+  | (Omit<EvaluationResult, "outcome"> & {
+      status: "completed";
+      outcome: Output;
+    })
+  | (EvaluationResult & { status: "waiting_for_event" | "error" }) {
+  const result = evaluateFlow(flow, input, catalog);
+  if (result.status !== "completed")
+    return { ...result, status: result.status };
+  return {
+    ...result,
+    status: result.status,
+    outcome: schema.parse(result.outcome),
+  };
 }

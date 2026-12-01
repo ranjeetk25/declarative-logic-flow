@@ -21,7 +21,7 @@ import type {
   LogicStateNode,
   StaticDiagnostic,
 } from "../core";
-import { DerivedExprSchema } from "../schema";
+import { DerivedExprSchema, OutputExpressionsSchema } from "../schema";
 import { ConditionBuilder, PredicateEditor } from "./ConditionBuilder";
 import {
   addBranchRule,
@@ -127,8 +127,8 @@ function JsonRecordInput({
       const nextSerialized = JSON.stringify(sanitized, null, 2);
       lastCommittedSerializedRef.current = nextSerialized;
       setError(null);
-      if (formatOnValid) setDraft(nextSerialized);
       onChange(sanitized);
+      if (formatOnValid) setDraft(nextSerialized);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Invalid JSON");
     }
@@ -161,6 +161,28 @@ function JsonRecordInput({
         className="min-h-[44px] font-mono text-[11px]"
       />
     </div>
+  );
+}
+
+function OutputExpressionsInput({
+  onChange,
+  ...props
+}: Omit<JsonRecordInputProps, "value" | "onChange"> & {
+  value: Readonly<Record<string, DerivedExpr>> | undefined;
+  onChange: (value: Record<string, DerivedExpr> | undefined) => void;
+}): React.JSX.Element {
+  return (
+    <JsonRecordInput
+      {...props}
+      rows={props.value ? 8 : 2}
+      onChange={(value) =>
+        onChange(
+          value === undefined
+            ? undefined
+            : OutputExpressionsSchema.parse(value),
+        )
+      }
+    />
   );
 }
 
@@ -981,6 +1003,20 @@ function DecisionTableView({
                             )
                           }
                         />
+                        {(!readOnly || row.outputExpressions) && (
+                          <OutputExpressionsInput
+                            label="Computed output"
+                            value={row.outputExpressions}
+                            readOnly={readOnly}
+                            onChange={(outputExpressions) =>
+                              onChangeDocument(
+                                updateDecisionTableRow(doc, stateId, row.id, {
+                                  outputExpressions,
+                                }),
+                              )
+                            }
+                          />
+                        )}
                       </td>
 
                       {coverage && (
@@ -1131,6 +1167,18 @@ function DecisionTableView({
           )
         }
       />
+      {(!readOnly || table.defaultOutputExpressions) && (
+        <OutputExpressionsInput
+          label="Computed default output"
+          value={table.defaultOutputExpressions}
+          readOnly={readOnly}
+          onChange={(defaultOutputExpressions) =>
+            onChangeDocument(
+              updateState(doc, stateId, { ...table, defaultOutputExpressions }),
+            )
+          }
+        />
+      )}
     </div>
   );
 }
@@ -1176,6 +1224,12 @@ function defaultDerivedExpr(
         fact: fallbackFact,
         mapping: {},
         fallback: null,
+      };
+    case "dateAdd":
+      return {
+        kind: "dateAdd",
+        fact: fallbackFact,
+        days: { kind: "const", value: 0 },
       };
     case "dateDiff":
       return {
@@ -1459,6 +1513,20 @@ export function RuleMatrixEditor({
                     )
                   }
                 />
+                {(!readOnly || rule.outputExpressions) && (
+                  <OutputExpressionsInput
+                    label="Computed output"
+                    value={rule.outputExpressions}
+                    readOnly={readOnly}
+                    onChange={(outputExpressions) =>
+                      onChangeDocument(
+                        updateBranchRule(doc, resolvedStateId, rule.id, {
+                          outputExpressions,
+                        }),
+                      )
+                    }
+                  />
+                )}
               </div>
             ))}
 
@@ -1499,6 +1567,21 @@ export function RuleMatrixEditor({
                   )
                 }
               />
+              {(!readOnly || state.defaultOutputExpressions) && (
+                <OutputExpressionsInput
+                  label="Computed default output"
+                  value={state.defaultOutputExpressions}
+                  readOnly={readOnly}
+                  onChange={(defaultOutputExpressions) =>
+                    onChangeDocument(
+                      updateState(doc, resolvedStateId, {
+                        ...state,
+                        defaultOutputExpressions,
+                      }),
+                    )
+                  }
+                />
+              )}
             </div>
           </div>
         );
@@ -1600,6 +1683,7 @@ export function RuleMatrixEditor({
                     <option value="coalesce">coalesce</option>
                     <option value="mapValue">mapValue</option>
                     <option value="dateDiff">dateDiff</option>
+                    <option value="dateAdd">dateAdd</option>
                   </Select>
 
                   {assign.expr.kind === "fact" && (
@@ -1882,6 +1966,20 @@ export function RuleMatrixEditor({
                     }
                   />
                 )}
+                {(!readOnly || tr.outputExpressions) && (
+                  <OutputExpressionsInput
+                    label="Computed output"
+                    value={tr.outputExpressions}
+                    readOnly={readOnly}
+                    onChange={(outputExpressions) =>
+                      onChangeDocument(
+                        updateStepTransition(doc, resolvedStateId, tr.id, {
+                          outputExpressions,
+                        }),
+                      )
+                    }
+                  />
+                )}
               </div>
             ))}
 
@@ -1898,6 +1996,21 @@ export function RuleMatrixEditor({
                 )
               }
             />
+            {(!readOnly || state.defaultOutputExpressions) && (
+              <OutputExpressionsInput
+                label="Computed default output"
+                value={state.defaultOutputExpressions}
+                readOnly={readOnly}
+                onChange={(defaultOutputExpressions) =>
+                  onChangeDocument(
+                    updateState(doc, resolvedStateId, {
+                      ...state,
+                      defaultOutputExpressions,
+                    }),
+                  )
+                }
+              />
+            )}
           </div>
         );
 
@@ -2186,6 +2299,21 @@ export function RuleMatrixEditor({
                 )
               }
             />
+            {(!readOnly || state.outputExpressions) && (
+              <OutputExpressionsInput
+                label="Computed output"
+                value={state.outputExpressions}
+                readOnly={readOnly}
+                onChange={(outputExpressions) =>
+                  onChangeDocument(
+                    updateState(doc, resolvedStateId, {
+                      ...state,
+                      outputExpressions,
+                    }),
+                  )
+                }
+              />
+            )}
           </div>
         );
     }

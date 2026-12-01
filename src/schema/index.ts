@@ -1,6 +1,10 @@
 import { z } from "zod";
 import { logicDocumentBudgetError } from "../core/logicDocumentBudget";
-import { LOGIC_SCHEMA_VERSION, type LogicDocument } from "../core/types";
+import {
+  type DerivedExpr,
+  LOGIC_SCHEMA_VERSION,
+  type LogicDocument,
+} from "../core/types";
 
 const BoundedDocumentInputSchema = z.unknown().superRefine((raw, ctx) => {
   const message = logicDocumentBudgetError(raw);
@@ -25,6 +29,10 @@ const CalendarDateSchema = z
 export const ConditionPredicateSchema = z.discriminatedUnion("op", [
   z.object({ op: z.literal("any"), fact: z.string().optional() }),
   z.object({ op: z.literal("isSet"), fact: z.string().min(1) }),
+  z.object({
+    op: z.enum(["truthy", "falsy", "isValid"]),
+    fact: z.string().min(1),
+  }),
   z.object({ op: z.literal("isNotSet"), fact: z.string().min(1) }),
   z.object({
     op: z.enum(["eq", "neq"]),
@@ -104,7 +112,7 @@ export const ConditionNodeSchema: z.ZodType<unknown> = z.lazy(() =>
   ]),
 );
 
-export const DerivedExprSchema: z.ZodType<unknown> = z.lazy(() =>
+export const DerivedExprSchema: z.ZodType<DerivedExpr> = z.lazy(() =>
   z.discriminatedUnion("kind", [
     z.object({ kind: z.literal("fact"), fact: z.string().min(1) }),
     z.object({ kind: z.literal("const"), value: ScalarPrimitiveSchema }),
@@ -136,12 +144,25 @@ export const DerivedExprSchema: z.ZodType<unknown> = z.lazy(() =>
       fallback: ScalarPrimitiveSchema.optional(),
     }),
     z.object({
+      kind: z.literal("dateAdd"),
+      fact: z.string().min(1),
+      days: DerivedExprSchema,
+      timezone: z.string().optional(),
+      endOfDay: z.boolean().optional(),
+      direction: z.union([z.literal(1), z.literal(-1)]).optional(),
+    }),
+    z.object({
       kind: z.literal("dateDiff"),
       fact: z.string().min(1),
       unit: z.enum(["hours", "days", "calendarDays"]),
       timezone: z.string().optional(),
     }),
   ]),
+);
+
+export const OutputExpressionsSchema = z.record(
+  z.string().min(1),
+  DerivedExprSchema,
 );
 
 export const DeclarativeEffectSchema = z.object({
@@ -163,11 +184,17 @@ export const BranchStateNodeSchema = z.object({
       when: ConditionNodeSchema,
       target: z.string().min(1),
       output: z.record(z.string(), z.unknown()).optional(),
+      outputExpressions: z
+        .record(z.string().min(1), DerivedExprSchema)
+        .optional(),
       effects: z.array(DeclarativeEffectSchema).optional(),
     }),
   ),
   defaultTarget: z.string().min(1),
   defaultOutput: z.record(z.string(), z.unknown()).optional(),
+  defaultOutputExpressions: z
+    .record(z.string().min(1), DerivedExprSchema)
+    .optional(),
   defaultEffects: z.array(DeclarativeEffectSchema).optional(),
 });
 
@@ -186,11 +213,17 @@ export const DecisionTableStateNodeSchema = z.object({
       cells: z.record(z.string(), ConditionPredicateSchema),
       target: z.string().optional(),
       output: z.record(z.string(), z.unknown()).optional(),
+      outputExpressions: z
+        .record(z.string().min(1), DerivedExprSchema)
+        .optional(),
       effects: z.array(DeclarativeEffectSchema).optional(),
     }),
   ),
   defaultTarget: z.string().optional(),
   defaultOutput: z.record(z.string(), z.unknown()).optional(),
+  defaultOutputExpressions: z
+    .record(z.string().min(1), DerivedExprSchema)
+    .optional(),
   defaultEffects: z.array(DeclarativeEffectSchema).optional(),
 });
 
@@ -221,10 +254,16 @@ export const StepStateNodeSchema = z.object({
       when: ConditionNodeSchema.optional(),
       target: z.string().min(1),
       output: z.record(z.string(), z.unknown()).optional(),
+      outputExpressions: z
+        .record(z.string().min(1), DerivedExprSchema)
+        .optional(),
       effects: z.array(DeclarativeEffectSchema).optional(),
     }),
   ),
   defaultOutput: z.record(z.string(), z.unknown()).optional(),
+  defaultOutputExpressions: z
+    .record(z.string().min(1), DerivedExprSchema)
+    .optional(),
   defaultEffects: z.array(DeclarativeEffectSchema).optional(),
 });
 
@@ -255,6 +294,7 @@ export const TerminalStateNodeSchema = z.object({
   description: z.string().optional(),
   exitPort: z.string().min(1),
   output: z.record(z.string(), z.unknown()).optional(),
+  outputExpressions: z.record(z.string().min(1), DerivedExprSchema).optional(),
   effects: z.array(DeclarativeEffectSchema).optional(),
 });
 
@@ -413,6 +453,9 @@ export function getOpenAiStrictJsonSchema(): Record<string, unknown> {
           "any",
           "isSet",
           "isNotSet",
+          "truthy",
+          "falsy",
+          "isValid",
           "eq",
           "neq",
           "in",

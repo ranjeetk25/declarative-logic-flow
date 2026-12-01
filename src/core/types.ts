@@ -32,6 +32,7 @@ export type ConditionPredicate =
   | { op: "any"; fact?: string }
   | { op: "isSet"; fact: string }
   | { op: "isNotSet"; fact: string }
+  | { op: "truthy" | "falsy" | "isValid"; fact: string }
   | {
       op: "eq" | "neq";
       fact: string;
@@ -108,6 +109,14 @@ export type ConditionNode =
 // ============================================================================
 
 export type DerivedExpr =
+  | {
+      kind: "dateAdd";
+      fact: string;
+      days: DerivedExpr;
+      timezone?: string;
+      endOfDay?: boolean;
+      direction?: 1 | -1;
+    }
   | { kind: "fact"; fact: string }
   | { kind: "const"; value: ScalarPrimitive }
   | { kind: "sum"; inputs: readonly DerivedExpr[] }
@@ -143,13 +152,18 @@ export interface DeclarativeEffect {
   idempotencyKey?: string;
 }
 
-export interface BranchRule {
+export interface BranchRule<
+  Output extends Readonly<Record<string, unknown>> = Readonly<
+    Record<string, unknown>
+  >,
+> {
   id: string;
   label?: string;
   enabled?: boolean;
   when: ConditionNode;
   target: string;
-  output?: Readonly<Record<string, unknown>>;
+  output?: Output;
+  outputExpressions?: Readonly<Record<string, DerivedExpr>>;
   effects?: readonly DeclarativeEffect[];
 }
 
@@ -162,6 +176,7 @@ export interface DecisionTableRow {
   cells: Readonly<Record<string, ConditionPredicate>>;
   target?: string;
   output?: Readonly<Record<string, unknown>>;
+  outputExpressions?: Readonly<Record<string, DerivedExpr>>;
   effects?: readonly DeclarativeEffect[];
 }
 
@@ -172,6 +187,7 @@ export interface StepTransition {
   when?: ConditionNode;
   target: string;
   output?: Readonly<Record<string, unknown>>;
+  outputExpressions?: Readonly<Record<string, DerivedExpr>>;
   effects?: readonly DeclarativeEffect[];
 }
 
@@ -188,6 +204,7 @@ export interface BranchStateNode {
   rules: readonly BranchRule[];
   defaultTarget: string;
   defaultOutput?: Readonly<Record<string, unknown>>;
+  defaultOutputExpressions?: Readonly<Record<string, DerivedExpr>>;
   defaultEffects?: readonly DeclarativeEffect[];
 }
 
@@ -200,6 +217,7 @@ export interface DecisionTableStateNode {
   rows: readonly DecisionTableRow[];
   defaultTarget?: string;
   defaultOutput?: Readonly<Record<string, unknown>>;
+  defaultOutputExpressions?: Readonly<Record<string, DerivedExpr>>;
   defaultEffects?: readonly DeclarativeEffect[];
 }
 
@@ -218,6 +236,7 @@ export interface StepStateNode {
   screen?: string;
   transitions: readonly StepTransition[];
   defaultOutput?: Readonly<Record<string, unknown>>;
+  defaultOutputExpressions?: Readonly<Record<string, DerivedExpr>>;
   defaultEffects?: readonly DeclarativeEffect[];
 }
 
@@ -245,6 +264,7 @@ export interface TerminalStateNode {
   description?: string;
   exitPort: string;
   output?: Readonly<Record<string, unknown>>;
+  outputExpressions?: Readonly<Record<string, DerivedExpr>>;
   effects?: readonly DeclarativeEffect[];
 }
 

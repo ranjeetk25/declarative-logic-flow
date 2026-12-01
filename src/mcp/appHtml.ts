@@ -878,7 +878,7 @@ const APP_JS = `
     if (!p || typeof p !== "object") return "*";
     var op = p.op || "any";
     if (op === "any") return "*";
-    if (op === "isSet" || op === "isNotSet" || op === "isEmpty" || op === "isNotEmpty") {
+    if (["isSet", "isNotSet", "truthy", "falsy", "isValid", "isEmpty", "isNotEmpty"].includes(op)) {
       return op;
     }
     if (op === "eq" || op === "neq") {

@@ -1262,6 +1262,22 @@ export function generateAstSeedTestCases(
         addSeed(factId, "");
         addSeed(factId, baseline[factId] ?? "present");
         break;
+      case "truthy":
+      case "falsy":
+      case "isValid":
+        for (const value of [
+          OMITTED_FACT_SENTINEL,
+          null,
+          "",
+          0,
+          "0",
+          false,
+          "invalid",
+          baseline[factId],
+        ]) {
+          addSeed(factId, value);
+        }
+        break;
       case "isEmpty":
       case "isNotEmpty":
         addSeed(factId, "");

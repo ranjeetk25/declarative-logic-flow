@@ -176,6 +176,9 @@ const StrictPredicateSchema = z.object({
     "any",
     "isSet",
     "isNotSet",
+    "truthy",
+    "falsy",
+    "isValid",
     "eq",
     "neq",
     "in",
@@ -312,6 +315,9 @@ function normalizeStrictPredicate(
 
     case "isSet":
     case "isNotSet":
+    case "truthy":
+    case "falsy":
+    case "isValid":
     case "isEmpty":
     case "isNotEmpty":
       return { op: pred.op, fact: resolvedFact ?? "" };

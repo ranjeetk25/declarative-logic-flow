@@ -1754,6 +1754,12 @@ export function formatPredicateSummary(
       return "is set";
     case "isNotSet":
       return "not set";
+    case "truthy":
+      return "is truthy";
+    case "falsy":
+      return "is falsy";
+    case "isValid":
+      return "has a valid value";
     case "isEmpty":
       return "is empty";
     case "isNotEmpty":

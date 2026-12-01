@@ -197,6 +197,33 @@ function extractParts(
   }
 }
 
+/** Add local calendar days, optionally returning the target day's final millisecond. */
+export function addCalendarDays(
+  epochMs: number,
+  days: number,
+  timezone: string,
+  endOfDay = false,
+): string | null {
+  const parts = extractParts(epochMs, timezone);
+  if (!parts || !Number.isFinite(days)) return null;
+  const offset = Math.round(days);
+  if (offset === 0 && !endOfDay) return new Date(epochMs).toISOString();
+  const day = new Date(0);
+  day.setUTCFullYear(parts.year, parts.month - 1, parts.day + offset);
+  if (!Number.isFinite(day.getTime())) return null;
+  const date = day.toISOString().split("T")[0];
+  const pad = (value: number) => String(value).padStart(2, "0");
+  const ms = String(((Math.trunc(epochMs) % 1000) + 1000) % 1000).padStart(
+    3,
+    "0",
+  );
+  const time = endOfDay
+    ? "23:59:59.999"
+    : `${pad(parts.hour)}:${pad(parts.minute)}:${pad(parts.second)}.${ms}`;
+  const result = naiveWallClockToEpochMs(`${date} ${time}`, timezone);
+  return result === null ? null : new Date(result).toISOString();
+}
+
 /** Format an epoch ms instant as `YYYY-MM-DD` in `timezone`. */
 export function toCalendarDateString(
   epochMs: number,

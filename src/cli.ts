@@ -55,6 +55,8 @@ function printHelp(io: CliIo): void {
       "      Verify embedded conformance vectors and optional bulk test generation.",
       "  qa-export <flowFile> --catalog <catalogFile> [--out <dir>] [--base-url <url>] [--endpoint <path>] [--prev <prevFlowFile>]",
       "      Generate OpenAPI 3.1, Bruno, Postman, CSV, Playwright, and regression diff.",
+      "  studio <flowFile> --catalog <catalogFile> [--port <port>]",
+      "      Start the bundled local editor and export changes as JSON.",
       "  mcp [--dir <flowsDir>] [--catalog <catalogFile>]",
       "      Launch the Logic Flow MCP stdio server.",
       "",
@@ -498,6 +500,38 @@ async function runMcpCommand(
   return 1;
 }
 
+async function runStudioCommand(
+  args: readonly string[],
+  io: CliIo,
+): Promise<number> {
+  const { positionals, flags } = parseArgs(args, new Set());
+  const flowPath = positionals[0];
+  const catalogPath = getStringFlag(flags, "catalog");
+  const port = Number(getStringFlag(flags, "port") ?? "0");
+  if (!flowPath || !catalogPath || positionals.length !== 1) {
+    throw new Error(
+      "Usage: logic-flow studio <flowFile> --catalog <catalogFile> [--port <port>]",
+    );
+  }
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error("--port must be an integer from 0 to 65535.");
+  }
+
+  const [flow, catalog] = await Promise.all([
+    loadFlowDocument(flowPath),
+    loadCatalogFile(catalogPath),
+  ]);
+  const { startStudioServer } = await import("./studio/server");
+  const url = await startStudioServer({
+    flow,
+    catalog,
+    port,
+    assets: new URL("./studio/", import.meta.url),
+  });
+  io.stdout(`Studio running at ${url}\nPress Ctrl+C to stop.`);
+  return 0;
+}
+
 /**
  * Execute the `declarative-logic-flow` CLI command pipeline.
  */
@@ -527,6 +561,8 @@ export async function runCli(
         return await runQaExportCommand(rest, io);
       case "mcp":
         return await runMcpCommand(rest, io);
+      case "studio":
+        return await runStudioCommand(rest, io);
       default:
         io.stderr(`Unknown command "${command}".`);
         printHelp(io);
