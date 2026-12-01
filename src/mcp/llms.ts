@@ -430,7 +430,9 @@ export function buildLlmsTxt(
     "- `list_flows` — List persisted flow summaries from storage",
     "- `get_flow` — Fetch a persisted `LogicDocument` by `flowId` and optional `version`, with diagnostics, Mermaid, and `#pako` share URL",
     "- `validate_and_analyze_flow` — Validate a `LogicDocument` (canonical or OpenAI Strict format), returning diagnostics, `logicHash`, Mermaid graph, and Studio preview URL",
-    "- `save_flow` — Validate and persist a `LogicDocument` with optimistic version checking",
+    config.draftOnly
+      ? "- `save_flow` — Validate and save a `LogicDocument` draft. Use `expectedDraftHash` for optimistic draft concurrency."
+      : "- `save_flow` — Validate and persist a `LogicDocument` with optimistic version checking",
     "- `dry_run_flow` — Evaluate a flow against `db`, `req`, and `clock` inputs without side effects, returning outcome, effects, derived values, and full execution trace",
     "- `generate_and_run_bulk_tests` — Generate bulk test suites (`cartesian`, `pairwise`, `fuzz`, `dateBoundaries`, `hybrid`), measure coverage, and verify conformance vectors",
     "- `extract_subflow` — Extract a contiguous selection of states into a standalone child flow and replace with a pinned `subflow` node",

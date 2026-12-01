@@ -1,5 +1,6 @@
 import { type FactCatalog, factNamespaceOf } from "./catalog";
 import { calendarDateToDayNumber, toCalendarDateString } from "./dates";
+import { INVALID_REGEX_MESSAGE, compileSafeRegex } from "./safeRegex";
 import { formatSubflowKey } from "./subflow";
 import {
   type ConditionNode,
@@ -710,13 +711,8 @@ function stringMatchesPattern(
   >,
 ): boolean {
   if (pred.op === "regex") {
-    if (pred.value.length > 512) return false;
-    try {
-      const re = new RegExp(pred.value, pred.ignoreCase ? "i" : "");
-      return re.test(candidate);
-    } catch {
-      return false;
-    }
+    const matches = compileSafeRegex(pred.value, pred.ignoreCase ? "i" : "");
+    return matches?.(candidate) ?? false;
   }
   const hay = pred.ignoreCase ? candidate.toLowerCase() : candidate;
   const needle = pred.ignoreCase ? pred.value.toLowerCase() : pred.value;
@@ -1896,6 +1892,20 @@ export function analyzeLogicDocument(
       stateId: string,
       opts: { ruleId?: string; rowId?: string; fallbackFact?: string },
     ) => {
+      if (
+        pred.op === "regex" &&
+        !compileSafeRegex(pred.value, pred.ignoreCase ? "i" : "")
+      ) {
+        diagnostics.push({
+          severity: "error",
+          code: "INVALID_REGEX",
+          message: INVALID_REGEX_MESSAGE,
+          factId: pred.fact,
+          stateId,
+          ruleId: opts.ruleId,
+          rowId: opts.rowId,
+        });
+      }
       const factId =
         pred.op === "any" ? (pred.fact ?? opts.fallbackFact) : pred.fact;
       if (!factId) return;

@@ -15,6 +15,9 @@ import type {
 } from "../core/ports";
 import { assertSafeIdentifier } from "./adapter";
 
+const exactFlowId =
+  "flow_id = ? AND CAST(flow_id AS BINARY) = CAST(? AS BINARY)";
+
 interface Connection {
   query(sql: string, values?: unknown[]): Promise<unknown>;
   beginTransaction(): Promise<void>;
@@ -41,6 +44,20 @@ function rows(result: unknown): Record<string, unknown>[] {
 function json<T>(value: unknown): T {
   return (typeof value === "string" ? JSON.parse(value) : value) as T;
 }
+
+function decodeReceiptIdentity(
+  value: string,
+): Pick<ExecutionReceipt, "executionId" | "traceId"> {
+  // Use the existing primary-key column without altering existing installations.
+  const separator = value.indexOf(":");
+  return separator === -1
+    ? { traceId: value }
+    : {
+        executionId: value.slice(0, separator),
+        traceId: value.slice(separator + 1),
+      };
+}
+
 function releaseRow(row: Record<string, unknown>): FlowReleaseState {
   const document =
     row.draft_doc == null
@@ -129,21 +146,21 @@ class MySqlReleaseStore implements ReleaseStore {
     const read = async (id: string): Promise<ReleaseSnapshot | null> => {
       const flow = rows(
         await client.query(
-          `SELECT * FROM ${this.flows} WHERE flow_id = ?${lock ? " FOR UPDATE" : ""}`,
-          [id],
+          `SELECT * FROM ${this.flows} WHERE ${exactFlowId}${lock ? " FOR UPDATE" : ""}`,
+          [id, id],
         ),
       )[0];
       if (!flow || flow.name == null) return null;
       const versions = rows(
         await client.query(
-          `SELECT * FROM ${this.versions} WHERE flow_id = ? ORDER BY version${lock ? " FOR UPDATE" : ""}`,
-          [id],
+          `SELECT * FROM ${this.versions} WHERE ${exactFlowId} ORDER BY version${lock ? " FOR UPDATE" : ""}`,
+          [id, id],
         ),
       );
       const audit = rows(
         await client.query(
-          `SELECT * FROM ${this.audit} WHERE flow_id = ? ORDER BY id${lock ? " FOR UPDATE" : ""}`,
-          [id],
+          `SELECT * FROM ${this.audit} WHERE ${exactFlowId} ORDER BY id${lock ? " FOR UPDATE" : ""}`,
+          [id, id],
         ),
       );
       return {
@@ -191,9 +208,10 @@ class MySqlReleaseStore implements ReleaseStore {
   }
   async getRelease(id: string): Promise<FlowReleaseState | null> {
     const row = rows(
-      await this.pool.query(`SELECT * FROM ${this.flows} WHERE flow_id = ?`, [
-        id,
-      ]),
+      await this.pool.query(
+        `SELECT * FROM ${this.flows} WHERE ${exactFlowId}`,
+        [id, id],
+      ),
     )[0];
     return row?.name == null ? null : releaseRow(row);
   }
@@ -203,8 +221,8 @@ class MySqlReleaseStore implements ReleaseStore {
   ): Promise<FlowVersionRecord | null> {
     const row = rows(
       await this.pool.query(
-        `SELECT * FROM ${this.versions} WHERE flow_id = ? AND version = ?`,
-        [id, version],
+        `SELECT * FROM ${this.versions} WHERE ${exactFlowId} AND version = ?`,
+        [id, id, version],
       ),
     )[0];
     return row ? versionRow(row) : null;
@@ -223,12 +241,20 @@ class MySqlReleaseStore implements ReleaseStore {
         `INSERT INTO ${this.flows} (flow_id) VALUES (?) ON DUPLICATE KEY UPDATE flow_id = flow_id`,
         [id],
       );
+      const locked = rows(
+        await conn.query(
+          `SELECT flow_id FROM ${this.flows} WHERE ${exactFlowId} FOR UPDATE`,
+          [id, id],
+        ),
+      );
+      if (!locked.length)
+        throw new Error("Flow ID conflicts with the existing MySQL collation.");
       const reader = this.reader(conn, true);
       const previous = await reader.read(id);
       const { snapshot, ...outcome } = await change(previous, reader);
       const release = snapshot.release;
       await conn.query(
-        `UPDATE ${this.flows} SET name=?, domain=?, description=?, owner_team=?, owners_json=?, tags_json=?, active_version=?, draft_doc=?, draft_base_version=?, draft_hash=?, draft_updated_at=?, draft_updated_by=?, runtime_mode=?, last_activated_at=?, last_activated_by=? WHERE flow_id=?`,
+        `UPDATE ${this.flows} SET name=?, domain=?, description=?, owner_team=?, owners_json=?, tags_json=?, active_version=?, draft_doc=?, draft_base_version=?, draft_hash=?, draft_updated_at=?, draft_updated_by=?, runtime_mode=?, last_activated_at=?, last_activated_by=? WHERE ${exactFlowId}`,
         [
           release.name,
           release.domain ?? null,
@@ -245,6 +271,7 @@ class MySqlReleaseStore implements ReleaseStore {
           release.runtimeMode,
           release.lastActivatedAt,
           release.lastActivatedBy,
+          id,
           id,
         ],
       );
@@ -311,23 +338,23 @@ export class MySqlStorageAdapter
   async ensureTables(): Promise<void> {
     const { pool, flows, versions, audit, executions } = this.sql;
     await pool.query(
-      `CREATE TABLE IF NOT EXISTS ${flows} (flow_id VARCHAR(191) PRIMARY KEY, name TEXT NULL, domain VARCHAR(191) NULL, description TEXT NULL, owner_team VARCHAR(191) NULL, owners_json JSON NULL, tags_json JSON NULL, active_version INT NULL, draft_doc JSON NULL, draft_base_version INT NULL, draft_hash VARCHAR(80) NULL, draft_updated_at VARCHAR(40) NULL, draft_updated_by VARCHAR(191) NULL, runtime_mode ENUM('active', 'shadow', 'off') NOT NULL DEFAULT 'off', bindings_json JSON NULL, last_activated_at VARCHAR(40) NULL, last_activated_by VARCHAR(191) NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP) ENGINE=InnoDB`,
+      `CREATE TABLE IF NOT EXISTS ${flows} (flow_id VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin PRIMARY KEY, name TEXT NULL, domain VARCHAR(191) NULL, description TEXT NULL, owner_team VARCHAR(191) NULL, owners_json JSON NULL, tags_json JSON NULL, active_version INT NULL, draft_doc JSON NULL, draft_base_version INT NULL, draft_hash VARCHAR(80) NULL, draft_updated_at VARCHAR(40) NULL, draft_updated_by VARCHAR(191) NULL, runtime_mode ENUM('active', 'shadow', 'off') NOT NULL DEFAULT 'off', bindings_json JSON NULL, last_activated_at VARCHAR(40) NULL, last_activated_by VARCHAR(191) NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP) ENGINE=InnoDB`,
     );
     await pool.query(
-      `CREATE TABLE IF NOT EXISTS ${versions} (flow_id VARCHAR(191) NOT NULL, version INT NOT NULL, logic_hash VARCHAR(80) NOT NULL, document_json JSON NOT NULL, changelog TEXT NULL, parity_status ENUM('unverified', 'passed', 'failed') NOT NULL, parity_summary_json JSON NULL, created_by VARCHAR(191) NULL, created_at VARCHAR(40) NOT NULL, PRIMARY KEY(flow_id, version)) ENGINE=InnoDB`,
+      `CREATE TABLE IF NOT EXISTS ${versions} (flow_id VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, version INT NOT NULL, logic_hash VARCHAR(80) NOT NULL, document_json JSON NOT NULL, changelog TEXT NULL, parity_status ENUM('unverified', 'passed', 'failed') NOT NULL, parity_summary_json JSON NULL, created_by VARCHAR(191) NULL, created_at VARCHAR(40) NOT NULL, PRIMARY KEY(flow_id, version)) ENGINE=InnoDB`,
     );
     await pool.query(
-      `CREATE TABLE IF NOT EXISTS ${audit} (id BIGINT AUTO_INCREMENT PRIMARY KEY, flow_id VARCHAR(191) NOT NULL, action VARCHAR(32) NOT NULL, from_version INT NULL, to_version INT NULL, logic_hash VARCHAR(80) NULL, actor VARCHAR(191) NOT NULL, reason TEXT NOT NULL, created_at VARCHAR(40) NOT NULL, INDEX(flow_id, id)) ENGINE=InnoDB`,
+      `CREATE TABLE IF NOT EXISTS ${audit} (id BIGINT AUTO_INCREMENT PRIMARY KEY, flow_id VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, action VARCHAR(32) NOT NULL, from_version INT NULL, to_version INT NULL, logic_hash VARCHAR(80) NULL, actor VARCHAR(191) NOT NULL, reason TEXT NOT NULL, created_at VARCHAR(40) NOT NULL, INDEX(flow_id, id)) ENGINE=InnoDB`,
     );
     await pool.query(
-      `CREATE TABLE IF NOT EXISTS ${executions} (trace_id VARCHAR(191) PRIMARY KEY, flow_id VARCHAR(191) NOT NULL, version INT NULL, logic_hash VARCHAR(80) NOT NULL, mode ENUM('active', 'shadow', 'dry_run') NOT NULL, entity_ids_json JSON NULL, redacted_snapshot_json JSON NULL, redacted_snapshot_hash VARCHAR(80) NULL, exit_port VARCHAR(191) NULL, outcome_json JSON NULL, shadow_match TINYINT NULL, cause_json JSON NULL, spans_json JSON NOT NULL, trace_json JSON NULL, duration_ms DOUBLE NOT NULL, executed_at VARCHAR(40) NOT NULL, INDEX(flow_id, executed_at)) ENGINE=InnoDB`,
+      `CREATE TABLE IF NOT EXISTS ${executions} (trace_id VARCHAR(191) PRIMARY KEY, flow_id VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, version INT NULL, logic_hash VARCHAR(80) NOT NULL, mode ENUM('active', 'shadow', 'dry_run') NOT NULL, entity_ids_json JSON NULL, redacted_snapshot_json JSON NULL, redacted_snapshot_hash VARCHAR(80) NULL, exit_port VARCHAR(191) NULL, outcome_json JSON NULL, shadow_match TINYINT NULL, cause_json JSON NULL, spans_json JSON NOT NULL, trace_json JSON NULL, duration_ms DOUBLE NOT NULL, executed_at VARCHAR(40) NOT NULL, INDEX(flow_id, executed_at)) ENGINE=InnoDB`,
     );
   }
   async recordExecution(r: ExecutionReceipt): Promise<void> {
     await this.sql.pool.query(
       `INSERT INTO ${this.sql.executions} (trace_id, flow_id, version, logic_hash, mode, entity_ids_json, redacted_snapshot_json, redacted_snapshot_hash, exit_port, outcome_json, shadow_match, cause_json, spans_json, trace_json, duration_ms, executed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
-        r.traceId,
+        r.executionId ? `${r.executionId}:${r.traceId}` : r.traceId,
         r.flowId,
         r.version,
         r.logicHash,
@@ -356,12 +383,12 @@ export class MySqlStorageAdapter
     );
     return rows(
       await this.sql.pool.query(
-        `SELECT * FROM ${this.sql.executions} WHERE flow_id = ? ORDER BY executed_at DESC LIMIT ?`,
-        [flowId, limit],
+        `SELECT * FROM ${this.sql.executions} WHERE ${exactFlowId} ORDER BY executed_at DESC LIMIT ?`,
+        [flowId, flowId, limit],
       ),
     ).map(
       (r): ExecutionReceipt => ({
-        traceId: String(r.trace_id),
+        ...decodeReceiptIdentity(String(r.trace_id)),
         flowId: String(r.flow_id),
         version: r.version == null ? null : Number(r.version),
         logicHash: String(r.logic_hash),

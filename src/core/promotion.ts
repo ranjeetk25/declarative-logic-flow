@@ -1,4 +1,5 @@
 import { canonicalizeJson, computeLogicHash } from "./canonical";
+import { logicDocumentBudgetError } from "./logicDocumentBudget";
 import type { LogicPromotionBundle, PromotionSigner } from "./ports";
 import { sha256Hex } from "./sha256";
 import type { LogicDocument } from "./types";
@@ -23,7 +24,15 @@ export async function signLogicPromotionBundle(
   document: LogicDocument,
   signer: PromotionSigner,
 ): Promise<LogicPromotionBundle> {
+  const budgetError = logicDocumentBudgetError(document);
+  if (budgetError) throw new RangeError(budgetError);
   const contents = bundleContents(document);
+  const contentsBudgetError = logicDocumentBudgetError({
+    ...contents,
+    integrityHash: "",
+    signature: "",
+  });
+  if (contentsBudgetError) throw new RangeError(contentsBudgetError);
   const integrityHash = `sha256:${sha256Hex(canonicalizeJson(contents))}`;
   const signature = await signer.sign(integrityHash);
   if (!signature.trim())
@@ -35,6 +44,8 @@ export async function verifyLogicPromotionBundle(
   bundle: LogicPromotionBundle,
   signer: PromotionSigner,
 ): Promise<void> {
+  const budgetError = logicDocumentBudgetError(bundle);
+  if (budgetError) throw new RangeError(budgetError);
   const contents = bundleContents(bundle.document);
   const integrityHash = `sha256:${sha256Hex(canonicalizeJson(contents))}`;
   if (

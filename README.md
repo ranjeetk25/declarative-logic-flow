@@ -5,7 +5,7 @@ Portable, declarative state-flow & decision-matrix engine with MySQL 8 JSON adap
 ## Package Subpaths
 
 - `declarative-logic-flow/core` — Zero-DOM/zero-Node deterministic evaluator, RFC 8785 canonicalizer & `logicHash`, hyperrectangle static analyzer, signed date-offset evaluator (`Asia/Kolkata`, `UTC`, etc.), subflow extraction (`extractSubflowFromSelection`), and Mermaid generator.
-- `declarative-logic-flow/schema` — Zod v3 validators and OpenAI Structured Outputs (`additionalProperties: false`) strict JSON schema helper (`getOpenAiStrictJsonSchema`).
+- `declarative-logic-flow/schema` — Zod v4 validators, Draft-07 JSON Schema, and OpenAI Structured Outputs (`additionalProperties: false`) strict JSON schema helper (`getOpenAiStrictJsonSchema`).
 - `declarative-logic-flow/contract` — 4-tier bulk test generator (`cartesian`, `covertable` pairwise, `fast-check` fuzz, date/AST boundary seeds), coverage heatmaps, 3-tier trace parity assertions (`runMultiTierParityCheck`, `assertTraceParity`), and `#pako:` share URL codec.
 - `declarative-logic-flow/mysql` — Parameterized SQL query builder (`mysql2/promise` `.execute()` / `.query()` compatible) with polymorphic `{ answer, question }` normalization.
 - `declarative-logic-flow/connector` — Versioned memory and file storage, fixed and dynamic runners, and Fetch and Express adapters.
@@ -24,6 +24,14 @@ Use the Fetch or Express handler's `authenticate` hook to return the caller's ve
 Use the runner's `spanExporter` option to send completed spans to a host tracing system. Receipts include a redacted snapshot, its SHA-256 digest, and the selected branch's static output. Keep sensitive data in catalog-declared facts and use opaque request IDs for correlation.
 
 See [Ground of Truth](docs/GROUND_OF_TRUTH_PRD.md) for the full contract.
+
+## Upgrading to 0.1.1
+
+- Rule regexes use the RE2 syntax supported by RE2JS. Patterns have a 512-code-unit limit and a combined counted-repeat expansion limit of 128. Input strings have a 64 Ki-code-unit limit. Unsupported patterns, including backreferences and lookaround assertions, produce an evaluation error. Review existing regex rules before rollout.
+- Share links allow up to 512 KiB of encoded text and 2 MiB of decoded JSON. Document validation limits nesting to 64 levels and the total number of values to 50,000. The published package omits source maps.
+- Network bulk tests and QA exports cap input domains, pairwise planning, and synthesized cases. Direct callers can opt into the same budgets with `bounded: true` in `BulkGeneratorOptions`.
+- Configure the connector's `authenticate` guard for network routes. Use `trustCompatibilityMount: true` only when host middleware already protects the compatibility routes. Live HTTP requests reject caller-supplied clock and state. Use `resolveLiveExecutionContext` to provide server-owned values. Network QA packs require author access.
+- MCP HTTP requires a bearer verifier by default. For trusted local use, set `allowUnauthenticated: true` explicitly. Configure `allowedHosts` for hosts beyond loopback and `allowedOrigins` for cross-origin browser clients. Verified tokens need the appropriate `logic_flow_read` or `logic_flow_write` scope. HTTP saves stage drafts. Use the release workflow to publish and activate. `/llms.txt` and `/agent-prompt.md` require authentication by default. Set `protectDiscoveryEndpoints: true` to protect `/openapi.json` as well.
 
 ## Supported Logic Types
 

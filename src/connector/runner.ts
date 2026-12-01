@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { verifyConformanceBundle } from "../contract";
 import { analyzeLogicDocument } from "../core/analyzer";
 import { canonicalizeJson, computeLogicHash } from "../core/canonical";
@@ -201,6 +202,7 @@ export function createLogicRunner(
     diagnostics,
     async execute(input: LogicRunnerExecuteInput): Promise<EvaluationResult> {
       const started = Date.now();
+      const executionId = randomUUID();
       const mode =
         options.executionMode ?? (input.dryRun ? "dry_run" : "active");
       const telemetry = createLogicTrace({
@@ -371,13 +373,38 @@ export function createLogicRunner(
             retryable: false,
           };
         const effectKeyPrefix = input.idempotencyKey
-          ? sha256Hex(canonicalizeJson([doc.id, input.idempotencyKey]))
-          : telemetry.traceId;
+          ? sha256Hex(
+              canonicalizeJson([
+                doc.id,
+                input.actor ?? null,
+                input.entityIds ?? {},
+                input.req ?? {},
+                input.event ?? null,
+                input.idempotencyKey,
+              ]),
+            )
+          : executionId;
         result.effects = result.effects.map((effect, index) => ({
           ...effect,
           idempotencyKey: `${effectKeyPrefix}:${index}:${effect.type}`,
         }));
         if (
+          !input.dryRun &&
+          result.status !== "error" &&
+          result.effects.length > 0 &&
+          options.effectExecutor &&
+          input.requireEffectIdempotencyKey &&
+          !input.idempotencyKey
+        ) {
+          cause = {
+            kind: "Fail",
+            code: "IDEMPOTENCY_KEY_REQUIRED",
+            phase: "executeEffects",
+            retryable: false,
+          };
+        }
+        if (
+          !cause &&
           !input.dryRun &&
           result.status !== "error" &&
           result.effects.length > 0 &&
@@ -551,6 +578,7 @@ export function createLogicRunner(
       if (options.executionAuditStore) {
         try {
           await options.executionAuditStore.recordExecution({
+            executionId,
             traceId: telemetry.traceId,
             flowId: doc.id,
             version: doc.version ?? null,
@@ -569,7 +597,10 @@ export function createLogicRunner(
             executedAt: new Date(started).toISOString(),
           });
         } catch {
-          /* audit sink failures do not change a completed decision */
+          options.metrics
+            ?.counter("logic_flow_audit_errors_total")
+            .increment(labels);
+          logger?.log("error", "Logic execution receipt write failed");
         }
       }
       return result;

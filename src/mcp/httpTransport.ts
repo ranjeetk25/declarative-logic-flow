@@ -3,6 +3,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { ZodError, z } from "zod";
 import { MemoryStorageAdapter } from "../connector/storage";
+import { VersionConflictError } from "../core/ports";
 import { buildAgentPromptMarkdown, buildLlmsTxt } from "./llms";
 import {
   LogicMcpNotFoundError,
@@ -10,6 +11,8 @@ import {
   LogicMcpValidationError,
   createLogicMcpOperations,
   createLogicMcpServer,
+  hasLogicMcpReadPermission,
+  networkDiscoveryConfig,
 } from "./server";
 import type {
   LogicMcpAuthClaims,
@@ -22,11 +25,13 @@ export interface LogicMcpHttpHandlerOptions extends LogicMcpServerConfig {
   oauth?: OAuthMetadataConfig;
   /** Optional mount prefix (e.g. `"/logic-flow"`). Defaults to `""`. */
   basePath?: string;
-  /** Require Bearer authentication even when `verifyBearerToken` is omitted (fail-closed 401). */
+  /** Explicitly require authentication. It is also required by default. */
   requireAuth?: boolean;
-  /** Require Bearer authentication on `/llms.txt`, `/agent-prompt.md`, `/openapi.json` (default: `false`). */
+  /** Enable trusted HTTP without Bearer authentication when OAuth and a verifier are absent. */
+  allowUnauthenticated?: boolean;
+  /** Explicitly set discovery visibility. By default, catalog-bearing discovery requires authentication. */
   protectDiscoveryEndpoints?: boolean;
-  /** Bearer token verifier returning caller claims or `null` on rejection. */
+  /** Verify the token's signature, issuer, audience, lifetime, and relevant scopes. */
   verifyBearerToken?: (
     token: string,
     req: Request,
@@ -37,6 +42,16 @@ export interface LogicMcpHttpHandlerOptions extends LogicMcpServerConfig {
   enableStatefulSessions?: boolean;
   /** Return `application/json` directly from `POST /mcp` instead of SSE streams (default: `true`). */
   enableJsonResponse?: boolean;
+  /** Additional trusted browser origins. Same-origin requests are accepted by default. */
+  allowedOrigins?: readonly string[];
+  /** Allowed request hostnames. When unauthenticated, defaults to loopback only. */
+  allowedHosts?: readonly string[];
+  /** Maximum request body size in bytes (default: 1 MiB). */
+  maxRequestBytes?: number;
+  /** Maximum concurrently tracked stateful sessions (default: 128). */
+  maxSessions?: number;
+  /** Idle time in milliseconds before a stateful session expires (default: 30 minutes). */
+  sessionIdleTimeoutMs?: number;
 }
 
 class RestBadRequestError extends Error {
@@ -46,10 +61,13 @@ class RestBadRequestError extends Error {
   }
 }
 
+class RequestBodyTooLargeError extends Error {}
+
 const RestSaveBodySchema = z.object({
   document: z.unknown().optional(),
   strictDocument: z.unknown().optional(),
   expectedVersion: z.number().int().nonnegative().optional(),
+  expectedDraftHash: z.string().nullable().optional(),
   bumpVersion: z.boolean().optional(),
   studioBaseUrl: z.string().optional(),
 });
@@ -57,7 +75,7 @@ const RestSaveBodySchema = z.object({
 const RestValidateBodySchema = z.object({
   document: z.unknown().optional(),
   strictDocument: z.unknown().optional(),
-  subflows: z.record(z.unknown()).optional(),
+  subflows: z.record(z.string(), z.unknown()).optional(),
   studioBaseUrl: z.string().optional(),
 });
 
@@ -68,13 +86,13 @@ const RestEvaluateBodySchema = z.object({
   strictDocument: z.unknown().optional(),
   snapshot: z
     .object({
-      db: z.record(z.unknown()).optional(),
-      req: z.record(z.unknown()).optional(),
-      derived: z.record(z.unknown()).optional(),
+      db: z.record(z.string(), z.unknown()).optional(),
+      req: z.record(z.string(), z.unknown()).optional(),
+      derived: z.record(z.string(), z.unknown()).optional(),
     })
     .optional(),
-  db: z.record(z.unknown()).optional(),
-  req: z.record(z.unknown()).optional(),
+  db: z.record(z.string(), z.unknown()).optional(),
+  req: z.record(z.string(), z.unknown()).optional(),
   clock: z
     .object({
       nowIso: z.string().min(1),
@@ -84,7 +102,7 @@ const RestEvaluateBodySchema = z.object({
   currentState: z.string().optional(),
   event: z.string().optional(),
   allowStubs: z.boolean().optional(),
-  subflows: z.record(z.unknown()).optional(),
+  subflows: z.record(z.string(), z.unknown()).optional(),
   studioBaseUrl: z.string().optional(),
 });
 
@@ -121,11 +139,13 @@ const RestExtractSubflowBodySchema = z.object({
 });
 
 const CORS_HEADERS: Record<string, string> = {
-  "access-control-allow-origin": "*",
   "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
   "access-control-allow-headers":
-    "Content-Type, Authorization, Mcp-Session-Id, Mcp-Protocol-Version, Accept",
+    "Content-Type, Authorization, Mcp-Session-Id, Mcp-Protocol-Version, Accept, Last-Event-ID",
+  "access-control-expose-headers": "Mcp-Session-Id, WWW-Authenticate",
 };
+
+const LOOPBACK_HOSTS = ["localhost", "127.0.0.1", "[::1]"];
 
 function normalizeBasePath(basePath: string | undefined): string {
   if (!basePath) return "";
@@ -164,7 +184,6 @@ function jsonResponse(
     status,
     headers: {
       "content-type": "application/json; charset=utf-8",
-      ...CORS_HEADERS,
       ...extraHeaders,
     },
   });
@@ -179,7 +198,6 @@ function textResponse(
     status,
     headers: {
       "content-type": contentType,
-      ...CORS_HEADERS,
     },
   });
 }
@@ -219,16 +237,28 @@ function buildUnauthorizedResponse(
   message: string,
   errorCode?: string,
 ): Response {
-  const metadataUrl = buildProtectedResourceMetadataUrl(
-    req,
-    normalizedBase,
-    oauth,
-  );
-  const wwwAuth = errorCode
-    ? `Bearer resource_metadata="${metadataUrl}", error="${errorCode}"`
-    : `Bearer resource_metadata="${metadataUrl}"`;
+  const params: string[] = [];
+  if (oauth) {
+    const metadataUrl = buildProtectedResourceMetadataUrl(
+      req,
+      normalizedBase,
+      oauth,
+    );
+    params.push(`resource_metadata="${metadataUrl}"`);
+  }
+  if (errorCode) params.push(`error="${errorCode}"`);
+  const wwwAuth = params.length ? `Bearer ${params.join(", ")}` : "Bearer";
 
   return jsonResponse(401, { error: message }, { "www-authenticate": wwwAuth });
+}
+
+function allowsUnauthenticated(options: LogicMcpHttpHandlerOptions): boolean {
+  return (
+    options.allowUnauthenticated === true &&
+    !options.requireAuth &&
+    !options.oauth &&
+    !options.verifyBearerToken
+  );
 }
 
 function extractBearerToken(req: Request): string | null {
@@ -248,8 +278,7 @@ async function authenticateRequest(
   | { ok: true; claims?: LogicMcpAuthClaims; token?: string }
   | { ok: false; response: Response }
 > {
-  const authEnabled = Boolean(options.requireAuth || options.verifyBearerToken);
-  if (!authEnabled) {
+  if (allowsUnauthenticated(options)) {
     return { ok: true };
   }
 
@@ -286,7 +315,13 @@ async function authenticateRequest(
     claims = null;
   }
 
-  if (!claims) {
+  if (
+    !claims ||
+    typeof claims.subject !== "string" ||
+    !claims.subject.trim() ||
+    !Array.isArray(claims.permissions) ||
+    !claims.permissions.every((permission) => typeof permission === "string")
+  ) {
     return {
       ok: false,
       response: buildUnauthorizedResponse(
@@ -299,11 +334,52 @@ async function authenticateRequest(
     };
   }
 
-  return { ok: true, claims, token };
+  if (!hasLogicMcpReadPermission(claims)) {
+    return {
+      ok: false,
+      response: jsonResponse(403, {
+        error: "A Logic Flow capability is required.",
+      }),
+    };
+  }
+
+  return {
+    ok: true,
+    claims: { subject: claims.subject, permissions: [...claims.permissions] },
+    token,
+  };
 }
 
-async function readJsonBody(req: Request): Promise<unknown> {
-  const text = await req.text();
+async function readBoundedBody(req: Request, limit: number): Promise<string> {
+  const contentLength = req.headers.get("content-length");
+  if (contentLength && Number(contentLength) > limit) {
+    void req.body?.cancel().catch(() => {});
+    throw new RequestBodyTooLargeError();
+  }
+  if (!req.body) return "";
+  const reader = req.body.getReader();
+  const decoder = new TextDecoder();
+  let total = 0;
+  let text = "";
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > limit) {
+        void reader.cancel().catch(() => {});
+        throw new RequestBodyTooLargeError();
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    return text + decoder.decode();
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+async function readJsonBody(req: Request, limit: number): Promise<unknown> {
+  const text = await readBoundedBody(req, limit);
   if (!text.trim()) {
     throw new RestBadRequestError(
       "Request body must be a non-empty JSON object.",
@@ -322,11 +398,19 @@ async function readJsonBody(req: Request): Promise<unknown> {
 }
 
 function mapRestErrorToResponse(err: unknown): Response {
+  if (err instanceof RequestBodyTooLargeError) {
+    return jsonResponse(413, {
+      error: "Request body exceeds the configured limit.",
+    });
+  }
   if (err instanceof LogicMcpPermissionError) {
     return jsonResponse(403, { error: err.message });
   }
   if (err instanceof LogicMcpNotFoundError) {
     return jsonResponse(404, { error: err.message });
+  }
+  if (err instanceof VersionConflictError) {
+    return jsonResponse(409, { error: err.message });
   }
   if (err instanceof LogicMcpValidationError) {
     return jsonResponse(400, {
@@ -411,9 +495,7 @@ export function buildMcpOpenApiSpec(
   options: LogicMcpHttpHandlerOptions,
   serverBaseUrl: string,
 ): Record<string, unknown> {
-  const hasAuth = Boolean(
-    options.oauth || options.requireAuth || options.verifyBearerToken,
-  );
+  const hasAuth = !allowsUnauthenticated(options);
   const spec: Record<string, unknown> = {
     openapi: "3.1.0",
     info: {
@@ -477,7 +559,7 @@ export function buildMcpOpenApiSpec(
         },
         post: {
           operationId: "saveFlow",
-          summary: "Validate and persist a LogicDocument",
+          summary: "Validate and save a LogicDocument draft",
           requestBody: {
             required: true,
             content: {
@@ -488,7 +570,7 @@ export function buildMcpOpenApiSpec(
           },
           responses: {
             "200": {
-              description: "Saved flow summary and #pako shareUrl",
+              description: "Saved draft, draft hash, and #pako shareUrl",
               content: {
                 "application/json": {
                   schema: { type: "object", additionalProperties: true },
@@ -513,6 +595,7 @@ export function buildMcpOpenApiSpec(
               name: "version",
               in: "query",
               required: false,
+              description: 'Published version or "draft" with write access',
               schema: { type: "string" },
             },
             {
@@ -659,6 +742,7 @@ export function buildMcpOpenApiSpec(
             document: { type: "object", additionalProperties: true },
             strictDocument: { type: "object", additionalProperties: true },
             expectedVersion: { type: "integer" },
+            expectedDraftHash: { type: ["string", "null"] },
             bumpVersion: { type: "boolean" },
             studioBaseUrl: { type: "string" },
           },
@@ -779,6 +863,15 @@ interface StatefulSessionEntry {
   server: McpServer;
   transport: WebStandardStreamableHTTPServerTransport;
   authSubject?: string;
+  lastUsedAt: number;
+}
+
+function positiveLimit(value: number | undefined, fallback: number): number {
+  if (value === undefined) return fallback;
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new RangeError("HTTP resource limits must be positive integers.");
+  }
+  return value;
 }
 
 /**
@@ -795,12 +888,25 @@ export function createLogicMcpHttpHandler(
   const serverConfig: LogicMcpServerConfig = {
     ...options,
     storage,
+    draftOnly: true,
+    redactNetworkResponses: true,
   };
+  const discoveryConfig = networkDiscoveryConfig(serverConfig);
   const ops = createLogicMcpOperations(serverConfig, storage);
   const normalizedBase = normalizeBasePath(options.basePath);
   const enableJsonRest = options.enableJsonActionsRest !== false;
   const enableJsonResponse = options.enableJsonResponse ?? true;
+  const maxRequestBytes = positiveLimit(options.maxRequestBytes, 1024 * 1024);
+  const maxSessions = positiveLimit(options.maxSessions, 128);
+  const sessionIdleTimeoutMs = positiveLimit(
+    options.sessionIdleTimeoutMs,
+    30 * 60 * 1000,
+  );
+  const allowUnauthenticated = allowsUnauthenticated(options);
+  const allowedHosts =
+    options.allowedHosts ?? (allowUnauthenticated ? LOOPBACK_HOSTS : undefined);
   const sessions = new Map<string, StatefulSessionEntry>();
+  let pendingSessionCount = 0;
 
   async function handleMcpEndpoint(
     req: Request,
@@ -808,6 +914,23 @@ export function createLogicMcpHttpHandler(
     bearerToken: string | undefined,
   ): Promise<Response> {
     const method = req.method.toUpperCase();
+    const normalizedReq = normalizeMcpPostRequest(req, enableJsonResponse);
+    let parsedBody: unknown;
+    if (method === "POST") {
+      try {
+        parsedBody = JSON.parse(
+          await readBoundedBody(normalizedReq, maxRequestBytes),
+        );
+      } catch (err) {
+        if (err instanceof RequestBodyTooLargeError)
+          return mapRestErrorToResponse(err);
+        return jsonResponse(400, {
+          jsonrpc: "2.0",
+          error: { code: -32700, message: "Parse error: Invalid JSON" },
+          id: null,
+        });
+      }
+    }
     const authInfo: AuthInfo | undefined =
       authClaims && bearerToken
         ? {
@@ -818,6 +941,13 @@ export function createLogicMcpHttpHandler(
         : undefined;
 
     if (options.enableStatefulSessions) {
+      const now = Date.now();
+      for (const [sessionId, entry] of sessions) {
+        if (now - entry.lastUsedAt >= sessionIdleTimeoutMs) {
+          sessions.delete(sessionId);
+          void entry.server.close().catch(() => {});
+        }
+      }
       const sessionId = req.headers.get("mcp-session-id");
       if (sessionId) {
         const entry = sessions.get(sessionId);
@@ -841,8 +971,11 @@ export function createLogicMcpHttpHandler(
             id: null,
           });
         }
-        const normalizedReq = normalizeMcpPostRequest(req, enableJsonResponse);
-        return entry.transport.handleRequest(normalizedReq, { authInfo });
+        entry.lastUsedAt = now;
+        return entry.transport.handleRequest(normalizedReq, {
+          authInfo,
+          parsedBody,
+        });
       }
 
       if (method !== "POST") {
@@ -852,17 +985,6 @@ export function createLogicMcpHttpHandler(
             code: -32000,
             message: "Bad Request: Mcp-Session-Id header is required",
           },
-          id: null,
-        });
-      }
-
-      let parsedBody: unknown;
-      try {
-        parsedBody = JSON.parse(await req.text());
-      } catch {
-        return jsonResponse(400, {
-          jsonrpc: "2.0",
-          error: { code: -32700, message: "Parse error: Invalid JSON" },
           id: null,
         });
       }
@@ -878,15 +1000,29 @@ export function createLogicMcpHttpHandler(
         });
       }
 
+      if (sessions.size + pendingSessionCount >= maxSessions) {
+        return jsonResponse(503, {
+          jsonrpc: "2.0",
+          error: {
+            code: -32000,
+            message: "Stateful session capacity reached.",
+          },
+          id: null,
+        });
+      }
+      let initialized = false;
       const { server } = createLogicMcpServer(serverConfig, authClaims);
       const transport = new WebStandardStreamableHTTPServerTransport({
         sessionIdGenerator: () => crypto.randomUUID(),
         enableJsonResponse,
         onsessioninitialized: (sid) => {
+          initialized = true;
+          pendingSessionCount--;
           sessions.set(sid, {
             server,
             transport,
             authSubject: authClaims?.subject,
+            lastUsedAt: Date.now(),
           });
         },
         onsessionclosed: async (sid) => {
@@ -894,9 +1030,19 @@ export function createLogicMcpHttpHandler(
           await server.close();
         },
       });
-      await server.connect(transport);
-      const normalizedReq = normalizeMcpPostRequest(req, enableJsonResponse);
-      return transport.handleRequest(normalizedReq, { parsedBody, authInfo });
+      pendingSessionCount++;
+      try {
+        await server.connect(transport);
+        return await transport.handleRequest(normalizedReq, {
+          parsedBody,
+          authInfo,
+        });
+      } finally {
+        if (!initialized) {
+          pendingSessionCount--;
+          await server.close();
+        }
+      }
     }
 
     const { server } = createLogicMcpServer(serverConfig, authClaims);
@@ -908,8 +1054,10 @@ export function createLogicMcpHttpHandler(
 
     let isSse = false;
     try {
-      const normalizedReq = normalizeMcpPostRequest(req, enableJsonResponse);
-      const res = await transport.handleRequest(normalizedReq, { authInfo });
+      const res = await transport.handleRequest(normalizedReq, {
+        authInfo,
+        parsedBody,
+      });
       isSse =
         res.headers.get("content-type")?.includes("text/event-stream") ?? false;
       if (isSse && req.signal) {
@@ -931,13 +1079,12 @@ export function createLogicMcpHttpHandler(
     }
   }
 
-  return async (req: Request): Promise<Response> => {
+  async function dispatch(req: Request, url: URL): Promise<Response> {
     const method = req.method.toUpperCase();
-    const url = new URL(req.url, "http://localhost");
     const rawCleanPath = cleanPathname(url.pathname);
 
     if (method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: CORS_HEADERS });
+      return new Response(null, { status: 204 });
     }
 
     // 1. RFC 9728 / RFC 8414 OAuth Well-Known Metadata (always public)
@@ -994,7 +1141,10 @@ export function createLogicMcpHttpHandler(
         routePath === "/openapi.json");
 
     if (isDiscoveryRoute) {
-      if (options.protectDiscoveryEndpoints) {
+      if (
+        options.protectDiscoveryEndpoints ??
+        (!allowUnauthenticated && routePath !== "/openapi.json")
+      ) {
         const auth = await authenticateRequest(req, options, normalizedBase);
         if (!auth.ok) return auth.response;
       }
@@ -1003,14 +1153,14 @@ export function createLogicMcpHttpHandler(
         return textResponse(
           200,
           "text/plain; charset=utf-8",
-          buildLlmsTxt(serverConfig, effectiveBaseUrl),
+          buildLlmsTxt(discoveryConfig, effectiveBaseUrl),
         );
       }
       if (routePath === "/agent-prompt.md") {
         return textResponse(
           200,
           "text/markdown; charset=utf-8",
-          buildAgentPromptMarkdown(serverConfig, effectiveBaseUrl),
+          buildAgentPromptMarkdown(discoveryConfig, effectiveBaseUrl),
         );
       }
       return jsonResponse(200, buildMcpOpenApiSpec(options, effectiveBaseUrl));
@@ -1080,7 +1230,9 @@ export function createLogicMcpHttpHandler(
       }
 
       if (method === "POST" && routePath === "/api/flows") {
-        const body = RestSaveBodySchema.parse(await readJsonBody(req));
+        const body = RestSaveBodySchema.parse(
+          await readJsonBody(req, maxRequestBytes),
+        );
         return jsonResponse(200, await ops.saveFlow(body, auth.claims));
       }
 
@@ -1096,7 +1248,7 @@ export function createLogicMcpHttpHandler(
           url.searchParams.get("studioBaseUrl") ?? undefined;
         return jsonResponse(
           200,
-          await ops.getFlow({ flowId, version, studioBaseUrl }),
+          await ops.getFlow({ flowId, version, studioBaseUrl }, auth.claims),
         );
       }
 
@@ -1104,7 +1256,9 @@ export function createLogicMcpHttpHandler(
         method === "POST" &&
         (routePath === "/api/validate" || routePath === "/validate")
       ) {
-        const body = RestValidateBodySchema.parse(await readJsonBody(req));
+        const body = RestValidateBodySchema.parse(
+          await readJsonBody(req, maxRequestBytes),
+        );
         return jsonResponse(200, await ops.validateAndAnalyzeFlow(body));
       }
 
@@ -1112,18 +1266,22 @@ export function createLogicMcpHttpHandler(
         method === "POST" &&
         (routePath === "/api/evaluate" || routePath === "/dry-run")
       ) {
-        const body = RestEvaluateBodySchema.parse(await readJsonBody(req));
+        const body = RestEvaluateBodySchema.parse(
+          await readJsonBody(req, maxRequestBytes),
+        );
         return jsonResponse(200, await ops.dryRunFlow(body));
       }
 
       if (method === "POST" && routePath === "/api/bulk-test") {
-        const body = RestBulkTestBodySchema.parse(await readJsonBody(req));
+        const body = RestBulkTestBodySchema.parse(
+          await readJsonBody(req, maxRequestBytes),
+        );
         return jsonResponse(200, await ops.generateAndRunBulkTests(body));
       }
 
       if (method === "POST" && routePath === "/api/extract-subflow") {
         const body = RestExtractSubflowBodySchema.parse(
-          await readJsonBody(req),
+          await readJsonBody(req, maxRequestBytes),
         );
         return jsonResponse(200, await ops.extractSubflow(body, auth.claims));
       }
@@ -1132,5 +1290,42 @@ export function createLogicMcpHttpHandler(
     } catch (err) {
       return mapRestErrorToResponse(err);
     }
+  }
+
+  return async (req: Request): Promise<Response> => {
+    const url = new URL(req.url);
+    const host = req.headers.get("host");
+    if (
+      allowedHosts &&
+      (!allowedHosts.includes(url.hostname) ||
+        (host && host.toLowerCase() !== url.host))
+    ) {
+      return jsonResponse(403, { error: "Request host is not allowed." });
+    }
+    const origin = req.headers.get("origin");
+    if (
+      origin !== null &&
+      (origin === "null" ||
+        (origin !== url.origin && !options.allowedOrigins?.includes(origin)))
+    ) {
+      return jsonResponse(403, { error: "Request origin is not allowed." });
+    }
+    const response = await dispatch(req, url);
+    const headers = new Headers(response.headers);
+    headers.append("vary", "Origin");
+    if (req.headers.has("authorization")) {
+      headers.set("cache-control", "no-store");
+    }
+    if (origin !== null) {
+      for (const [name, value] of Object.entries(CORS_HEADERS)) {
+        headers.set(name, value);
+      }
+      headers.set("access-control-allow-origin", origin);
+    }
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
   };
 }

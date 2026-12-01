@@ -1,6 +1,7 @@
 import { Check, ChevronDown, Search } from "lucide-react";
 import * as React from "react";
 import { createPortal } from "react-dom";
+import { compileSafeRegex } from "../../core/safeRegex";
 import { cn } from "./cn";
 
 export const SELECT_CLASS =
@@ -168,23 +169,11 @@ export const Select = React.forwardRef<HTMLButtonElement, SelectProps>(
       const raw = query.trim();
       if (!raw) return allOptions;
 
-      let matcher: ((text: string) => boolean) | null = null;
       const slashMatch = /^\/(.+)\/([gimsuy]*)$/.exec(raw);
-      try {
-        if (slashMatch) {
-          const flags = slashMatch[2]?.includes("i")
-            ? slashMatch[2]
-            : `${slashMatch[2] ?? ""}i`;
-          const re = new RegExp(slashMatch[1] ?? "", flags);
-          matcher = (text) => re.test(text);
-        } else {
-          const re = new RegExp(raw, "i");
-          matcher = (text) => re.test(text);
-        }
-      } catch {
-        const lower = raw.toLowerCase();
-        matcher = (text) => text.toLowerCase().includes(lower);
-      }
+      const lower = raw.toLowerCase();
+      const matcher =
+        compileSafeRegex(slashMatch?.[1] ?? raw, `${slashMatch?.[2] ?? ""}i`) ??
+        ((text: string) => text.toLowerCase().includes(lower));
 
       return allOptions.filter(
         (opt) =>

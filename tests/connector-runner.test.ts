@@ -306,6 +306,29 @@ describe("FileStorageAdapter", () => {
     ]);
   });
 
+  test("commits releases when legacy projections need separate repair", async () => {
+    const directory = await makeTempDir();
+    const blockedDirectory = join(directory, ".versions");
+    await writeFile(blockedDirectory, "");
+    const storage = new FileStorageAdapter(directory);
+    const doc = buildSimpleDoc("repair-flow");
+    const saved = await storage.saveFlow(doc);
+    expect(saved.version).toBe(1);
+    expect((await storage.getFlow(doc.id))?.contract.logicHash).toBe(
+      saved.logicHash,
+    );
+    await rm(blockedDirectory);
+    await storage.repairLegacyFiles(doc.id);
+    expect(
+      await Bun.file(join(directory, "repair-flow.flow.json")).exists(),
+    ).toBe(true);
+    expect(
+      await Bun.file(
+        join(blockedDirectory, "repair-flow.v1.flow.json"),
+      ).exists(),
+    ).toBe(true);
+  });
+
   test("rejects unsafe flowIds to prevent path traversal", async () => {
     const dir = await makeTempDir();
     const storage = new FileStorageAdapter(dir);
@@ -433,6 +456,8 @@ describe("Versioned storage lifecycle", () => {
       },
       query: async (sql: string) => {
         calls.push(sql);
+        if (sql.startsWith("SELECT flow_id FROM"))
+          return [[{ flow_id: "transaction-test" }], []];
         if (sql.startsWith("SELECT")) return [[], []];
         if (sql.startsWith("INSERT INTO `logic_flow_audit`"))
           throw new Error("audit failed");
@@ -466,6 +491,10 @@ describe("Versioned storage lifecycle", () => {
       promotionSigner: signer,
       requireIndependentReleaser: true,
     });
+    await expect(store.saveFlow(doc, { author: "author" })).rejects.toThrow(
+      VersionConflictError,
+    );
+    expect((await store.getRelease(doc.id))?.activeVersion).toBe(1);
     const fork = await store.forkDraftFromVersion(doc.id, 1, {
       actor: "author",
       targetFlowId: "signed-clone",
@@ -524,9 +553,15 @@ describe("Versioned storage lifecycle", () => {
     };
     await first.recordExecution(receipt);
     await expect(first.recordExecution(receipt)).rejects.toThrow();
+    const next = {
+      ...receipt,
+      executionId: "exec-2",
+      executedAt: "2026-01-01T00:00:01Z",
+    };
+    await first.recordExecution(next);
     expect(
       await new FileStorageAdapter(directory).listExecutions("flow"),
-    ).toEqual([receipt]);
+    ).toEqual([next, receipt]);
   });
   test("isolates drafts and detects layout-only conflicts across file adapters", async () => {
     const directory = await makeTempDir();

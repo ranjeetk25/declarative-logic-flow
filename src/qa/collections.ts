@@ -10,10 +10,14 @@ function normalizeEndpointPath(options: QaExportOptions): string {
   return raw.startsWith("/") ? raw : `/${raw}`;
 }
 
-function buildVectorRequestBody(vector: QaVectorCase): Record<string, unknown> {
+function buildVectorRequestBody(
+  vector: QaVectorCase,
+  options: QaExportOptions,
+): Record<string, unknown> {
   const body: Record<string, unknown> = {
     req: vector.requestPayload.req,
     clock: vector.requestPayload.clock,
+    ...(options.dryRunTarget && { target: options.dryRunTarget }),
   };
   if (vector.requestPayload.currentState !== undefined) {
     body.currentState = vector.requestPayload.currentState;
@@ -64,7 +68,11 @@ export function generateBrunoFiles(
     const metaName = escapeSingleLine(
       `${vector.caseId} - ${vector.description}`,
     );
-    const requestJson = JSON.stringify(buildVectorRequestBody(vector), null, 2)
+    const requestJson = JSON.stringify(
+      buildVectorRequestBody(vector, options),
+      null,
+      2,
+    )
       .split("\n")
       .map((line) => `  ${line}`)
       .join("\n");
@@ -138,7 +146,7 @@ export function generatePostmanCollection(
   const pathSegments = endpointPath.split("/").filter((s) => s.length > 0);
 
   const items = vectors.map((vector) => {
-    const requestBody = buildVectorRequestBody(vector);
+    const requestBody = buildVectorRequestBody(vector, options);
     const execLines = [
       'pm.test("HTTP status is 200", function () {',
       "  pm.response.to.have.status(200);",
@@ -221,6 +229,10 @@ export function generatePostmanCollection(
 }
 
 function escapeCsvCell(value: string): string {
+  // Preserve formula-like text when a spreadsheet opens the CSV.
+  if (/^[\t\r\n]|^\s*[=+\-@＝＋－＠]/u.test(value)) {
+    return `"'${value.replace(/"/g, '""')}"`;
+  }
   if (/[",\r\n]/.test(value)) {
     return `"${value.replace(/"/g, '""')}"`;
   }
@@ -311,6 +323,7 @@ test.describe(${JSON.stringify(`${doc.name} (${doc.id}) - ${doc.contract.logicHa
         data: {
           req: vector.requestPayload.req,
           clock: vector.requestPayload.clock,
+          ${options.dryRunTarget ? `target: ${JSON.stringify(options.dryRunTarget)},` : ""}
           ...(vector.requestPayload.currentState !== undefined
             ? { currentState: vector.requestPayload.currentState }
             : {}),

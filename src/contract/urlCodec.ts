@@ -4,6 +4,8 @@ import { parseLogicDocument } from "../schema";
 
 const BASE64_URL_ALPHABET =
   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+const MAX_ENCODED_LENGTH = 512 * 1024;
+const MAX_INFLATED_BYTES = 2 * 1024 * 1024;
 
 const BASE64_STD_LOOKUP = (() => {
   const table = new Int16Array(128).fill(-1);
@@ -135,9 +137,13 @@ function extractPakoPayload(urlOrHash: string): string {
 export function encodeFlowHashUrl(baseUrl: string, doc: LogicDocument): string {
   const hashIdx = baseUrl.indexOf("#");
   const cleanBase = hashIdx === -1 ? baseUrl : baseUrl.slice(0, hashIdx);
-  const json = JSON.stringify(doc);
-  const compressed = pako.deflate(json);
+  const bytes = new TextEncoder().encode(JSON.stringify(doc));
+  if (bytes.byteLength > MAX_INFLATED_BYTES)
+    throw new Error("Flow document exceeds 2 MiB.");
+  const compressed = pako.deflate(bytes);
   const encoded = uint8ArrayToBase64Url(compressed);
+  if (encoded.length > MAX_ENCODED_LENGTH)
+    throw new Error("Encoded flow payload exceeds 512 KiB.");
   return `${cleanBase}#pako:${encoded}`;
 }
 
@@ -146,15 +152,27 @@ export function encodeFlowHashUrl(baseUrl: string, doc: LogicDocument): string {
  */
 export function decodeFlowHashUrl(urlOrHash: string): LogicDocument {
   const payload = extractPakoPayload(urlOrHash);
+  if (payload.length > MAX_ENCODED_LENGTH)
+    throw new Error("Encoded flow payload exceeds 512 KiB.");
   const bytes = base64UrlToUint8Array(payload);
 
   let inflated: string;
   try {
-    const result = pako.inflate(bytes, { to: "string" });
-    if (typeof result !== "string") {
-      throw new Error("Inflated payload is not a UTF-8 string.");
-    }
-    inflated = result;
+    const inflater = new pako.Inflate({ chunkSize: 16 * 1024 });
+    const chunks: string[] = [];
+    const decoder = new TextDecoder();
+    let total = 0;
+    inflater.onData = (chunk) => {
+      total += chunk.byteLength;
+      if (total > MAX_INFLATED_BYTES)
+        throw new Error("Inflated flow payload exceeds 2 MiB.");
+      const data = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+      chunks.push(decoder.decode(data, { stream: true }));
+    };
+    if (!inflater.push(bytes, true) || inflater.err)
+      throw new Error(inflater.msg || "Invalid compressed flow payload.");
+    chunks.push(decoder.decode());
+    inflated = chunks.join("");
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     throw new Error(`Failed to decompress flow payload: ${detail}`);

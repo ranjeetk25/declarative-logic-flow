@@ -1,6 +1,16 @@
 import { z } from "zod";
-import { zodToJsonSchema } from "zod-to-json-schema";
+import { logicDocumentBudgetError } from "../core/logicDocumentBudget";
 import { LOGIC_SCHEMA_VERSION, type LogicDocument } from "../core/types";
+
+const BoundedDocumentInputSchema = z.unknown().superRefine((raw, ctx) => {
+  const message = logicDocumentBudgetError(raw);
+  if (message) ctx.addIssue({ code: "custom", message });
+});
+
+/** Check document size before recursive parsing, traversal, or hashing. */
+export function assertBoundedLogicDocument(raw: unknown): void {
+  BoundedDocumentInputSchema.parse(raw);
+}
 
 const ScalarPrimitiveSchema = z.union([
   z.string(),
@@ -122,7 +132,7 @@ export const DerivedExprSchema: z.ZodType<unknown> = z.lazy(() =>
     z.object({
       kind: z.literal("mapValue"),
       fact: z.string().min(1),
-      mapping: z.record(ScalarPrimitiveSchema),
+      mapping: z.record(z.string(), ScalarPrimitiveSchema),
       fallback: ScalarPrimitiveSchema.optional(),
     }),
     z.object({
@@ -138,7 +148,7 @@ export const DeclarativeEffectSchema = z.object({
   type: z.string().min(1),
   key: z.string().optional(),
   value: z.unknown().optional(),
-  payload: z.record(z.unknown()).optional(),
+  payload: z.record(z.string(), z.unknown()).optional(),
 });
 
 export const BranchStateNodeSchema = z.object({
@@ -152,12 +162,12 @@ export const BranchStateNodeSchema = z.object({
       enabled: z.boolean().optional(),
       when: ConditionNodeSchema,
       target: z.string().min(1),
-      output: z.record(z.unknown()).optional(),
+      output: z.record(z.string(), z.unknown()).optional(),
       effects: z.array(DeclarativeEffectSchema).optional(),
     }),
   ),
   defaultTarget: z.string().min(1),
-  defaultOutput: z.record(z.unknown()).optional(),
+  defaultOutput: z.record(z.string(), z.unknown()).optional(),
   defaultEffects: z.array(DeclarativeEffectSchema).optional(),
 });
 
@@ -173,14 +183,14 @@ export const DecisionTableStateNodeSchema = z.object({
       label: z.string().optional(),
       enabled: z.boolean().optional(),
       priority: z.number().optional(),
-      cells: z.record(ConditionPredicateSchema),
+      cells: z.record(z.string(), ConditionPredicateSchema),
       target: z.string().optional(),
-      output: z.record(z.unknown()).optional(),
+      output: z.record(z.string(), z.unknown()).optional(),
       effects: z.array(DeclarativeEffectSchema).optional(),
     }),
   ),
   defaultTarget: z.string().optional(),
-  defaultOutput: z.record(z.unknown()).optional(),
+  defaultOutput: z.record(z.string(), z.unknown()).optional(),
   defaultEffects: z.array(DeclarativeEffectSchema).optional(),
 });
 
@@ -210,11 +220,11 @@ export const StepStateNodeSchema = z.object({
       event: z.string().min(1),
       when: ConditionNodeSchema.optional(),
       target: z.string().min(1),
-      output: z.record(z.unknown()).optional(),
+      output: z.record(z.string(), z.unknown()).optional(),
       effects: z.array(DeclarativeEffectSchema).optional(),
     }),
   ),
-  defaultOutput: z.record(z.unknown()).optional(),
+  defaultOutput: z.record(z.string(), z.unknown()).optional(),
   defaultEffects: z.array(DeclarativeEffectSchema).optional(),
 });
 
@@ -227,14 +237,14 @@ export const SubflowStateNodeSchema = z.object({
     version: z.string().optional(),
     pinnedLogicHash: z.string().optional(),
   }),
-  inputMap: z.record(z.string()).optional(),
-  outputRoutes: z.record(z.string()),
+  inputMap: z.record(z.string(), z.string()).optional(),
+  outputRoutes: z.record(z.string(), z.string()),
   defaultTarget: z.string().optional(),
   stub: z
     .object({
       enabled: z.boolean(),
       exitPort: z.string().min(1),
-      outcome: z.record(z.unknown()).optional(),
+      outcome: z.record(z.string(), z.unknown()).optional(),
     })
     .optional(),
 });
@@ -244,7 +254,7 @@ export const TerminalStateNodeSchema = z.object({
   label: z.string().optional(),
   description: z.string().optional(),
   exitPort: z.string().min(1),
-  output: z.record(z.unknown()).optional(),
+  output: z.record(z.string(), z.unknown()).optional(),
   effects: z.array(DeclarativeEffectSchema).optional(),
 });
 
@@ -264,15 +274,15 @@ export const LogicGraphSchema = z.object({
     req: z.array(z.string()),
     derived: z.array(z.string()).optional(),
   }),
-  states: z.record(LogicStateNodeSchema),
+  states: z.record(z.string(), LogicStateNodeSchema),
 });
 
 export const ConformanceVectorSchema = z.object({
   id: z.string().min(1),
   description: z.string().optional(),
   snapshot: z.object({
-    db: z.record(z.unknown()),
-    req: z.record(z.unknown()),
+    db: z.record(z.string(), z.unknown()),
+    req: z.record(z.string(), z.unknown()),
   }),
   clock: z.object({
     nowIso: z.string().min(1),
@@ -284,13 +294,13 @@ export const ConformanceVectorSchema = z.object({
     status: z.enum(["completed", "waiting_for_event"]),
     finalState: z.string().min(1),
     exitPort: z.string().nullable(),
-    outcome: z.record(z.unknown()),
+    outcome: z.record(z.string(), z.unknown()),
     matchedNodeIds: z.array(z.string()).optional(),
     matchedRuleIds: z.array(z.string()).optional(),
   }),
 });
 
-export const LogicDocumentSchema = z.object({
+const LogicDocumentShape = z.object({
   schemaVersion: z.literal(LOGIC_SCHEMA_VERSION),
   id: z.string().min(1),
   name: z.string().min(1),
@@ -301,6 +311,7 @@ export const LogicDocumentSchema = z.object({
   interface: z.object({
     inputs: z.array(z.string()),
     exitPorts: z.record(
+      z.string(),
       z.object({
         description: z.string().optional(),
         outputKeys: z.array(z.string()).optional(),
@@ -312,9 +323,9 @@ export const LogicDocumentSchema = z.object({
     viewport: z
       .object({ x: z.number(), y: z.number(), zoom: z.number() })
       .optional(),
-    positions: z.record(z.object({ x: z.number(), y: z.number() })),
+    positions: z.record(z.string(), z.object({ x: z.number(), y: z.number() })),
     collapsedGroups: z.array(z.string()).optional(),
-    notes: z.record(z.string()).optional(),
+    notes: z.record(z.string(), z.string()).optional(),
   }),
   contract: z.object({
     logicHash: z.string().min(1),
@@ -322,10 +333,13 @@ export const LogicDocumentSchema = z.object({
   }),
 });
 
+export const LogicDocumentSchema =
+  BoundedDocumentInputSchema.pipe(LogicDocumentShape);
+
 export const FactSnapshotSchema = z.object({
-  db: z.record(z.unknown()),
-  req: z.record(z.unknown()),
-  derived: z.record(z.unknown()).optional(),
+  db: z.record(z.string(), z.unknown()),
+  req: z.record(z.string(), z.unknown()),
+  derived: z.record(z.string(), z.unknown()).optional(),
 });
 
 /** Parse and validate an unknown value as a `LogicDocument`. */
@@ -335,10 +349,20 @@ export function parseLogicDocument(raw: unknown): LogicDocument {
 
 /** Standard JSON Schema 2020-12 / Draft-07 representation (for Gemini `responseJsonSchema` & MCP). */
 export function getStandardJsonSchema(): Record<string, unknown> {
-  return zodToJsonSchema(LogicDocumentSchema, {
-    name: "LogicDocument",
-    $refStrategy: "root",
-  }) as Record<string, unknown>;
+  const { $schema, definitions, ...document } = z.toJSONSchema(
+    LogicDocumentShape,
+    {
+      target: "draft-07",
+    },
+  );
+  return {
+    $schema,
+    $ref: "#/definitions/LogicDocument",
+    definitions: {
+      ...(definitions as Record<string, unknown> | undefined),
+      LogicDocument: document,
+    },
+  };
 }
 
 /**

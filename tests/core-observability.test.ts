@@ -9,6 +9,7 @@ import {
   createLogicTrace,
   createShareableLogicDocument,
   evaluateCondition,
+  evaluateFlow,
   jsonLogger,
   parseTraceparent,
   protectFactSnapshot,
@@ -32,6 +33,67 @@ const catalog: FactCatalog = {
     },
   },
 };
+
+test("derived facts keep source sensitivity through subsequent computations and traces", () => {
+  const doc = createLogicDocument({
+    id: "derived-sensitivity",
+    name: "Derived sensitivity",
+    factCatalogVersion: catalog.version,
+    logic: {
+      initialState: "derive",
+      variables: { db: [], req: ["req.user.email"] },
+      states: {
+        derive: {
+          kind: "compute",
+          assignments: [
+            {
+              id: "email",
+              key: "email",
+              expr: { kind: "fact", fact: "req.user.email" },
+            },
+            {
+              id: "class",
+              key: "class",
+              expr: {
+                kind: "mapValue",
+                fact: "derived.email",
+                mapping: { "alice@example.com": "selected" },
+              },
+            },
+          ],
+          next: "decide",
+        },
+        decide: {
+          kind: "branch",
+          rules: [
+            {
+              id: "matches",
+              when: { op: "eq", fact: "derived.class", value: "selected" },
+              target: "done",
+            },
+          ],
+          defaultTarget: "other",
+        },
+        done: { kind: "terminal", exitPort: "DONE" },
+        other: { kind: "terminal", exitPort: "OTHER" },
+      },
+    },
+  });
+  const result = evaluateFlow(
+    doc,
+    {
+      snapshot: { db: {}, req: { user: { email: "alice@example.com" } } },
+      clock: { nowIso: "2026-12-01T00:00:00Z" },
+    },
+    catalog,
+  );
+  expect(result.exitPort).toBe("DONE");
+  expect(JSON.stringify(result.derivedValues)).not.toContain(
+    "alice@example.com",
+  );
+  expect(JSON.stringify(result.derivedValues)).not.toContain("selected");
+  expect(result.trace.steps[1]?.leafTraces?.[0]?.actual).toBe("***");
+});
 
 test("sensitive facts remain usable without appearing in traces", () => {
   const snapshot = protectFactSnapshot(

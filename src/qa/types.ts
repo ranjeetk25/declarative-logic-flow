@@ -30,6 +30,8 @@ export interface QaExportOptions {
   catalog: FactCatalog;
   baseUrl?: string;
   endpointPath?: string;
+  /** Select the requested published version when targeting a management dry-run route. */
+  dryRunTarget?: string;
   generatorOptions?: BulkGeneratorOptions;
   /** Optional previous version for automated regression diff report. */
   previousDocument?: LogicDocument;
