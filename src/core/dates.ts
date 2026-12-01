@@ -7,6 +7,10 @@ const NAIVE_DATETIME_RE =
   /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?$/;
 const ISO_PREFIX_YMD_RE =
   /^(\d{4})-(\d{2})-(\d{2})(?:[Tt ](\d{2}):(\d{2}):(\d{2}))?/;
+const ISO_OFFSET_DATETIME_RE =
+  /^(\d{4}-\d{2}-\d{2})[Tt ](\d{2}:\d{2})(:\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/i;
+
+export type DateOffsetPolicy = "preserve" | "ignore" | "dayjs";
 
 const formatterCache = new Map<string, Intl.DateTimeFormat>();
 
@@ -67,6 +71,7 @@ export function isValidTimezone(timezone: string): boolean {
 export function parseToEpochMs(
   raw: unknown,
   storedTimezone = "UTC",
+  offsetPolicy: DateOffsetPolicy = "preserve",
 ): number | null {
   if (raw === null || raw === undefined || raw === "") return null;
   if (typeof raw === "number") return Number.isFinite(raw) ? raw : null;
@@ -105,7 +110,21 @@ export function parseToEpochMs(
   }
 
   const parsed = Date.parse(text);
-  return Number.isNaN(parsed) ? null : parsed;
+  if (Number.isNaN(parsed)) return null;
+  if (offsetPolicy === "preserve") return parsed;
+
+  const offsetDate = ISO_OFFSET_DATETIME_RE.exec(text);
+  if (!offsetDate) return parsed;
+  if (offsetPolicy === "ignore") {
+    const [, date, time, seconds = ":00"] = offsetDate;
+    return naiveWallClockToEpochMs(`${date} ${time}${seconds}`, storedTimezone);
+  }
+  // Day.js timezone parsing projects the UTC clock of a zoned string into the
+  // requested zone. An explicit numeric offset can change the clock first.
+  return naiveWallClockToEpochMs(
+    new Date(parsed).toISOString().slice(0, -1),
+    storedTimezone,
+  );
 }
 
 function naiveWallClockToEpochMs(
@@ -237,6 +256,71 @@ export function toCalendarDateString(
   return `${y}-${m}-${d}`;
 }
 
+/** Find an occurrence of a weekday in the given local calendar. */
+export function nextWeekday(
+  epochMs: number,
+  timezone: string,
+  weekday: number,
+  occurrence = 1,
+  inclusive = false,
+  endOfDay = false,
+): string | null {
+  if (
+    !Number.isInteger(weekday) ||
+    weekday < 0 ||
+    weekday > 6 ||
+    !Number.isSafeInteger(occurrence) ||
+    occurrence < 1
+  )
+    return null;
+  const calendarDay = toCalendarDateString(epochMs, timezone);
+  const dayNumber = calendarDateToDayNumber(calendarDay);
+  if (dayNumber === null) return null;
+  // 1970-01-01 (day zero) was a Thursday.
+  const currentWeekday = (((dayNumber + 4) % 7) + 7) % 7;
+  const distance = (weekday - currentWeekday + 7) % 7;
+  const first = distance === 0 && !inclusive ? 7 : distance;
+  return addCalendarDays(
+    epochMs,
+    first + 7 * (occurrence - 1),
+    timezone,
+    endOfDay,
+  );
+}
+
+/** Return the first or last millisecond of a local calendar week or month. */
+export function dateBoundary(
+  epochMs: number,
+  timezone: string,
+  unit: "week" | "month",
+  boundary: "start" | "end",
+  weekStartsOn = 1,
+): string | null {
+  const parts = extractParts(epochMs, timezone);
+  if (!parts) return null;
+  const day = new Date(0);
+  const isEnd = boundary === "end";
+
+  if (unit === "week") {
+    if (!Number.isInteger(weekStartsOn) || weekStartsOn < 0 || weekStartsOn > 6)
+      return null;
+    day.setUTCFullYear(parts.year, parts.month - 1, parts.day);
+    const daysSinceStart = (day.getUTCDay() - weekStartsOn + 7) % 7;
+    day.setUTCDate(parts.day - daysSinceStart + (isEnd ? 6 : 0));
+  } else {
+    day.setUTCFullYear(
+      parts.year,
+      isEnd ? parts.month : parts.month - 1,
+      isEnd ? 0 : 1,
+    );
+  }
+  if (!Number.isFinite(day.getTime())) return null;
+  const date = day.toISOString().split("T")[0];
+  const time = isEnd ? "23:59:59.999" : "00:00:00.000";
+  const result = naiveWallClockToEpochMs(`${date} ${time}`, timezone);
+  return result === null ? null : new Date(result).toISOString();
+}
+
 /** Convert `YYYY-MM-DD` to integer day number (days since 1970-01-01) for exact calendar arithmetic. */
 export function calendarDateToDayNumber(dateStr: string): number | null {
   const m = CALENDAR_DATE_RE.exec(dateStr.trim());
@@ -284,6 +368,7 @@ export function matchesRelativeOffset(params: {
   nowMs: number;
   anchorRaw: unknown;
   storedTimezone?: string;
+  offsetPolicy?: DateOffsetPolicy;
   evalTimezone: string;
   min: number | null;
   max: number | null;
@@ -293,6 +378,7 @@ export function matchesRelativeOffset(params: {
   const anchorMs = parseToEpochMs(
     params.anchorRaw,
     params.storedTimezone ?? "UTC",
+    params.offsetPolicy,
   );
   if (anchorMs === null) return { matched: false, offset: null };
 

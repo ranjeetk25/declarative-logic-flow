@@ -56,6 +56,8 @@ function walkDerivedExpr(
     case "fact":
     case "mapValue":
     case "dateDiff":
+    case "nextWeekday":
+    case "dateBoundary":
       visitFact(expr.fact);
       break;
     case "dateAdd":

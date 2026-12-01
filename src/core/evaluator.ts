@@ -4,8 +4,10 @@ import {
   addCalendarDays,
   calendarDateToDayNumber,
   computeDateOffset,
+  dateBoundary,
   isValidTimezone,
   matchesRelativeOffset,
+  nextWeekday,
   parseToEpochMs,
   toCalendarDateString,
 } from "./dates";
@@ -97,20 +99,36 @@ function normalizeTimezone(tz: string | undefined, fallback = "UTC"): string {
   return tz;
 }
 
-function resolveStoredTimezone(
+function resolveDateFactOptions(
   catalog: FactCatalog | undefined,
   factId: string,
-): string {
+) {
   const factDef =
     catalog &&
     !isForbiddenObjectKey(factId) &&
     Object.hasOwn(catalog.facts, factId)
       ? catalog.facts[factId]
       : undefined;
-  return normalizeTimezone(
-    factDef?.storedTimezone ?? catalog?.defaultTimezone,
-    "UTC",
+  return {
+    storedTimezone: normalizeTimezone(
+      factDef?.storedTimezone ?? catalog?.defaultTimezone,
+      "UTC",
+    ),
+    offsetPolicy:
+      factDef?.valueType === "date" ? factDef.offsetPolicy : undefined,
+  };
+}
+
+function parseDateFact(
+  raw: unknown,
+  factId: string,
+  ctx: EvaluateConditionContext,
+) {
+  const { storedTimezone, offsetPolicy } = resolveDateFactOptions(
+    ctx.catalog,
+    factId,
   );
+  return parseToEpochMs(raw, storedTimezone, offsetPolicy);
 }
 
 function readNestedPath(
@@ -233,7 +251,7 @@ function evalDerivedRecursive(
   expr: DerivedExpr,
   ctx: EvaluateConditionContext,
   depth: number,
-  readFact: (factId: string) => unknown,
+  readFact: (factId: string, raw?: boolean) => unknown,
 ): unknown {
   if (depth > MAX_DERIVED_DEPTH) {
     throw new Error(
@@ -276,9 +294,19 @@ function evalDerivedRecursive(
       return Math.min(expr.max, Math.max(expr.min, val));
     }
     case "coalesce": {
+      const shouldUse =
+        expr.mode === "falsy"
+          ? Boolean
+          : expr.mode === "nullish"
+            ? (value: unknown) => value !== null && value !== undefined
+            : (value: unknown) => !isMissing(value);
       for (const item of expr.inputs) {
+        if (expr.mode === "falsy" && item.kind === "fact") {
+          if (readFact(item.fact, true)) return readFact(item.fact);
+          continue;
+        }
         const val = evalDerivedRecursive(item, ctx, depth + 1, readFact);
-        if (!isMissing(val)) return val;
+        if (shouldUse(val)) return val;
       }
       return null;
     }
@@ -299,10 +327,7 @@ function evalDerivedRecursive(
     case "dateAdd": {
       const timezone =
         expr.timezone ?? ctx.timezone ?? ctx.catalog?.defaultTimezone ?? "UTC";
-      const anchor = parseToEpochMs(
-        readFact(expr.fact),
-        resolveStoredTimezone(ctx.catalog, expr.fact),
-      );
+      const anchor = parseDateFact(readFact(expr.fact), expr.fact, ctx);
       const days = evalDerivedRecursive(expr.days, ctx, depth + 1, readFact);
       return anchor === null || typeof days !== "number"
         ? null
@@ -313,14 +338,42 @@ function evalDerivedRecursive(
             expr.endOfDay,
           );
     }
+    case "nextWeekday": {
+      const timezone =
+        expr.timezone ?? ctx.timezone ?? ctx.catalog?.defaultTimezone ?? "UTC";
+      const anchor = parseDateFact(readFact(expr.fact), expr.fact, ctx);
+      return anchor === null
+        ? null
+        : nextWeekday(
+            anchor,
+            timezone,
+            expr.weekday,
+            expr.occurrence,
+            expr.inclusive,
+            expr.endOfDay,
+          );
+    }
+    case "dateBoundary": {
+      const timezone =
+        expr.timezone ?? ctx.timezone ?? ctx.catalog?.defaultTimezone ?? "UTC";
+      const anchor = parseDateFact(readFact(expr.fact), expr.fact, ctx);
+      return anchor === null
+        ? null
+        : dateBoundary(
+            anchor,
+            timezone,
+            expr.unit,
+            expr.boundary,
+            expr.weekStartsOn,
+          );
+    }
     case "dateDiff": {
-      const storedTimezone = resolveStoredTimezone(ctx.catalog, expr.fact);
       const evalTimezone = normalizeTimezone(
         expr.timezone ?? ctx.timezone ?? ctx.catalog?.defaultTimezone,
         "UTC",
       );
       const raw = readFact(expr.fact);
-      const anchorMs = parseToEpochMs(raw, storedTimezone);
+      const anchorMs = parseDateFact(raw, expr.fact, ctx);
       if (anchorMs === null) return null;
       const offset = computeDateOffset(
         ctx.nowMs,
@@ -341,8 +394,10 @@ export function evaluateDerivedExpr(
   ctx: EvaluateConditionContext,
 ): unknown {
   let sensitive = false;
-  const value = evalDerivedRecursive(expr, ctx, 0, (factId) => {
-    const fact = getCoercedFactValue(factId, ctx);
+  const value = evalDerivedRecursive(expr, ctx, 0, (factId, raw) => {
+    const fact = raw
+      ? getRawFactValue(factId, ctx)
+      : getCoercedFactValue(factId, ctx);
     if (!(fact instanceof Redacted)) return fact;
     sensitive = true;
     return Redacted.value(fact);
@@ -383,11 +438,7 @@ function evaluatePredicate(
       let passed = false;
       switch (fact?.valueType) {
         case "date":
-          passed =
-            parseToEpochMs(
-              actual,
-              resolveStoredTimezone(ctx.catalog, pred.fact),
-            ) !== null;
+          passed = parseDateFact(actual, pred.fact, ctx) !== null;
           break;
         case "number":
           passed = typeof actual === "number" && Number.isFinite(actual);
@@ -628,7 +679,6 @@ function evaluatePredicate(
 
     case "relativeOffset": {
       const actual = getFactValue(pred.fact, ctx);
-      const storedTimezone = resolveStoredTimezone(ctx.catalog, pred.fact);
       const evalTimezone = normalizeTimezone(
         pred.timezone ?? ctx.timezone ?? ctx.catalog?.defaultTimezone,
         "UTC",
@@ -636,7 +686,7 @@ function evaluatePredicate(
       const res = matchesRelativeOffset({
         nowMs: ctx.nowMs,
         anchorRaw: actual,
-        storedTimezone,
+        ...resolveDateFactOptions(ctx.catalog, pred.fact),
         evalTimezone,
         min: pred.min,
         max: pred.max,
@@ -676,8 +726,7 @@ function evaluatePredicate(
       let targetMs: number | null;
       if (hasFact && pred.fact) {
         actual = getFactValue(pred.fact, ctx);
-        const storedTimezone = resolveStoredTimezone(ctx.catalog, pred.fact);
-        targetMs = parseToEpochMs(actual, storedTimezone);
+        targetMs = parseDateFact(actual, pred.fact, ctx);
       } else {
         targetMs = ctx.nowMs;
         actual = toCalendarDateString(ctx.nowMs, evalTimezone);
@@ -997,13 +1046,14 @@ function evaluateFlowInternal(
           let matchedRule: (typeof state.rules)[number] | undefined;
 
           for (const rule of state.rules) {
-            if (rule.enabled === false) {
+            if (rule.enabled === false || matchedRule) {
               ruleTraces.push({
                 ruleId: rule.id,
                 label: rule.label,
-                enabled: false,
+                enabled: rule.enabled !== false,
                 matched: false,
                 selected: false,
+                ...(rule.enabled !== false && { skipped: true }),
                 leafTraces: [],
               });
               continue;
@@ -1020,7 +1070,6 @@ function evaluateFlowInternal(
             });
             if (res.passed) {
               matchedRule = rule;
-              break;
             }
           }
 
@@ -1254,6 +1303,18 @@ function evaluateFlowInternal(
           if (input.event !== undefined && !internal.eventRef.consumed) {
             for (const tr of state.transitions) {
               if (tr.event !== input.event) continue;
+              if (matchedTransition) {
+                ruleTraces.push({
+                  ruleId: tr.id,
+                  label: tr.label,
+                  enabled: true,
+                  matched: false,
+                  selected: false,
+                  skipped: true,
+                  leafTraces: [],
+                });
+                continue;
+              }
               const res = tr.when
                 ? evaluateCondition(tr.when, ctx)
                 : { passed: true, leafTraces: [] };
@@ -1268,7 +1329,6 @@ function evaluateFlowInternal(
               });
               if (res.passed) {
                 matchedTransition = tr;
-                break;
               }
             }
           }

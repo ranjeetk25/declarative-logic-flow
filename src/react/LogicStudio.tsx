@@ -1,3 +1,4 @@
+import { CircleCheck, GitBranch, ListChecks, Play } from "lucide-react";
 import * as React from "react";
 import type { BulkRunResult } from "../contract";
 import {
@@ -27,7 +28,16 @@ import {
   undoStudioHistory,
 } from "./studioState";
 import type { LogicStudioProps } from "./types";
+import { Button } from "./ui/button";
 import { cn } from "./ui/cn";
+import { Select } from "./ui/select";
+
+const DRAFT_VIEWS = [
+  { id: "rules", label: "Rules", icon: ListChecks },
+  { id: "graph", label: "Graph", icon: GitBranch },
+  { id: "test", label: "Test", icon: Play },
+  { id: "diagnostics", label: "Diagnostics", icon: CircleCheck },
+] as const;
 
 /**
  * Complete visual Rule & Flow Studio embedding `<FlowCanvas />`,
@@ -39,6 +49,7 @@ export function LogicStudio({
   onChange,
   catalog,
   availableSubflows,
+  subflows,
   onOpenSubflow,
   onCreateSubflow,
   onLoadRealSnapshot,
@@ -69,6 +80,10 @@ export function LogicStudio({
   const [selectedStateIds, setSelectedStateIds] = React.useState<string[]>(
     () => (value.logic.initialState ? [value.logic.initialState] : []),
   );
+  const [view, setView] =
+    React.useState<(typeof DRAFT_VIEWS)[number]["id"]>("rules");
+  const [graphOpened, setGraphOpened] = React.useState(false);
+  const rulesButtonRef = React.useRef<HTMLButtonElement>(null);
 
   const [snapshot, setSnapshot] = React.useState<FactSnapshot>({
     db: {},
@@ -209,10 +224,16 @@ export function LogicStudio({
     [commitDocument, handleSelectSingleState, readOnly],
   );
 
+  const openStateRules = (stateId: string | null) => {
+    handleSelectSingleState(stateId);
+    setView("rules");
+    rulesButtonRef.current?.focus();
+  };
+
   return (
     <div
       className={cn(
-        "flex flex-col gap-3 bg-background p-3 text-foreground",
+        "flex min-w-0 flex-col gap-3 bg-background text-foreground",
         className,
       )}
     >
@@ -248,24 +269,95 @@ export function LogicStudio({
         />
       )}
 
-      <div className="flex min-w-0 flex-col gap-3">
-        <div className="flex min-w-0 flex-col gap-3 lg:flex-row lg:items-stretch">
-          <FlowCanvas
-            doc={doc}
-            selectedStateId={selectedStateId}
-            selectedStateIds={selectedStateIds}
-            onSelectState={setSelectedStateId}
-            onSelectionChange={setSelectedStateIds}
-            onChangeDocument={commitDocument}
-            onCreateSubflow={onCreateSubflow}
-            diagnostics={diagnostics}
-            coverage={bulkResult?.coverage ?? null}
-            evaluationResult={evaluationResult}
-            readOnly={readOnly}
-            className="min-w-0 flex-1"
-          />
+      <div className="min-w-0">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-border pb-2">
+          <nav
+            aria-label="Draft views"
+            className="flex flex-wrap items-center gap-1"
+          >
+            {DRAFT_VIEWS.map(({ id, label, icon: Icon }) => (
+              <Button
+                key={id}
+                ref={id === "rules" ? rulesButtonRef : undefined}
+                type="button"
+                size="sm"
+                variant={view === id ? "secondary" : "ghost"}
+                aria-pressed={view === id}
+                onClick={() => {
+                  setView(id);
+                  if (id === "graph") setGraphOpened(true);
+                }}
+                className="h-8 gap-1.5 px-2.5 text-xs"
+              >
+                <Icon aria-hidden="true" className="size-3.5" />
+                {label}
+                {id === "diagnostics" && diagnostics.length > 0 && (
+                  <span className="rounded bg-background px-1 tabular-nums text-muted-foreground">
+                    {diagnostics.length}
+                  </span>
+                )}
+              </Button>
+            ))}
+          </nav>
+          {view === "rules" && Object.keys(doc.logic.states).length > 0 && (
+            <div className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
+              <span>State</span>
+              <Select
+                aria-label="Select a state"
+                value={selectedStateId ?? doc.logic.initialState}
+                onChange={(event) =>
+                  handleSelectSingleState(event.target.value)
+                }
+                searchable
+                className="h-8 min-w-0 max-w-[55vw]"
+              >
+                {Object.entries(doc.logic.states).map(([id, state]) => (
+                  <option key={id} value={id}>
+                    {state.label ?? id}
+                  </option>
+                ))}
+              </Select>
+            </div>
+          )}
+        </div>
 
-          <div className="min-w-0 lg:max-h-[calc(60vh+6.75rem)] lg:w-[420px] lg:min-w-[320px] lg:max-w-[65%] lg:resize-x lg:overflow-auto">
+        <div
+          hidden={view !== "rules" && view !== "graph"}
+          className={cn(
+            "min-w-0",
+            view === "graph" &&
+              "flex flex-col gap-3 lg:flex-row lg:items-stretch",
+          )}
+        >
+          {graphOpened && (
+            <div
+              hidden={view !== "graph"}
+              className={cn("min-w-0 flex-1", view === "graph" && "flex")}
+            >
+              <FlowCanvas
+                doc={doc}
+                selectedStateId={selectedStateId}
+                selectedStateIds={selectedStateIds}
+                onSelectState={setSelectedStateId}
+                onSelectionChange={setSelectedStateIds}
+                onChangeDocument={commitDocument}
+                onCreateSubflow={onCreateSubflow}
+                diagnostics={diagnostics}
+                coverage={bulkResult?.coverage ?? null}
+                evaluationResult={evaluationResult}
+                readOnly={readOnly}
+                className="min-w-0 flex-1"
+              />
+            </div>
+          )}
+
+          <div
+            className={cn(
+              "min-w-0",
+              view === "graph" &&
+                "lg:max-h-[calc(60vh+6.75rem)] lg:w-[420px] lg:min-w-[320px] lg:max-w-[65%] lg:resize-x lg:overflow-auto",
+            )}
+          >
             <RuleMatrixEditor
               doc={doc}
               stateId={selectedStateId}
@@ -281,36 +373,40 @@ export function LogicStudio({
           </div>
         </div>
 
-        <PlaygroundDrawer
-          doc={doc}
-          catalog={catalog}
-          snapshot={snapshot}
-          onChangeSnapshot={setSnapshot}
-          evaluationResult={evaluationResult}
-          onEvaluationResult={setEvaluationResult}
-          bulkResult={bulkResult}
-          onBulkResult={setBulkResult}
-          onSelectState={handleSelectSingleState}
-          onLoadRealSnapshot={
-            hasFlowCapability(capability, "debugger")
-              ? onLoadRealSnapshot
-              : undefined
-          }
-          onVerifyApiParity={onVerifyApiParity}
-        />
-        <details className="min-w-0 rounded-xl border border-border bg-card">
-          <summary className="cursor-pointer px-4 py-3 text-sm font-medium">
-            Diagnostics ({diagnostics.length})
-          </summary>
+        <div hidden={view !== "test"}>
+          <PlaygroundDrawer
+            doc={doc}
+            catalog={catalog}
+            subflows={subflows}
+            snapshot={snapshot}
+            onChangeSnapshot={setSnapshot}
+            evaluationResult={evaluationResult}
+            onEvaluationResult={setEvaluationResult}
+            bulkResult={bulkResult}
+            onBulkResult={setBulkResult}
+            onSelectState={openStateRules}
+            onLoadRealSnapshot={
+              hasFlowCapability(capability, "debugger")
+                ? onLoadRealSnapshot
+                : undefined
+            }
+            onVerifyApiParity={onVerifyApiParity}
+          />
+        </div>
+        <div hidden={view !== "diagnostics"}>
           <DiagnosticsSidebar
             doc={doc}
             catalog={catalog}
             diagnostics={diagnostics}
-            onSelectState={handleSelectSingleState}
-            onApplyGapSuggestion={handleApplyGapSuggestion}
+            onSelectState={openStateRules}
+            onApplyGapSuggestion={(diagnostic) => {
+              handleApplyGapSuggestion(diagnostic);
+              setView("rules");
+              rulesButtonRef.current?.focus();
+            }}
             readOnly={readOnly}
           />
-        </details>
+        </div>
       </div>
     </div>
   );

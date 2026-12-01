@@ -6,6 +6,8 @@
  * semantic `factId`s (never raw SQL, tables, or JSON paths).
  */
 
+import type { DateOffsetPolicy } from "./dates";
+
 export const SAFE_JSON_PATH_REGEX =
   /^\$(\.[a-zA-Z_][a-zA-Z0-9_]{0,63}|\[[0-9]{1,4}\]){1,10}$/;
 
@@ -118,6 +120,8 @@ export interface FactDef {
   extractorMode?: JsonExtractorMode;
   /** Timezone of naive database timestamps (`"UTC"`, `"Asia/Kolkata"`, `"ISO"`). */
   storedTimezone?: string;
+  /** How explicit offsets in stored ISO date strings are interpreted. */
+  offsetPolicy?: DateOffsetPolicy;
   /** Mask this fact in diagnostic snapshots and traces. */
   pii?: boolean;
   sensitivity?: "public" | "internal" | "pii" | "secret";
@@ -180,6 +184,15 @@ export function defineFactCatalog(input: FactCatalogInput): FactCatalog {
     if (!id.startsWith(prefix)) {
       throw new Error(
         `Fact "${id}" must start with its namespace prefix "${prefix}".`,
+      );
+    }
+    if (
+      fact.offsetPolicy !== undefined &&
+      (fact.valueType !== "date" ||
+        !["preserve", "ignore", "dayjs"].includes(fact.offsetPolicy))
+    ) {
+      throw new Error(
+        `Fact "${id}" must declare a valid offsetPolicy on a date fact.`,
       );
     }
     if (fact.namespace === "db") {

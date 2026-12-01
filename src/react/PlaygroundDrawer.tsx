@@ -21,6 +21,9 @@ import {
   type FactSnapshot,
   type LeafTrace,
   type LogicDocument,
+  type RowTrace,
+  type RuleTrace,
+  type StateTraceStep,
   evaluateFlow,
   extractFactManifest,
 } from "../core";
@@ -29,6 +32,7 @@ import {
   isForbiddenObjectKey,
   stripForbiddenKeys,
 } from "./studioState";
+import { traceEntryStatus } from "./tracePresentation";
 import type { LogicStudioProps } from "./types";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
@@ -103,6 +107,108 @@ function LeafTraceRow({ leaf }: { leaf: LeafTrace }): React.JSX.Element {
           </Badge>
         )}
       </div>
+    </div>
+  );
+}
+
+function TraceEntries({
+  entries,
+}: { entries: readonly (RowTrace | RuleTrace)[] }) {
+  if (entries.length === 0) return null;
+
+  return (
+    <div className="flex flex-col gap-1.5">
+      {entries.map((entry) => {
+        const id = "ruleId" in entry ? entry.ruleId : entry.rowId;
+        const leaves =
+          "leafTraces" in entry ? entry.leafTraces : entry.cellTraces;
+        return (
+          <div
+            key={id}
+            className={cn(
+              "rounded border p-2",
+              entry.selected
+                ? "border-emerald-500/50 bg-emerald-500/5"
+                : entry.matched
+                  ? "border-sky-500/40 bg-sky-500/5"
+                  : "border-border bg-muted/10",
+            )}
+          >
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <span className="font-mono font-semibold">{id}</span>
+              {entry.label && (
+                <span className="text-muted-foreground">({entry.label})</span>
+              )}
+              <Badge
+                variant={
+                  entry.selected
+                    ? "success"
+                    : entry.matched
+                      ? "secondary"
+                      : "outline"
+                }
+                className="px-1.5 py-0 text-[10px]"
+              >
+                {traceEntryStatus(entry)}
+              </Badge>
+            </div>
+            {leaves.length > 0 && (
+              <div className="mt-1 flex flex-col gap-1">
+                {leaves.map((leaf, index) => (
+                  <LeafTraceRow key={`${leaf.fact}-${index}`} leaf={leaf} />
+                ))}
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function TraceSteps({ steps }: { steps: readonly StateTraceStep[] }) {
+  return (
+    <div className="flex flex-col gap-2">
+      {steps.map((step, stepIdx) => (
+        <details
+          key={`${step.stateId}-${stepIdx}`}
+          open
+          className="rounded-md border border-border bg-card p-2"
+        >
+          <summary className="cursor-pointer text-xs font-semibold">
+            <span className="font-mono">{step.stateId}</span> [{step.kind}]
+            {step.matchedRuleId ? ` • matched: ${step.matchedRuleId}` : ""}
+            {step.matchedRowIds?.length
+              ? ` • rows: ${step.matchedRowIds.join(", ")}`
+              : ""}
+            {step.nextState ? ` -> ${step.nextState}` : ""}
+            {step.usedStub ? " [stubbed]" : ""}
+          </summary>
+          <div className="mt-2 flex flex-col gap-2">
+            {!step.ruleTraces?.length && !!step.leafTraces?.length && (
+              <div className="flex flex-col gap-1">
+                {step.leafTraces.map((leaf, leafIdx) => (
+                  <LeafTraceRow
+                    key={`${leaf.fact}-${leaf.op}-${leafIdx}`}
+                    leaf={leaf}
+                  />
+                ))}
+              </div>
+            )}
+            <TraceEntries entries={step.ruleTraces ?? step.rowTraces ?? []} />
+            {step.subflowTrace && (
+              <details className="rounded-md border border-border p-2">
+                <summary className="cursor-pointer text-xs font-medium">
+                  Child flow {step.subflowTrace.flowId}
+                </summary>
+                <div className="mt-2">
+                  <TraceSteps steps={step.subflowTrace.steps} />
+                </div>
+              </details>
+            )}
+          </div>
+        </details>
+      ))}
     </div>
   );
 }
@@ -332,6 +438,7 @@ function SnapshotSectionEditor({
 export interface PlaygroundDrawerProps {
   doc: LogicDocument;
   catalog: FactCatalog;
+  subflows?: LogicStudioProps["subflows"];
   snapshot: FactSnapshot;
   onChangeSnapshot: (next: FactSnapshot) => void;
   evaluationResult: EvaluationResult | null;
@@ -352,6 +459,7 @@ export interface PlaygroundDrawerProps {
 export function PlaygroundDrawer({
   doc,
   catalog,
+  subflows,
   snapshot,
   onChangeSnapshot,
   evaluationResult,
@@ -452,6 +560,7 @@ export function PlaygroundDrawer({
       {
         snapshot,
         clock: currentClock,
+        subflows,
         currentState: currentState || undefined,
         event: eventName.trim() || undefined,
         allowStubs,
@@ -459,6 +568,7 @@ export function PlaygroundDrawer({
       catalog,
     );
     onEvaluationResult(res);
+    setActiveTab("playground");
   };
 
   const handleRunBulk = () => {
@@ -523,15 +633,19 @@ export function PlaygroundDrawer({
     : 1;
 
   return (
-    <Card className={cn("overflow-hidden", className)}>
-      <CardHeader className="border-b border-border bg-muted/25 px-4 py-2.5">
+    <Card className={cn("overflow-hidden rounded-lg shadow-none", className)}>
+      <CardHeader className="border-b border-border bg-muted/25 px-3 py-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Activity className="h-4 w-4 text-muted-foreground" />
             <CardTitle className="text-sm">
               Playground &amp; Contract Coverage
             </CardTitle>
-            <div role="tablist" className="ml-2 flex items-center gap-1">
+            <div
+              role="tablist"
+              aria-label="Test modes"
+              className="flex flex-wrap items-center gap-1"
+            >
               <button
                 type="button"
                 role="tab"
@@ -540,8 +654,8 @@ export function PlaygroundDrawer({
                 className={cn(
                   "rounded-md border px-2.5 py-1 text-xs font-medium",
                   activeTab === "playground"
-                    ? "border-primary bg-primary text-primary-foreground"
-                    : "border-border bg-background hover:bg-accent",
+                    ? "border-border bg-background text-foreground shadow-sm"
+                    : "border-transparent text-muted-foreground hover:bg-accent hover:text-foreground",
                 )}
               >
                 Time-Travel &amp; Trace
@@ -554,8 +668,8 @@ export function PlaygroundDrawer({
                 className={cn(
                   "rounded-md border px-2.5 py-1 text-xs font-medium",
                   activeTab === "coverage"
-                    ? "border-primary bg-primary text-primary-foreground"
-                    : "border-border bg-background hover:bg-accent",
+                    ? "border-border bg-background text-foreground shadow-sm"
+                    : "border-transparent text-muted-foreground hover:bg-accent hover:text-foreground",
                 )}
               >
                 Bulk Test &amp; Coverage
@@ -601,7 +715,7 @@ export function PlaygroundDrawer({
         </div>
       </CardHeader>
 
-      <CardContent className="p-4">
+      <CardContent className="p-3">
         {activeTab === "playground" ? (
           <div className="flex flex-col gap-4">
             {/* Time-Travel Clock Controls */}
@@ -813,9 +927,10 @@ export function PlaygroundDrawer({
                       {evaluationResult.status}
                     </Badge>
                     <span className="text-xs">
-                      Final:{" "}
-                      <strong className="font-mono">
-                        {evaluationResult.finalState}
+                      Final state{" "}
+                      <strong title={evaluationResult.finalState}>
+                        {doc.logic.states[evaluationResult.finalState]?.label ??
+                          evaluationResult.finalState}
                       </strong>
                     </span>
                     {evaluationResult.exitPort !== null && (
@@ -843,9 +958,10 @@ export function PlaygroundDrawer({
                               <button
                                 type="button"
                                 onClick={() => onSelectState?.(sid)}
+                                title={sid}
                                 className="rounded border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 font-mono text-[11px] hover:bg-emerald-500/20"
                               >
-                                {sid}
+                                {doc.logic.states[sid]?.label ?? sid}
                               </button>
                             </React.Fragment>
                           );
@@ -853,6 +969,64 @@ export function PlaygroundDrawer({
                       );
                     })()}
                   </div>
+                </div>
+
+                {evaluationResult.trace.steps.some(
+                  (step) => step.kind === "branch",
+                ) && (
+                  <ul className="grid gap-1 rounded-md border border-border bg-card px-3 py-2 text-xs">
+                    {evaluationResult.trace.steps.map((step, index) => {
+                      if (step.kind !== "branch") return null;
+                      const selected = step.ruleTraces?.find(
+                        (rule) => rule.selected,
+                      );
+                      return (
+                        <li
+                          key={`${step.stateId}:${index}`}
+                          className="flex flex-wrap items-baseline gap-x-2"
+                        >
+                          <span className="text-muted-foreground">
+                            {doc.logic.states[step.stateId]?.label ??
+                              step.stateId}
+                          </span>
+                          <span className="font-medium">
+                            {selected?.label ??
+                              step.matchedRuleId ??
+                              "Otherwise"}
+                          </span>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span>
+                    Evaluation clock{" "}
+                    <span className="font-mono">
+                      {evaluationResult.trace.clock.nowIso}
+                    </span>
+                    {" · "}
+                    {evaluationResult.trace.clock.timezone}
+                  </span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-7 px-2 text-xs"
+                    onClick={() => {
+                      const {
+                        nowIso: capturedNow,
+                        timezone: capturedTimezone,
+                      } = evaluationResult.trace.clock;
+                      setNowIso(capturedNow);
+                      setTimezone(capturedTimezone);
+                      setAnchorIso(capturedNow);
+                      setActiveOffsetDays(0);
+                    }}
+                  >
+                    Use evaluation clock
+                  </Button>
                 </div>
 
                 {evaluationResult.error && (
@@ -870,11 +1044,11 @@ export function PlaygroundDrawer({
                       {JSON.stringify(evaluationResult.outcome, null, 2)}
                     </pre>
                   </div>
-                  <div className="rounded border border-border bg-card p-2">
-                    <div className="mb-1 text-[11px] font-semibold">
+                  <details className="rounded border border-border bg-card p-2">
+                    <summary className="cursor-pointer text-xs font-medium">
                       Effects ({evaluationResult.effects.length}) &amp; Derived
-                    </div>
-                    <pre className="overflow-x-auto font-mono text-[11px]">
+                    </summary>
+                    <pre className="mt-1 overflow-x-auto font-mono text-[11px]">
                       {JSON.stringify(
                         {
                           effects: evaluationResult.effects,
@@ -884,103 +1058,18 @@ export function PlaygroundDrawer({
                         2,
                       )}
                     </pre>
-                  </div>
+                  </details>
                 </div>
 
-                <div className="flex flex-col gap-2">
-                  <div className="text-xs font-semibold">
+                <details className="rounded-md border border-border bg-card p-2">
+                  <summary className="cursor-pointer text-xs font-medium">
                     Step-by-Step Execution Trace (
                     {evaluationResult.trace.steps.length} steps)
+                  </summary>
+                  <div className="mt-2">
+                    <TraceSteps steps={evaluationResult.trace.steps} />
                   </div>
-                  {evaluationResult.trace.steps.map((step, stepIdx) => (
-                    <details
-                      key={`${step.stateId}-${stepIdx}`}
-                      open
-                      className="rounded-md border border-border bg-card p-2"
-                    >
-                      <summary className="cursor-pointer text-xs font-semibold">
-                        <span className="font-mono">{step.stateId}</span> [
-                        {step.kind}]
-                        {step.matchedRuleId
-                          ? ` • matched: ${step.matchedRuleId}`
-                          : ""}
-                        {step.matchedRowIds && step.matchedRowIds.length > 0
-                          ? ` • rows: ${step.matchedRowIds.join(", ")}`
-                          : ""}
-                        {step.nextState ? ` -> ${step.nextState}` : ""}
-                        {step.usedStub ? " [stubbed]" : ""}
-                      </summary>
-
-                      <div className="mt-2 flex flex-col gap-2">
-                        {step.leafTraces && step.leafTraces.length > 0 && (
-                          <div className="flex flex-col gap-1">
-                            {step.leafTraces.map((leaf, leafIdx) => (
-                              <LeafTraceRow
-                                key={`${leaf.fact}-${leaf.op}-${leafIdx}`}
-                                leaf={leaf}
-                              />
-                            ))}
-                          </div>
-                        )}
-
-                        {step.rowTraces && step.rowTraces.length > 0 && (
-                          <div className="flex flex-col gap-1.5">
-                            {step.rowTraces.map((rt) => (
-                              <div
-                                key={rt.rowId}
-                                className={cn(
-                                  "rounded border p-2",
-                                  rt.selected
-                                    ? "border-emerald-500/50 bg-emerald-500/5"
-                                    : rt.matched
-                                      ? "border-sky-500/40 bg-sky-500/5"
-                                      : "border-border bg-muted/10",
-                                )}
-                              >
-                                <div className="mb-1 flex flex-wrap items-center gap-1.5 text-[11px]">
-                                  <span className="font-mono font-semibold">
-                                    {rt.rowId}
-                                  </span>
-                                  {rt.label && (
-                                    <span className="text-muted-foreground">
-                                      ({rt.label})
-                                    </span>
-                                  )}
-                                  <Badge
-                                    variant={
-                                      rt.selected
-                                        ? "success"
-                                        : rt.matched
-                                          ? "secondary"
-                                          : "outline"
-                                    }
-                                    className="px-1.5 py-0 text-[10px]"
-                                  >
-                                    {rt.selected
-                                      ? "selected"
-                                      : rt.matched
-                                        ? "matched"
-                                        : rt.enabled
-                                          ? "missed"
-                                          : "disabled"}
-                                  </Badge>
-                                </div>
-                                <div className="flex flex-col gap-1">
-                                  {rt.cellTraces.map((cellLeaf, cellIdx) => (
-                                    <LeafTraceRow
-                                      key={`${rt.rowId}-${cellLeaf.fact}-${cellIdx}`}
-                                      leaf={cellLeaf}
-                                    />
-                                  ))}
-                                </div>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    </details>
-                  ))}
-                </div>
+                </details>
               </div>
             ) : (
               <div className="rounded-md border border-dashed border-border p-4 text-center text-xs text-muted-foreground">

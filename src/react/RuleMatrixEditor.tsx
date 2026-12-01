@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  ChevronDown,
   ExternalLink,
   Plus,
   Sparkles,
@@ -21,6 +22,7 @@ import type {
   LogicStateNode,
   StaticDiagnostic,
 } from "../core";
+import { describeConditionNode } from "../core/explain";
 import { DerivedExprSchema, OutputExpressionsSchema } from "../schema";
 import { ConditionBuilder, PredicateEditor } from "./ConditionBuilder";
 import {
@@ -624,7 +626,7 @@ function DecisionTableView({
 
         <div className="flex flex-col gap-1">
           <Label htmlFor={defaultTargetId} className="text-[11px]">
-            Default Target
+            Otherwise use
           </Label>
           <StateTargetSelect
             id={defaultTargetId}
@@ -719,18 +721,15 @@ function DecisionTableView({
       </div>
 
       {gapDiagnostics.length > 0 && (
-        <div className="flex flex-col gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5">
-          <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-800 dark:text-amber-300">
-            <Sparkles className="h-3.5 w-3.5" />
-            <span>
-              {gapDiagnostics.length} Uncovered Domain Gap
-              {gapDiagnostics.length === 1 ? "" : "s"} Detected
-            </span>
-          </div>
+        <details className="rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5">
+          <summary className="cursor-pointer text-xs font-medium text-amber-800 dark:text-amber-300">
+            {gapDiagnostics.length} uncovered domain{" "}
+            {gapDiagnostics.length === 1 ? "gap" : "gaps"}
+          </summary>
           {gapDiagnostics.map((diag, idx) => (
             <div
               key={`${diag.code}-${idx}`}
-              className="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-500/30 bg-background/80 p-2 text-xs"
+              className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded border border-amber-500/30 bg-background/80 p-2 text-xs"
             >
               <div className="flex flex-col gap-0.5">
                 <span>{diag.message}</span>
@@ -761,7 +760,7 @@ function DecisionTableView({
               )}
             </div>
           ))}
-        </div>
+        </details>
       )}
 
       <div className="overflow-x-auto rounded-md border border-border">
@@ -1231,6 +1230,15 @@ function defaultDerivedExpr(
         fact: fallbackFact,
         days: { kind: "const", value: 0 },
       };
+    case "nextWeekday":
+      return { kind: "nextWeekday", fact: fallbackFact, weekday: 5 };
+    case "dateBoundary":
+      return {
+        kind: "dateBoundary",
+        fact: fallbackFact,
+        unit: "week",
+        boundary: "start",
+      };
     case "dateDiff":
       return {
         kind: "dateDiff",
@@ -1360,6 +1368,7 @@ export function RuleMatrixEditor({
   className,
 }: RuleMatrixEditorProps): React.JSX.Element {
   const uid = React.useId();
+  const pendingBranchRule = React.useRef<string | undefined>(undefined);
   const stateIds = Object.keys(doc.logic.states);
   const resolvedStateId =
     stateId && Object.hasOwn(doc.logic.states, stateId)
@@ -1399,19 +1408,30 @@ export function RuleMatrixEditor({
 
       case "branch":
         return (
-          <div className="flex flex-col gap-3">
+          <div key={resolvedStateId} className="flex flex-col gap-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs font-semibold">
-                Branch Rules ({state.rules.length})
-              </span>
+              <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-xs">
+                <span className="font-semibold">
+                  Rules ({state.rules.length})
+                </span>
+                <span className="text-muted-foreground">
+                  First matching rule wins
+                </span>
+              </div>
               {!readOnly && (
                 <Button
                   type="button"
                   size="sm"
                   className="h-7 px-2.5 text-xs"
-                  onClick={() =>
-                    onChangeDocument(addBranchRule(doc, resolvedStateId))
-                  }
+                  onClick={() => {
+                    const nextDocument = addBranchRule(doc, resolvedStateId);
+                    const nextState =
+                      nextDocument.logic.states[resolvedStateId];
+                    if (nextState?.kind === "branch") {
+                      pendingBranchRule.current = nextState.rules.at(-1)?.id;
+                    }
+                    onChangeDocument(nextDocument);
+                  }}
                 >
                   <Plus className="mr-1 h-3.5 w-3.5" />
                   Add Rule
@@ -1419,124 +1439,169 @@ export function RuleMatrixEditor({
               )}
             </div>
 
-            {state.rules.map((rule) => (
-              <div
+            {state.rules.map((rule, index) => (
+              <details
                 key={rule.id}
-                className="flex flex-col gap-2 rounded-lg border border-border bg-muted/15 p-3"
+                ref={(element) => {
+                  if (element && rule.id === pendingBranchRule.current) {
+                    pendingBranchRule.current = undefined;
+                    element.open = true;
+                    element.querySelector("summary")?.focus();
+                  }
+                }}
+                className="group rounded-md border border-border bg-card"
               >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Switch
-                      aria-label={`Enable rule ${rule.id}`}
-                      checked={rule.enabled !== false}
-                      disabled={readOnly}
-                      onCheckedChange={(checked) =>
-                        onChangeDocument(
-                          updateBranchRule(doc, resolvedStateId, rule.id, {
-                            enabled: checked,
-                          }),
-                        )
-                      }
-                    />
-                    <Badge variant="outline" className="font-mono text-[11px]">
-                      {rule.id}
-                    </Badge>
-                    <Input
-                      aria-label={`Rule ${rule.id} label`}
-                      value={rule.label ?? ""}
-                      placeholder="Rule label"
-                      disabled={readOnly}
-                      onChange={(e) =>
-                        onChangeDocument(
-                          updateBranchRule(doc, resolvedStateId, rule.id, {
-                            label: e.target.value || undefined,
-                          }),
-                        )
-                      }
-                      className="h-7 w-44 text-xs"
-                    />
-                    <span className="text-xs text-muted-foreground">-&gt;</span>
-                    <StateTargetSelect
-                      ariaLabel={`Target for rule ${rule.id}`}
-                      value={rule.target}
-                      stateIds={stateIds}
-                      readOnly={readOnly}
-                      onChange={(target) => {
-                        if (!target) return;
-                        onChangeDocument(
-                          updateBranchRule(doc, resolvedStateId, rule.id, {
-                            target,
-                          }),
-                        );
-                      }}
-                    />
+                <summary className="grid cursor-pointer list-none grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-2 rounded-md px-3 py-2.5 text-xs hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:grid-cols-[2rem_minmax(0,1fr)_minmax(10rem,1fr)_auto] [&::-webkit-details-marker]:hidden">
+                  <span
+                    aria-label={`Priority ${index + 1}`}
+                    className="pt-0.5 font-mono tabular-nums text-muted-foreground"
+                  >
+                    {index + 1}
+                  </span>
+                  <span className="min-w-0 break-words">
+                    <span className="font-medium">{rule.label ?? rule.id}</span>
+                    {rule.enabled === false && (
+                      <span className="ml-2 text-muted-foreground">
+                        Disabled
+                      </span>
+                    )}
+                    <span className="mt-0.5 block text-muted-foreground">
+                      When {describeConditionNode(rule.when, catalog)}
+                    </span>
+                  </span>
+                  <span className="col-start-2 row-start-2 min-w-0 break-words text-muted-foreground sm:col-start-3 sm:row-start-1 sm:pt-0.5">
+                    Use{" "}
+                    <span className="font-medium text-foreground">
+                      {doc.logic.states[rule.target]?.label ?? rule.target}
+                    </span>
+                  </span>
+                  <ChevronDown
+                    aria-hidden="true"
+                    className="col-start-3 row-start-1 mt-0.5 size-4 text-muted-foreground group-open:rotate-180 sm:col-start-4"
+                  />
+                </summary>
+                <div className="flex flex-col gap-2 border-t border-border p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Switch
+                        aria-label={`Enable rule ${rule.id}`}
+                        checked={rule.enabled !== false}
+                        disabled={readOnly}
+                        onCheckedChange={(checked) =>
+                          onChangeDocument(
+                            updateBranchRule(doc, resolvedStateId, rule.id, {
+                              enabled: checked,
+                            }),
+                          )
+                        }
+                      />
+                      <Badge
+                        variant="outline"
+                        className="font-mono text-[11px]"
+                      >
+                        {rule.id}
+                      </Badge>
+                      <Input
+                        aria-label={`Rule ${rule.id} label`}
+                        value={rule.label ?? ""}
+                        placeholder="Rule label"
+                        disabled={readOnly}
+                        onChange={(e) =>
+                          onChangeDocument(
+                            updateBranchRule(doc, resolvedStateId, rule.id, {
+                              label: e.target.value || undefined,
+                            }),
+                          )
+                        }
+                        className="h-7 w-44 text-xs"
+                      />
+                      <span className="text-xs text-muted-foreground">
+                        -&gt;
+                      </span>
+                      <StateTargetSelect
+                        ariaLabel={`Target for rule ${rule.id}`}
+                        value={rule.target}
+                        stateIds={stateIds}
+                        readOnly={readOnly}
+                        onChange={(target) => {
+                          if (!target) return;
+                          onChangeDocument(
+                            updateBranchRule(doc, resolvedStateId, rule.id, {
+                              target,
+                            }),
+                          );
+                        }}
+                      />
+                    </div>
+                    {!readOnly && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        className="h-7 px-1.5 text-destructive"
+                        aria-label={`Delete rule ${rule.id}`}
+                        onClick={() =>
+                          onChangeDocument(
+                            removeBranchRule(doc, resolvedStateId, rule.id),
+                          )
+                        }
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </Button>
+                    )}
                   </div>
-                  {!readOnly && (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      className="h-7 px-1.5 text-destructive"
-                      aria-label={`Delete rule ${rule.id}`}
-                      onClick={() =>
-                        onChangeDocument(
-                          removeBranchRule(doc, resolvedStateId, rule.id),
-                        )
-                      }
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </Button>
-                  )}
-                </div>
 
-                <ConditionBuilder
-                  value={rule.when}
-                  catalog={catalog}
-                  derivedFacts={doc.logic.variables.derived}
-                  readOnly={readOnly}
-                  onChange={(when) =>
-                    onChangeDocument(
-                      updateBranchRule(doc, resolvedStateId, rule.id, { when }),
-                    )
-                  }
-                />
-
-                <JsonRecordInput
-                  label={`Rule ${rule.id} output`}
-                  value={rule.output}
-                  readOnly={readOnly}
-                  onChange={(output) =>
-                    onChangeDocument(
-                      updateBranchRule(doc, resolvedStateId, rule.id, {
-                        output,
-                      }),
-                    )
-                  }
-                />
-                {(!readOnly || rule.outputExpressions) && (
-                  <OutputExpressionsInput
-                    label="Computed output"
-                    value={rule.outputExpressions}
+                  <ConditionBuilder
+                    value={rule.when}
+                    catalog={catalog}
+                    derivedFacts={doc.logic.variables.derived}
                     readOnly={readOnly}
-                    onChange={(outputExpressions) =>
+                    onChange={(when) =>
                       onChangeDocument(
                         updateBranchRule(doc, resolvedStateId, rule.id, {
-                          outputExpressions,
+                          when,
                         }),
                       )
                     }
                   />
-                )}
-              </div>
+
+                  <JsonRecordInput
+                    label={`Rule ${rule.id} output`}
+                    value={rule.output}
+                    readOnly={readOnly}
+                    onChange={(output) =>
+                      onChangeDocument(
+                        updateBranchRule(doc, resolvedStateId, rule.id, {
+                          output,
+                        }),
+                      )
+                    }
+                  />
+                  {(!readOnly || rule.outputExpressions) && (
+                    <OutputExpressionsInput
+                      label="Computed output"
+                      value={rule.outputExpressions}
+                      readOnly={readOnly}
+                      onChange={(outputExpressions) =>
+                        onChangeDocument(
+                          updateBranchRule(doc, resolvedStateId, rule.id, {
+                            outputExpressions,
+                          }),
+                        )
+                      }
+                    />
+                  )}
+                </div>
+              </details>
             ))}
 
-            <div className="grid gap-3 rounded-md border border-border bg-muted/20 p-2.5 md:grid-cols-2">
-              <div className="flex flex-col gap-1">
+            <div className="flex flex-col gap-2 rounded-md border border-border bg-muted/20 p-2.5">
+              <div className="flex flex-wrap items-center gap-2">
                 <Label
                   htmlFor={`${uid}-branch-default`}
                   className="text-[11px]"
                 >
-                  Default Target
+                  Otherwise use
                 </Label>
                 <StateTargetSelect
                   id={`${uid}-branch-default`}
@@ -1554,33 +1619,44 @@ export function RuleMatrixEditor({
                   }}
                 />
               </div>
-              <JsonRecordInput
-                label="Default Output"
-                value={state.defaultOutput}
-                readOnly={readOnly}
-                onChange={(defaultOutput) =>
-                  onChangeDocument(
-                    updateState(doc, resolvedStateId, {
-                      ...state,
-                      defaultOutput,
-                    }),
-                  )
-                }
-              />
-              {(!readOnly || state.defaultOutputExpressions) && (
-                <OutputExpressionsInput
-                  label="Computed default output"
-                  value={state.defaultOutputExpressions}
-                  readOnly={readOnly}
-                  onChange={(defaultOutputExpressions) =>
-                    onChangeDocument(
-                      updateState(doc, resolvedStateId, {
-                        ...state,
-                        defaultOutputExpressions,
-                      }),
-                    )
-                  }
-                />
+              {(!readOnly ||
+                state.defaultOutput ||
+                state.defaultOutputExpressions) && (
+                <details>
+                  <summary className="cursor-pointer text-xs font-medium">
+                    Fallback output
+                  </summary>
+                  <div className="mt-2 grid gap-2 md:grid-cols-2">
+                    <JsonRecordInput
+                      label="Default Output"
+                      value={state.defaultOutput}
+                      readOnly={readOnly}
+                      onChange={(defaultOutput) =>
+                        onChangeDocument(
+                          updateState(doc, resolvedStateId, {
+                            ...state,
+                            defaultOutput,
+                          }),
+                        )
+                      }
+                    />
+                    {(!readOnly || state.defaultOutputExpressions) && (
+                      <OutputExpressionsInput
+                        label="Computed default output"
+                        value={state.defaultOutputExpressions}
+                        readOnly={readOnly}
+                        onChange={(defaultOutputExpressions) =>
+                          onChangeDocument(
+                            updateState(doc, resolvedStateId, {
+                              ...state,
+                              defaultOutputExpressions,
+                            }),
+                          )
+                        }
+                      />
+                    )}
+                  </div>
+                </details>
               )}
             </div>
           </div>
@@ -1684,6 +1760,8 @@ export function RuleMatrixEditor({
                     <option value="mapValue">mapValue</option>
                     <option value="dateDiff">dateDiff</option>
                     <option value="dateAdd">dateAdd</option>
+                    <option value="nextWeekday">nextWeekday</option>
+                    <option value="dateBoundary">dateBoundary</option>
                   </Select>
 
                   {assign.expr.kind === "fact" && (
@@ -2320,8 +2398,8 @@ export function RuleMatrixEditor({
   };
 
   return (
-    <Card className={cn("overflow-hidden", className)}>
-      <CardHeader className="border-b border-border bg-muted/25 px-4 py-3">
+    <Card className={cn("overflow-hidden rounded-lg shadow-none", className)}>
+      <CardHeader className="border-b border-border bg-muted/25 px-3 py-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
             <CardTitle className="text-sm">
@@ -2390,7 +2468,7 @@ export function RuleMatrixEditor({
         </div>
       </CardHeader>
 
-      <CardContent className="p-4">{renderStateSpecificBody()}</CardContent>
+      <CardContent className="p-3">{renderStateSpecificBody()}</CardContent>
     </Card>
   );
 }

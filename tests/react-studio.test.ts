@@ -338,6 +338,95 @@ function createFixtureDoc(): LogicDocument {
   });
 }
 
+test("Playground shows failed, disabled and skipped rules with the captured clock", () => {
+  const doc = createLogicDocument({
+    id: "trace_playground",
+    name: "Trace Playground",
+    factCatalogVersion: testCatalog.version,
+    logic: {
+      initialState: "route",
+      variables: { db: [], req: ["req.hasPaidBookingFee"] },
+      states: {
+        route: {
+          kind: "branch",
+          rules: [
+            {
+              id: "fee_not_paid",
+              when: { op: "eq", fact: "req.hasPaidBookingFee", value: false },
+              target: "other",
+            },
+            {
+              id: "fee_paid",
+              when: { op: "eq", fact: "req.hasPaidBookingFee", value: true },
+              target: "review",
+            },
+            {
+              id: "disabled_rule",
+              enabled: false,
+              when: { op: "any" },
+              target: "other",
+            },
+            { id: "later_rule", when: { op: "any" }, target: "other" },
+          ],
+          defaultTarget: "other",
+        },
+        review: {
+          kind: "step",
+          transitions: [
+            { id: "approve", event: "CONFIRM", target: "done" },
+            { id: "reject", event: "REJECT", target: "other" },
+            { id: "later_transition", event: "CONFIRM", target: "other" },
+          ],
+        },
+        done: { kind: "terminal", exitPort: "DONE" },
+        other: { kind: "terminal", exitPort: "OTHER" },
+      },
+    },
+  });
+  const snapshot = { db: {}, req: { "req.hasPaidBookingFee": true } };
+  const clock = {
+    nowIso: "2026-11-28T23:45:00.000Z",
+    timezone: "America/Toronto",
+  };
+  const result = evaluateFlow(
+    doc,
+    { snapshot, clock, event: "CONFIRM" },
+    testCatalog,
+  );
+
+  expect(result.finalState).toBe("done");
+  expect(result.trace.clock).toEqual(clock);
+  expect(result.trace.steps[0]?.ruleTraces).toMatchObject([
+    { ruleId: "fee_not_paid", matched: false, leafTraces: [{ passed: false }] },
+    { ruleId: "fee_paid", selected: true },
+    { ruleId: "disabled_rule", enabled: false, leafTraces: [] },
+    { ruleId: "later_rule", skipped: true, leafTraces: [] },
+  ]);
+  expect(result.trace.steps[1]?.ruleTraces).toMatchObject([
+    { ruleId: "approve", selected: true },
+    { ruleId: "later_transition", skipped: true, leafTraces: [] },
+  ]);
+
+  const html = renderToStaticMarkup(
+    React.createElement(PlaygroundDrawer, {
+      doc,
+      catalog: testCatalog,
+      snapshot,
+      onChangeSnapshot: () => {},
+      evaluationResult: result,
+      onEvaluationResult: () => {},
+      bulkResult: null,
+      onBulkResult: () => {},
+    }),
+  );
+  expect(html).toContain("Did not match");
+  expect(html).toContain("Disabled");
+  expect(html).toContain("Skipped after earlier match");
+  expect(html).toContain("Use evaluation clock");
+  expect(html).toContain(clock.nowIso);
+  expect(html).toContain(clock.timezone);
+});
+
 describe("Track C studioState headless helpers", () => {
   test("undo/redo history stack tracks mutations and recomputes logicHash", () => {
     const initial = createFixtureDoc();
@@ -850,7 +939,10 @@ describe("Track C React Studio SSR rendering", () => {
     expect(editableHtml).toContain("Load Real Snapshot");
     expect(editableHtml).toContain("Verify API Parity");
     expect(editableHtml).toContain("Static Analysis");
-    expect(editableHtml.match(/Auto-Layout/g)).toHaveLength(1);
+    expect(editableHtml).toMatch(
+      /aria-pressed="true"[^>]*>(?:(?!<\/button>)[\s\S])*Rules<\/button>/,
+    );
+    expect(editableHtml).toContain("Graph</button>");
 
     const readOnlyHtml = renderToStaticMarkup(
       React.createElement(LogicStudio, {
@@ -1013,6 +1105,7 @@ describe("Track C React Studio SSR rendering", () => {
     );
     expect(canvasHtml).toContain("Extract Subflow (2)");
     expect(canvasHtml).toContain("Slot Window Gate");
+    expect(canvasHtml.match(/Auto-Layout/g)).toHaveLength(1);
 
     const sidebarHtml = renderToStaticMarkup(
       React.createElement(DiagnosticsSidebar, {

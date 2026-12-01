@@ -110,7 +110,11 @@ export function buildJsonExtractExpression(
   const alias = quoteIdentifier(`f_${aliasIndex}`, "alias");
 
   if (fact.jsonPath === undefined) {
-    if (fact.valueType === "date" && fact.storedTimezone !== undefined) {
+    if (
+      fact.valueType === "date" &&
+      (fact.storedTimezone !== undefined ||
+        (fact.offsetPolicy !== undefined && fact.offsetPolicy !== "preserve"))
+    ) {
       return `CAST(${col} AS CHAR) AS ${alias}`;
     }
     return `${col} AS ${alias}`;

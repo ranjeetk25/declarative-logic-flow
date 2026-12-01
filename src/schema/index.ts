@@ -136,6 +136,7 @@ export const DerivedExprSchema: z.ZodType<DerivedExpr> = z.lazy(() =>
     z.object({
       kind: z.literal("coalesce"),
       inputs: z.array(DerivedExprSchema),
+      mode: z.enum(["missing", "nullish", "falsy"]).optional(),
     }),
     z.object({
       kind: z.literal("mapValue"),
@@ -150,6 +151,23 @@ export const DerivedExprSchema: z.ZodType<DerivedExpr> = z.lazy(() =>
       timezone: z.string().optional(),
       endOfDay: z.boolean().optional(),
       direction: z.union([z.literal(1), z.literal(-1)]).optional(),
+    }),
+    z.object({
+      kind: z.literal("nextWeekday"),
+      fact: z.string().min(1),
+      weekday: z.number().int().min(0).max(6),
+      occurrence: z.number().int().positive().optional(),
+      inclusive: z.boolean().optional(),
+      timezone: z.string().optional(),
+      endOfDay: z.boolean().optional(),
+    }),
+    z.object({
+      kind: z.literal("dateBoundary"),
+      fact: z.string().min(1),
+      unit: z.enum(["week", "month"]),
+      boundary: z.enum(["start", "end"]),
+      timezone: z.string().optional(),
+      weekStartsOn: z.number().int().min(0).max(6).optional(),
     }),
     z.object({
       kind: z.literal("dateDiff"),

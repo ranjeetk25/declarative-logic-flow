@@ -7,25 +7,25 @@
 @layer base {
   :root {
     color-scheme: light;
-    --background: 216 28% 96%;
-    --foreground: 218 38% 16%;
+    --background: 150 13% 96%;
+    --foreground: 168 22% 12%;
     --card: 0 0% 100%;
-    --card-foreground: 218 38% 16%;
+    --card-foreground: 168 22% 12%;
     --popover: 0 0% 100%;
-    --popover-foreground: 218 38% 16%;
-    --primary: 206 72% 33%;
+    --popover-foreground: 168 22% 12%;
+    --primary: 160 58% 25%;
     --primary-foreground: 0 0% 100%;
-    --secondary: 210 28% 89%;
-    --secondary-foreground: 218 38% 16%;
-    --muted: 215 30% 92%;
-    --muted-foreground: 218 23% 36%;
-    --accent: 203 58% 90%;
-    --accent-foreground: 218 38% 16%;
+    --secondary: 151 16% 91%;
+    --secondary-foreground: 168 22% 12%;
+    --muted: 153 15% 94%;
+    --muted-foreground: 163 10% 36%;
+    --accent: 152 34% 90%;
+    --accent-foreground: 162 45% 22%;
     --destructive: 1 67% 42%;
     --destructive-foreground: 0 0% 100%;
-    --border: 214 23% 80%;
-    --input: 214 23% 74%;
-    --ring: 206 72% 33%;
+    --border: 155 13% 85%;
+    --input: 160 10% 61%;
+    --ring: 160 58% 25%;
   }
 
   * {
@@ -33,5 +33,6 @@
   }
   body {
     @apply bg-background text-foreground antialiased;
+    font-family: Geist, ui-sans-serif, system-ui, sans-serif;
   }
 }

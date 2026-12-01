@@ -19,6 +19,7 @@ import {
   type ConditionPredicate,
   type DateOffsetUnit,
   type DerivedExpr,
+  type EvaluationInput,
   type LogicDocument,
   NOT_SET_SENTINEL,
 } from "../core/types";
@@ -858,7 +859,11 @@ function generatePairwiseRows(
   );
 }
 
-function buildFuzzArbitraryForFact(factDef?: FactDef): fc.Arbitrary<unknown> {
+/** Generate valid and malformed values, including the omitted-fact sentinel. */
+export function buildCatalogFactArbitrary(
+  factDef?: FactDef,
+  candidates: readonly unknown[] = [],
+): fc.Arbitrary<unknown> {
   const baseChoices: fc.Arbitrary<unknown>[] = [
     fc.constant(OMITTED_FACT_SENTINEL),
     fc.constant(null),
@@ -893,7 +898,29 @@ function buildFuzzArbitraryForFact(factDef?: FactDef): fc.Arbitrary<unknown> {
     );
   }
 
+  if (candidates.length > 0) {
+    baseChoices.push(fc.constantFrom(...candidates));
+  }
   return fc.oneof(...baseChoices);
+}
+
+/** Generate shrinking snapshots using catalog types and flow-specific boundaries. */
+export function buildCatalogSnapshotArbitrary(
+  document: LogicDocument,
+  catalog: FactCatalog,
+  options?: Pick<
+    BulkGeneratorOptions,
+    "anchorClock" | "bounded" | "domainOverrides"
+  >,
+): fc.Arbitrary<EvaluationInput["snapshot"]> {
+  const domains = buildCandidateDomains(document, catalog, options);
+  const shape = Object.fromEntries(
+    Object.entries(domains).map(([id, values]) => [
+      id,
+      buildCatalogFactArbitrary(catalog.facts[id], values),
+    ]),
+  );
+  return fc.record(shape).map(splitFlatFactsToSnapshot);
 }
 
 function generateFuzzRows(
@@ -912,7 +939,7 @@ function generateFuzzRows(
 
   const shape: Record<string, fc.Arbitrary<unknown>> = {};
   for (const id of factIds) {
-    shape[id] = buildFuzzArbitraryForFact(catalog.facts[id]);
+    shape[id] = buildCatalogFactArbitrary(catalog.facts[id]);
   }
 
   const samples = fc.sample(fc.record(shape), { seed, numRuns });
@@ -1009,8 +1036,6 @@ export function generateDateBoundaryTestCases(
     evalTimezone: string,
     offsets: ReadonlySet<number>,
   ) => {
-    const storedTimezone =
-      catalog.facts[factId]?.storedTimezone ?? catalog.defaultTimezone;
     const sortedOffsets = [...offsets].sort((a, b) => a - b);
     for (const offset of sortedOffsets) {
       const anchorMs = computeAnchorEpochForOffset(
@@ -1019,7 +1044,7 @@ export function generateDateBoundaryTestCases(
         unit,
         evalTimezone,
       );
-      const formatted = formatEpochForStoredTimezone(anchorMs, storedTimezone);
+      const formatted = formatDateBoundaryInput(anchorMs, factId);
       const flat: Record<string, unknown> = {
         ...baseline,
         [factId]: formatted,
@@ -1031,6 +1056,17 @@ export function generateDateBoundaryTestCases(
       );
     }
   };
+
+  function formatDateBoundaryInput(epochMs: number, factId: string) {
+    const fact = catalog.facts[factId];
+    if (fact?.offsetPolicy === "dayjs" || fact?.offsetPolicy === "ignore") {
+      return epochMs;
+    }
+    return formatEpochForStoredTimezone(
+      epochMs,
+      fact?.storedTimezone ?? catalog.defaultTimezone,
+    );
+  }
 
   for (const item of scan.predicates) {
     const p = item.predicate;
@@ -1079,13 +1115,7 @@ export function generateDateBoundaryTestCases(
         if (targetMs === null) continue;
 
         if (targetFact && !targetFact.startsWith("derived.")) {
-          const storedTimezone =
-            catalog.facts[targetFact]?.storedTimezone ??
-            catalog.defaultTimezone;
-          const formatted = formatEpochForStoredTimezone(
-            targetMs,
-            storedTimezone,
-          );
+          const formatted = formatDateBoundaryInput(targetMs, targetFact);
           pushDateCase(
             { ...baseline, [targetFact]: formatted },
             baseClock,
@@ -1118,13 +1148,7 @@ export function generateDateBoundaryTestCases(
         if (targetMs === null) continue;
 
         if (targetFact && !targetFact.startsWith("derived.")) {
-          const storedTimezone =
-            catalog.facts[targetFact]?.storedTimezone ??
-            catalog.defaultTimezone;
-          const formatted = formatEpochForStoredTimezone(
-            targetMs,
-            storedTimezone,
-          );
+          const formatted = formatDateBoundaryInput(targetMs, targetFact);
           pushDateCase(
             { ...baseline, [targetFact]: formatted },
             baseClock,

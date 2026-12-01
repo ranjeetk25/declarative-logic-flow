@@ -1,5 +1,6 @@
 import {
   Check,
+  ChevronDown,
   Download,
   Globe,
   LayoutGrid,
@@ -179,11 +180,11 @@ export function StudioHeader({
   return (
     <header
       className={cn(
-        "flex flex-col gap-2 rounded-xl border border-border bg-card px-4 py-3 shadow-sm",
+        "flex flex-col gap-2 rounded-lg border border-border bg-card px-3 py-2",
         className,
       )}
     >
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           {readOnly ? (
             <h1 className="text-sm font-semibold">{doc.name}</h1>
@@ -196,13 +197,13 @@ export function StudioHeader({
                   updateDocumentMeta(doc, { name: e.target.value }),
                 )
               }
-              className="h-8 w-56 max-w-full text-sm font-semibold"
+              className="h-8 w-56 max-w-full border-transparent bg-transparent px-2 text-sm font-semibold shadow-none hover:border-border focus-visible:border-border"
             />
           )}
 
           <details className="relative text-xs text-muted-foreground">
             <summary className="cursor-pointer rounded-md px-2 py-1.5 hover:bg-muted">
-              Flow details
+              Flow info
             </summary>
             <dl className="absolute left-0 z-20 mt-1 w-56 max-w-[75vw] space-y-2 rounded-md border border-border bg-popover p-3 shadow-lg">
               <div>
@@ -230,6 +231,19 @@ export function StudioHeader({
               Read-Only
             </Badge>
           )}
+          <Badge
+            variant={errorCount > 0 ? "destructive" : "secondary"}
+            className="gap-1 font-medium"
+          >
+            {errorCount > 0 ? (
+              `${errorCount} ${errorCount === 1 ? "error" : "errors"}`
+            ) : (
+              <>
+                <Check aria-hidden="true" className="size-3" /> No validation
+                errors
+              </>
+            )}
+          </Badge>
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
@@ -297,27 +311,47 @@ export function StudioHeader({
             </Button>
           )}
 
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="h-8 px-2.5 text-xs"
-            onClick={() => void handleGenerateShareUrl()}
-          >
-            <Link2 className="mr-1 h-3.5 w-3.5" />
-            Share #pako
-          </Button>
-
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="h-8 px-2.5 text-xs"
-            onClick={handleExportQa}
-          >
-            <Download className="mr-1 h-3.5 w-3.5" />
-            Export QA Pack
-          </Button>
+          <details className="relative">
+            <summary className="flex h-8 cursor-pointer list-none items-center gap-1.5 rounded-md border border-border bg-background px-2.5 text-xs font-medium hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
+              Export
+              <ChevronDown
+                aria-hidden="true"
+                className="size-3.5 text-muted-foreground"
+              />
+            </summary>
+            <div className="absolute right-0 z-20 mt-1 grid min-w-36 gap-0.5 rounded-md border border-border bg-popover p-1 shadow-md">
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="h-8 justify-start gap-2 px-2 text-xs"
+                onClick={(event) => {
+                  const menu = event.currentTarget.closest("details");
+                  menu?.querySelector("summary")?.focus();
+                  if (menu) menu.open = false;
+                  void handleGenerateShareUrl();
+                }}
+              >
+                <Link2 aria-hidden="true" className="size-3.5" />
+                Share #pako
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="h-8 justify-start gap-2 px-2 text-xs"
+                onClick={(event) => {
+                  const menu = event.currentTarget.closest("details");
+                  menu?.querySelector("summary")?.focus();
+                  if (menu) menu.open = false;
+                  handleExportQa();
+                }}
+              >
+                <Download aria-hidden="true" className="size-3.5" />
+                Export QA Pack
+              </Button>
+            </div>
+          </details>
 
           {onSave && (
             <Button

@@ -24,6 +24,7 @@ import type {
 } from "../core/types";
 import { FlowCanvas } from "./FlowCanvas";
 import { encodeStudioHashUrl } from "./studioState";
+import { traceEntryStatus } from "./tracePresentation";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { cn } from "./ui/cn";
@@ -123,22 +124,29 @@ function TraceFact({
 }: { leaf: LeafTrace; catalog: FactCatalog }) {
   const label = catalog.facts[leaf.fact]?.label ?? labelForKey(leaf.fact);
   return (
-    <li>
-      <span className="font-medium">{label}</span>{" "}
-      {leaf.passed ? "matched" : "did not match"}
-      {" · Actual "}
-      {displayValue(leaf.actual, catalog, leaf.fact)}
+    <li className="grid min-w-0 gap-1 px-2.5 py-2 text-xs sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)]">
+      <span className="break-words font-medium">
+        {label}{" "}
+        <span
+          className={leaf.passed ? "text-muted-foreground" : "text-destructive"}
+        >
+          {leaf.passed ? "matched" : "did not match"}
+        </span>
+      </span>
+      <span className="break-words">
+        <span className="text-muted-foreground">Actual </span>
+        {displayValue(leaf.actual, catalog, leaf.fact)}
+      </span>
       {Object.hasOwn(leaf, "expected") && (
-        <>
-          {" · Expected "}
+        <span className="break-words">
+          <span className="text-muted-foreground">Expected </span>
           {displayValue(leaf.expected, catalog, leaf.fact)}
-        </>
+        </span>
       )}
       {leaf.detail && (
-        <>
-          {" · "}
+        <span className="break-words text-muted-foreground sm:col-span-3">
           {leaf.detail}
-        </>
+        </span>
       )}
     </li>
   );
@@ -148,41 +156,81 @@ function DecisionTrace({
   trace,
   catalog,
   nodes,
+  showEvidence = true,
 }: {
   trace: ExecutionTrace;
   catalog: FactCatalog;
   nodes: NonNullable<LogicLiveDetail["explanation"]>["nodes"];
+  showEvidence?: boolean;
 }) {
   return (
-    <ol className="list-inside list-decimal space-y-1 text-sm">
-      {trace.steps.map((step, index) => {
-        const node = nodes.find(({ id }) => id === step.stateId);
-        const rule = node?.rules.find(({ id }) => id === step.matchedRuleId);
-        const rows = step.rowTraces?.filter((row) => row.enabled);
-        return (
-          <li
-            key={`${step.stateId}:${index}`}
-            className="rounded-md border border-border p-2"
-          >
-            <strong>{node?.label ?? labelForKey(step.stateId)}</strong>
-            {rule && (
-              <p className="ml-4">
-                {rule.label ? `${rule.label} · ` : ""}
-                {rule.when}
-              </p>
-            )}
-            {step.ruleTraces
-              ?.filter((entry) => entry.enabled)
-              .map((entry) => (
-                <div key={entry.ruleId} className="ml-4 text-sm">
-                  <strong>{entry.label ?? labelForKey(entry.ruleId)}</strong> ·{" "}
-                  {entry.selected
-                    ? "Selected"
-                    : entry.matched
-                      ? "Matched"
-                      : "Did not match"}
-                  <ul className="ml-4 list-inside list-disc">
-                    {entry.leafTraces.map((leaf, i) => (
+    <>
+      <ol className="divide-y divide-border text-sm">
+        {trace.steps.map((step, index) => {
+          const node = nodes.find(({ id }) => id === step.stateId);
+          const rule = node?.rules.find(({ id }) => id === step.matchedRuleId);
+          const rows = step.rowTraces;
+          return (
+            <li
+              key={`${step.stateId}:${index}`}
+              className="grid min-w-0 grid-cols-[1.25rem_minmax(0,1fr)] gap-x-2 py-2.5"
+            >
+              <span
+                aria-hidden="true"
+                className="text-xs tabular-nums text-muted-foreground"
+              >
+                {index + 1}
+              </span>
+              <div className="grid min-w-0 gap-1.5">
+                <p className="break-words font-medium">
+                  {node?.label ?? labelForKey(step.stateId)}
+                  {step.usedStub && (
+                    <span className="ml-2 text-xs font-normal text-destructive">
+                      Used stub
+                    </span>
+                  )}
+                </p>
+                {rule && (
+                  <p className="break-words text-xs text-muted-foreground">
+                    {!step.ruleTraces?.length && rule.label && (
+                      <strong className="mr-2 font-medium text-foreground">
+                        {rule.label}
+                      </strong>
+                    )}
+                    {rule.when}
+                  </p>
+                )}
+                {step.ruleTraces?.map((entry) => (
+                  <div key={entry.ruleId} className="grid min-w-0 gap-1">
+                    <p className="flex flex-wrap items-baseline gap-x-2 break-words text-sm">
+                      <span>{entry.label ?? labelForKey(entry.ruleId)}</span>
+                      <span
+                        className={cn(
+                          "text-xs",
+                          entry.selected
+                            ? "font-medium text-foreground"
+                            : "text-muted-foreground",
+                        )}
+                      >
+                        {traceEntryStatus(entry)}
+                      </span>
+                    </p>
+                    {entry.leafTraces.length > 0 && (
+                      <ul className="divide-y divide-border rounded-md border border-border bg-muted/30">
+                        {entry.leafTraces.map((leaf, i) => (
+                          <TraceFact
+                            key={`${leaf.fact}:${i}`}
+                            leaf={leaf}
+                            catalog={catalog}
+                          />
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                ))}
+                {!step.ruleTraces?.length && step.leafTraces?.length ? (
+                  <ul className="divide-y divide-border rounded-md border border-border bg-muted/30">
+                    {step.leafTraces.map((leaf, i) => (
                       <TraceFact
                         key={`${leaf.fact}:${i}`}
                         leaf={leaf}
@@ -190,55 +238,76 @@ function DecisionTrace({
                       />
                     ))}
                   </ul>
-                </div>
-              ))}
-            {step.leafTraces?.length ? (
-              <ul className="ml-4 list-inside list-disc">
-                {step.leafTraces.map((leaf, i) => (
-                  <TraceFact
-                    key={`${leaf.fact}:${i}`}
-                    leaf={leaf}
-                    catalog={catalog}
-                  />
-                ))}
-              </ul>
-            ) : null}
-            {rows?.length ? (
-              <ul className="ml-4 list-inside list-disc">
-                {rows.map((row) => (
-                  <li key={row.rowId}>
-                    {row.label ?? labelForKey(row.rowId)} ·{" "}
-                    {row.selected
-                      ? "Selected"
-                      : row.matched
-                        ? "Matched"
-                        : "Did not match"}
-                    <ul className="ml-4 list-inside list-disc">
-                      {row.cellTraces.map((leaf, i) => (
-                        <TraceFact
-                          key={`${leaf.fact}:${i}`}
-                          leaf={leaf}
-                          catalog={catalog}
-                        />
-                      ))}
-                    </ul>
-                  </li>
-                ))}
-              </ul>
-            ) : null}
-            {step.subflowTrace && (
-              <div className="ml-4 mt-2">
-                <DecisionTrace
-                  trace={step.subflowTrace}
-                  catalog={catalog}
-                  nodes={[]}
-                />
+                ) : null}
+                {rows?.length ? (
+                  <ul className="grid min-w-0 gap-1.5">
+                    {rows.map((row) => (
+                      <li key={row.rowId} className="grid min-w-0 gap-1">
+                        <p className="flex flex-wrap items-baseline gap-x-2 break-words">
+                          <span>{row.label ?? labelForKey(row.rowId)}</span>
+                          <span
+                            className={cn(
+                              "text-xs",
+                              row.selected
+                                ? "font-medium text-foreground"
+                                : "text-muted-foreground",
+                            )}
+                          >
+                            {traceEntryStatus(row)}
+                          </span>
+                        </p>
+                        {row.cellTraces.length > 0 && (
+                          <ul className="divide-y divide-border rounded-md border border-border bg-muted/30">
+                            {row.cellTraces.map((leaf, i) => (
+                              <TraceFact
+                                key={`${leaf.fact}:${i}`}
+                                leaf={leaf}
+                                catalog={catalog}
+                              />
+                            ))}
+                          </ul>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+                {step.subflowTrace && (
+                  <div className="border-l border-border pl-3">
+                    <DecisionTrace
+                      trace={step.subflowTrace}
+                      catalog={catalog}
+                      nodes={[]}
+                      showEvidence={false}
+                    />
+                  </div>
+                )}
               </div>
+            </li>
+          );
+        })}
+      </ol>
+      {showEvidence && (
+        <details className="border-t border-border py-2">
+          <summary className="cursor-pointer text-xs font-medium text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring">
+            Evaluation evidence
+          </summary>
+          <p className="mt-2 break-words text-xs text-muted-foreground">
+            Evaluation clock{" "}
+            <time dateTime={trace.clock.nowIso}>{trace.clock.nowIso}</time>
+            {" · "}
+            {trace.clock.timezone}
+          </p>
+          <pre className="mt-2 max-h-72 overflow-auto rounded-md bg-muted p-2 text-xs">
+            {JSON.stringify(
+              trace,
+              (_key, value) =>
+                typeof value === "bigint" ? String(value) : value,
+              2,
             )}
-          </li>
-        );
-      })}
-    </ol>
+          </pre>
+        </details>
+      )}
+    </>
   );
 }
 
@@ -259,6 +328,8 @@ export function LogicLiveViewer({
 }: LogicLiveViewerProps) {
   const [selectedId, setSelectedId] = React.useState(initialFlowId);
   const [query, setQuery] = React.useState("");
+  const searchId = React.useId();
+  const normalizedQuery = query.trim().toLowerCase();
   const filtered = flows.filter((item) =>
     [
       item.flowId,
@@ -269,69 +340,64 @@ export function LogicLiveViewer({
       ...item.factIds,
       ...item.exitPorts,
       ...item.bindings,
-    ].some((value) => value?.toLowerCase().includes(query.toLowerCase())),
+    ].some((value) => value?.toLowerCase().includes(normalizedQuery)),
   );
   const flow = flows.find(({ flowId }) => flowId === selectedId) ?? flows[0];
   return (
     <section
       aria-label="Live logic explorer"
-      className={cn("grid min-w-0 gap-6", className)}
+      className={cn(
+        "grid min-w-0 overflow-hidden rounded-lg border border-border bg-background text-foreground lg:grid-cols-[13rem_minmax(0,1fr)] xl:grid-cols-[15rem_minmax(0,1fr)]",
+        className,
+      )}
     >
-      <div className="flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <h2 className="text-2xl font-semibold tracking-tight">
-            Live explorer
-          </h2>
-          <p className="mt-1 text-sm text-muted-foreground">
-            Read the rules in use and see how they apply to a case.
-          </p>
-        </div>
-        <details className="relative min-w-0 max-w-full">
-          <summary className="cursor-pointer rounded-md border border-border bg-card px-3 py-2 text-sm font-medium">
-            {flow ? `Flow: ${flow.name}` : "Select a flow"}
-          </summary>
-          <div className="absolute left-0 z-20 mt-2 w-72 max-w-[calc(100vw-1.5rem)] rounded-lg border bg-popover p-3 shadow-lg sm:left-auto sm:right-0">
-            <label
-              htmlFor="live-flow-search"
-              className="mt-3 grid gap-1 text-sm"
-            >
-              Find a flow
-              <Input
-                id="live-flow-search"
-                value={query}
-                onChange={(event) => setQuery(event.currentTarget.value)}
-                placeholder="Name, owner, team, tag, fact or outcome"
-              />
-            </label>
-            <div className="mt-2 grid max-h-48 gap-1 overflow-auto">
-              {filtered.map(({ flowId, name }) => (
+      <nav
+        aria-label="Live flows"
+        className="min-w-0 border-b border-border bg-muted/30 p-3 lg:border-b-0 lg:border-r"
+      >
+        <label htmlFor={searchId} className="sr-only">
+          Find a flow
+        </label>
+        <Input
+          id={searchId}
+          type="search"
+          className="h-8 bg-background"
+          value={query}
+          onChange={(event) => setQuery(event.currentTarget.value)}
+          placeholder="Find a flow"
+        />
+        {filtered.length > 0 ? (
+          <ul className="mt-2 max-h-36 space-y-0.5 overflow-auto lg:max-h-[65vh]">
+            {filtered.map(({ flowId, name, ownerTeam }) => (
+              <li key={flowId}>
                 <Button
-                  key={flowId}
                   type="button"
                   variant="ghost"
-                  className="justify-start"
-                  onClick={(event) => {
+                  aria-current={flowId === flow?.flowId ? "true" : undefined}
+                  className="h-auto min-h-8 w-full flex-col items-start justify-center gap-0.5 whitespace-normal px-2 py-1.5 text-left text-sm leading-4 aria-[current=true]:bg-accent aria-[current=true]:text-accent-foreground"
+                  onClick={() => {
                     setSelectedId(flowId);
                     onSelectFlow?.(flowId);
-                    event.currentTarget
-                      .closest("details")
-                      ?.removeAttribute("open");
                   }}
                 >
-                  {name}
+                  <span className="break-words">{name}</span>
+                  {ownerTeam && (
+                    <span className="break-words text-xs font-normal text-muted-foreground">
+                      {ownerTeam}
+                    </span>
+                  )}
                 </Button>
-              ))}
-              {filtered.length === 0 && (
-                <p className="text-sm text-muted-foreground">
-                  No matching flows.
-                </p>
-              )}
-            </div>
-          </div>
-        </details>
-      </div>
+              </li>
+            ))}
+          </ul>
+        ) : flows.length > 0 ? (
+          <p className="px-2 py-2 text-sm text-muted-foreground">
+            No matching flows.
+          </p>
+        ) : null}
+      </nav>
       {flow ? (
-        <>
+        <div className="grid min-w-0 content-start">
           <LiveFlow
             key={flow.flowId}
             flow={flow}
@@ -344,9 +410,11 @@ export function LogicLiveViewer({
             receipts={receipts}
             audit={audit}
           />
-        </>
+        </div>
       ) : (
-        <p className="text-sm text-muted-foreground">No flows registered.</p>
+        <p className="px-4 py-3 text-sm text-muted-foreground">
+          No flows registered.
+        </p>
       )}
     </section>
   );
@@ -354,40 +422,56 @@ export function LogicLiveViewer({
 
 function DataDictionary({ catalog }: { catalog: FactCatalog }) {
   const [query, setQuery] = React.useState("");
+  const normalizedQuery = query.trim().toLowerCase();
+  const facts = Object.values(catalog.facts).filter((fact) =>
+    `${fact.id} ${fact.label} ${fact.description ?? ""}`
+      .toLowerCase()
+      .includes(normalizedQuery),
+  );
   return (
-    <div className="grid gap-2 py-2">
+    <div className="grid gap-2 pt-2">
       <Input
         aria-label="Search data dictionary"
+        type="search"
+        className="h-8"
         value={query}
         onChange={(e) => setQuery(e.currentTarget.value)}
       />
-      {Object.values(catalog.facts)
-        .filter((fact) =>
-          `${fact.id} ${fact.label} ${fact.description ?? ""}`
-            .toLowerCase()
-            .includes(query.toLowerCase()),
-        )
-        .map((fact) => (
-          <div key={fact.id} className="rounded border p-2 text-sm">
-            <strong>{fact.label}</strong> <code>{fact.id}</code>
-            <p>{fact.description}</p>
-            <p>
-              Source:{" "}
-              {fact.sourceId
-                ? catalog.sources[fact.sourceId]?.table
-                : fact.namespace}{" "}
-              · Sensitivity: {fact.sensitivity ?? (fact.pii ? "pii" : "none")}
-            </p>
-            {fact.allowedValues && (
-              <p>
-                Values:{" "}
-                {fact.allowedValues
-                  .map((option) => `${option.label} (${option.value})`)
-                  .join(", ")}
+      {facts.length > 0 ? (
+        <ul className="divide-y divide-border">
+          {facts.map((fact) => (
+            <li
+              key={fact.id}
+              className="grid gap-0.5 break-words py-2 text-xs text-muted-foreground"
+            >
+              <p className="flex flex-wrap items-baseline gap-x-2">
+                <strong className="text-sm font-medium text-foreground">
+                  {fact.label}
+                </strong>
+                <code className="break-all">{fact.id}</code>
               </p>
-            )}
-          </div>
-        ))}
+              {fact.description && <p>{fact.description}</p>}
+              <p>
+                Source:{" "}
+                {fact.sourceId
+                  ? catalog.sources[fact.sourceId]?.table
+                  : fact.namespace}{" "}
+                · Sensitivity: {fact.sensitivity ?? (fact.pii ? "pii" : "none")}
+              </p>
+              {fact.allowedValues && (
+                <p>
+                  Values:{" "}
+                  {fact.allowedValues
+                    .map((option) => `${option.label} (${option.value})`)
+                    .join(", ")}
+                </p>
+              )}
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="text-sm text-muted-foreground">No matching facts.</p>
+      )}
     </div>
   );
 }
@@ -425,6 +509,7 @@ function LiveFlow({
   );
   const requestGeneration = React.useRef(0);
   const [selectedState, setSelectedState] = React.useState<string | null>(null);
+  const [showDiagram, setShowDiagram] = React.useState(false);
   const [simulation, setSimulation] = React.useState('{"db":{},"req":{}}');
   const [currentState, setCurrentState] = React.useState("");
   const [eventName, setEventName] = React.useState("");
@@ -531,8 +616,71 @@ function LiveFlow({
 
   return (
     <>
+      <header className="grid min-w-0 gap-3 border-b border-border bg-gradient-to-r from-accent/60 to-card px-3 py-3 sm:px-4">
+        <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-1.5">
+          <div className="min-w-0 flex-1">
+            <h2 className="break-words text-base font-semibold leading-6">
+              {live.name}
+            </h2>
+            {live.description && (
+              <p className="break-words text-sm text-muted-foreground">
+                {live.description}
+              </p>
+            )}
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={running}
+            onClick={() => {
+              setRunError(null);
+              setRefresh((value) => value + 1);
+            }}
+          >
+            Refresh flow
+          </Button>
+        </div>
+        <dl className="grid min-w-0 grid-cols-2 gap-x-4 gap-y-2 text-xs xl:grid-cols-[minmax(5rem,auto)_minmax(9rem,auto)_minmax(0,1fr)_minmax(7rem,auto)]">
+          <div className="min-w-0">
+            <dt className="text-muted-foreground">
+              {live.bindingStatus === "db_active"
+                ? "Active version"
+                : "Published version"}
+            </dt>
+            <dd className="break-words font-medium">
+              {live.activeVersion === null ? "None" : `v${live.activeVersion}`}
+            </dd>
+          </div>
+          <div className="min-w-0">
+            <dt className="text-muted-foreground">Runtime</dt>
+            <dd className="grid break-words font-medium">
+              <span>{labelForKey(live.runtimeMode)} mode</span>
+              <span className="font-normal">
+                {bindingLabels[live.bindingStatus]}
+              </span>
+            </dd>
+          </div>
+          <div className="min-w-0">
+            <dt className="text-muted-foreground">Runtime scopes</dt>
+            <dd className="break-words font-medium">
+              {live.runtimeScopes
+                .map((scope) => `${scope.label} (${scope.mode})`)
+                .join(", ") || "No scopes declared"}
+            </dd>
+          </div>
+          <div className="min-w-0">
+            <dt className="text-muted-foreground">Owner</dt>
+            <dd className="break-words font-medium">
+              {[live.ownerTeam, ...(live.owners ?? [])]
+                .filter(Boolean)
+                .join(", ") || "Unassigned"}
+            </dd>
+          </div>
+        </dl>
+      </header>
       {(live.draftBehindActive || live.catalogSkew || live.hasActiveStubs) && (
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2 sm:px-4">
           {live.draftBehindActive && (
             <Badge variant="destructive">Draft behind live</Badge>
           )}
@@ -545,204 +693,135 @@ function LiveFlow({
         </div>
       )}
       {loadError && (
-        <p role="alert" className="text-sm text-destructive">
+        <p role="alert" className="px-3 py-3 text-sm text-destructive sm:px-4">
           {loadError}
         </p>
       )}
       {!display && !loadError && (
-        <output className="text-sm text-muted-foreground">
+        <output className="px-3 py-3 text-sm text-muted-foreground sm:px-4">
           Loading live flow…
         </output>
       )}
       {display && !document && (
-        <p className="text-sm text-muted-foreground">
+        <p className="px-3 py-3 text-sm text-muted-foreground sm:px-4">
           No declarative document is available for this runtime binding.
         </p>
       )}
       {document && (
         <>
-          <div className="grid min-w-0 items-start gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(19rem,25rem)]">
-            {explanation && (
-              <section
-                aria-label="Business rules"
-                className="min-w-0 overflow-hidden rounded-xl border border-border bg-card"
-              >
-                <div className="border-b border-border px-4 py-4 sm:px-5">
-                  <h3 className="text-base font-semibold">Business rules</h3>
-                  {explanation.description && (
-                    <p className="mt-1 max-w-prose text-sm text-muted-foreground">
-                      {explanation.description}
-                    </p>
+          {isRunnable && hasFlowCapability(capability, "debugger") && (
+            <form
+              onSubmit={(event) => void dryRun(event)}
+              className="grid min-w-0 gap-3 border-b border-border px-3 py-3 sm:px-4"
+            >
+              <h3 className="text-sm font-semibold">Explain a decision</h3>
+              {searchEntities && (
+                <div className="grid gap-1">
+                  <label
+                    htmlFor="live-entity-search"
+                    className="text-xs font-medium"
+                  >
+                    Find a case
+                  </label>
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
+                    <Input
+                      id="live-entity-search"
+                      className="h-8 w-auto min-w-0 flex-1"
+                      placeholder="Search saved cases"
+                      value={entityQuery}
+                      onChange={(e) => {
+                        setEntityQuery(e.currentTarget.value);
+                        setEntities(null);
+                      }}
+                      onKeyDown={(event) => {
+                        if (
+                          event.key === "Enter" &&
+                          !event.nativeEvent.isComposing
+                        ) {
+                          event.preventDefault();
+                          void findCases();
+                        }
+                      }}
+                    />
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={searching || !entityQuery.trim()}
+                      onClick={() => void findCases()}
+                    >
+                      {searching ? "Searching…" : "Search"}
+                    </Button>
+                  </div>
+                  {entities?.length === 0 && (
+                    <output className="text-sm text-muted-foreground">
+                      No matching cases.
+                    </output>
                   )}
-                  {explanation.coverageGaps.map((gap) => (
-                    <p key={JSON.stringify(gap)} className="text-sm">
-                      Coverage: {gap.summary}
-                    </p>
-                  ))}
-                </div>
-                <div className="divide-y divide-border">
-                  {explanation.nodes.map((node) => (
-                    <div
-                      key={node.id}
-                      className="grid min-w-0 gap-1 px-4 py-3 sm:px-5"
+                  {entities?.map((entity) => (
+                    <Button
+                      key={JSON.stringify(entity)}
+                      type="button"
+                      variant="ghost"
+                      className="h-auto min-h-8 justify-start whitespace-normal break-words px-2 py-1 text-left"
+                      onClick={() => {
+                        setEntityIds(
+                          Object.fromEntries(
+                            Object.entries(entity.entityIds).map(
+                              ([key, value]) => [key, String(value)],
+                            ),
+                          ),
+                        );
+                        setEntityQuery(entity.label);
+                        setEntities(null);
+                      }}
                     >
-                      <h4 className="text-sm font-semibold">{node.label}</h4>
-                      {node.description && (
-                        <p className="text-sm text-muted-foreground">
-                          {node.description}
-                        </p>
-                      )}
-                      {node.rules.length > 0 && (
-                        <ul className="grid gap-1 text-sm text-muted-foreground">
-                          {node.rules.map((rule) => (
-                            <li
-                              key={rule.id}
-                              className="break-words leading-relaxed"
-                            >
-                              {rule.label && (
-                                <strong className="font-medium text-foreground">
-                                  {rule.label} ·{" "}
-                                </strong>
-                              )}
-                              {rule.when}
-                              {rule.disabled && (
-                                <Badge variant="outline">DISABLED</Badge>
-                              )}
-                              {rule.target && (
-                                <>
-                                  {" → "}
-                                  <span className="font-medium text-foreground">
-                                    {explanation.nodes.find(
-                                      ({ id }) => id === rule.target,
-                                    )?.label ?? labelForKey(rule.target)}
-                                  </span>
-                                </>
-                              )}
-                            </li>
-                          ))}
-                        </ul>
-                      )}
-                    </div>
+                      {entity.label}
+                    </Button>
                   ))}
                 </div>
-              </section>
-            )}
-            {isRunnable && hasFlowCapability(capability, "debugger") && (
-              <form
-                onSubmit={(event) => void dryRun(event)}
-                className="grid min-w-0 gap-4 rounded-xl border border-border bg-card p-4 sm:p-5"
-              >
-                <div>
-                  <h3 className="text-base font-semibold">
-                    Explain a decision
-                  </h3>
-                  <p className="text-sm text-muted-foreground">
-                    Preview how the live rules evaluate a saved case.
-                  </p>
-                </div>
-                {searchEntities && (
-                  <div className="grid gap-1">
+              )}
+              {keys.length > 0 && (
+                <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
+                  {keys.map((key) => (
                     <label
-                      htmlFor="live-entity-search"
-                      className="text-sm font-medium"
+                      key={key}
+                      htmlFor={`live-entity-${key}`}
+                      className="grid min-w-0 gap-1 text-xs font-medium"
                     >
-                      Find a case
-                    </label>
-                    <div className="flex min-w-0 flex-wrap items-center gap-2">
+                      {labelForKey(key)}
                       <Input
-                        id="live-entity-search"
-                        className="w-auto min-w-0 flex-1"
-                        placeholder="Search saved cases"
-                        value={entityQuery}
-                        onChange={(e) => {
-                          setEntityQuery(e.currentTarget.value);
-                          setEntities(null);
-                        }}
-                        onKeyDown={(event) => {
-                          if (
-                            event.key === "Enter" &&
-                            !event.nativeEvent.isComposing
-                          ) {
-                            event.preventDefault();
-                            void findCases();
-                          }
+                        id={`live-entity-${key}`}
+                        name={key}
+                        className="h-8"
+                        value={entityIds[key] ?? ""}
+                        onChange={(event) => {
+                          const { value } = event.currentTarget;
+                          setEntityIds((previous) => ({
+                            ...previous,
+                            [key]: value,
+                          }));
                         }}
                       />
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        disabled={searching || !entityQuery.trim()}
-                        onClick={() => void findCases()}
-                      >
-                        {searching ? "Searching…" : "Search"}
-                      </Button>
-                    </div>
-                    {entities?.length === 0 && (
-                      <output className="text-sm text-muted-foreground">
-                        No matching cases.
-                      </output>
-                    )}
-                    {entities?.map((entity) => (
-                      <Button
-                        key={JSON.stringify(entity)}
-                        type="button"
-                        variant="ghost"
-                        onClick={() => {
-                          setEntityIds(
-                            Object.fromEntries(
-                              Object.entries(entity.entityIds).map(
-                                ([key, value]) => [key, String(value)],
-                              ),
-                            ),
-                          );
-                          setEntityQuery(entity.label);
-                          setEntities(null);
-                        }}
-                      >
-                        {entity.label}
-                      </Button>
-                    ))}
-                  </div>
-                )}
-                {keys.length > 0 && (
-                  <div className="grid gap-2 sm:grid-cols-2">
-                    {keys.map((key) => (
-                      <label
-                        key={key}
-                        htmlFor={`live-entity-${key}`}
-                        className="grid min-w-0 gap-1 text-sm font-medium"
-                      >
-                        {labelForKey(key)}
-                        <Input
-                          id={`live-entity-${key}`}
-                          name={key}
-                          value={entityIds[key] ?? ""}
-                          onChange={(event) => {
-                            const { value } = event.currentTarget;
-                            setEntityIds((previous) => ({
-                              ...previous,
-                              [key]: value,
-                            }));
-                          }}
-                        />
-                      </label>
-                    ))}
-                  </div>
-                )}
-                <Button
-                  type="submit"
-                  size="sm"
-                  className="justify-self-start"
-                  disabled={running}
-                >
-                  {running ? "Running…" : "Explain decision"}
-                </Button>
-              </form>
-            )}
-          </div>
+                    </label>
+                  ))}
+                </div>
+              )}
+              <Button
+                type="submit"
+                size="sm"
+                className="justify-self-start"
+                disabled={running}
+              >
+                {running ? "Running…" : "Explain decision"}
+              </Button>
+            </form>
+          )}
           {runError && (
-            <p role="alert" className="text-sm text-destructive">
+            <p
+              role="alert"
+              className="border-b border-border px-3 py-3 text-sm text-destructive sm:px-4"
+            >
               {runError}
             </p>
           )}
@@ -753,40 +832,56 @@ function LiveFlow({
                   ? "Simulation decision"
                   : "Dry-run decision"
               }
-              className="grid gap-2 rounded-md border border-border p-3"
+              className="grid min-w-0 gap-2 border-b border-border px-3 py-3 sm:px-4"
             >
-              <h3 className="font-medium">
-                {resultKind === "simulation"
-                  ? "Simulated decision"
-                  : "Live dry-run decision"}
-              </h3>
-              <p className="text-sm">
-                {verifiedResult.exitPort
-                  ? (document.interface.exitPorts[verifiedResult.exitPort]
-                      ?.description ?? labelForKey(verifiedResult.exitPort))
-                  : labelForKey(verifiedResult.status)}
-                {verifiedResult.effects.length > 0 && (
-                  <> · {verifiedResult.effects.length} planned effects</>
-                )}
-              </p>
+              <div className="grid min-w-0 gap-1.5 rounded-lg bg-[#102d29] bg-[radial-gradient(ellipse_at_92%_0%,#284b70,transparent_84%),linear-gradient(105deg,#102d29,#1b493d)] px-3 py-2.5 text-white">
+                <h3 className="text-xs font-medium text-[#cce3dc]">
+                  {resultKind === "simulation"
+                    ? "Simulated decision"
+                    : "Live dry-run decision"}
+                </h3>
+                <output className="block break-words text-base font-semibold leading-6">
+                  {verifiedResult.exitPort
+                    ? (document.interface.exitPorts[verifiedResult.exitPort]
+                        ?.description ?? labelForKey(verifiedResult.exitPort))
+                    : labelForKey(verifiedResult.status)}
+                  {verifiedResult.effects.length > 0 && (
+                    <span className="ml-2 text-xs font-normal text-[#cce3dc]">
+                      {verifiedResult.effects.length} planned{" "}
+                      {verifiedResult.effects.length === 1
+                        ? "effect"
+                        : "effects"}
+                    </span>
+                  )}
+                </output>
+                <dl className="flex flex-wrap gap-x-4 gap-y-1 empty:hidden">
+                  {Object.entries(verifiedResult.outcome).map(
+                    ([key, value]) => (
+                      <div className="break-words" key={key}>
+                        <dt className="text-xs text-[#cce3dc]">
+                          {labelForKey(key)}
+                        </dt>
+                        <dd className="text-sm font-semibold">
+                          {displayValue(value)}
+                        </dd>
+                      </div>
+                    ),
+                  )}
+                </dl>
+              </div>
               {verifiedResult.error && (
                 <p role="alert" className="text-sm text-destructive">
                   {verifiedResult.error}
                 </p>
               )}
-              <dl className="grid gap-1 text-sm">
-                {Object.entries(verifiedResult.outcome).map(([key, value]) => (
-                  <div key={key}>
-                    <dt className="inline font-medium">{labelForKey(key)}</dt>{" "}
-                    <dd className="inline">{displayValue(value)}</dd>
-                  </div>
-                ))}
-              </dl>
-              <DecisionTrace
-                trace={verifiedResult.trace}
-                catalog={catalog}
-                nodes={explanation?.nodes ?? []}
-              />
+              <div className="mt-1 border-t border-border pt-2">
+                <h4 className="text-sm font-semibold">Decision path</h4>
+                <DecisionTrace
+                  trace={verifiedResult.trace}
+                  catalog={catalog}
+                  nodes={explanation?.nodes ?? []}
+                />
+              </div>
               {verifiedResult.observability && (
                 <Waterfall spans={verifiedResult.observability.spans} />
               )}
@@ -794,104 +889,183 @@ function LiveFlow({
           )}
         </>
       )}
-      <details className="rounded-xl border border-border bg-card">
-        <summary className="cursor-pointer px-4 py-3 text-sm font-semibold sm:px-5">
-          Tools and activity
-        </summary>
-        <div className="grid min-w-0 gap-2 border-t border-border p-4 sm:px-5">
-          {document && (
-            <>
-              <details className="rounded-md border border-border p-3">
-                <summary>What-if simulation</summary>
-                <p>Try hypothetical inputs without saved case data.</p>
-                {onWhatIf && (
-                  <form
-                    className="grid gap-2 border-t pt-3"
-                    onSubmit={(event) => {
-                      event.preventDefault();
-                      if (running) return;
-                      const generation = ++requestGeneration.current;
-                      setRunning(true);
-                      setResult(null);
-                      setRunError(null);
-                      void (async () => {
-                        try {
-                          const snapshot = JSON.parse(simulation);
-                          if (
-                            !snapshot ||
-                            !snapshot.db ||
-                            Array.isArray(snapshot.db) ||
-                            typeof snapshot.db !== "object" ||
-                            !snapshot.req ||
-                            Array.isArray(snapshot.req) ||
-                            typeof snapshot.req !== "object"
-                          )
-                            throw new Error("Provide db and req objects.");
-                          const next = await onWhatIf(live.flowId, {
-                            snapshot,
-                            currentState: currentState || undefined,
-                            event: eventName || undefined,
-                          });
-                          if (generation !== requestGeneration.current) return;
-                          if (next.trace.logicHash !== live.logicHash) {
-                            setRunError(
-                              "Live logic changed during simulation. Review the refreshed flow and run again.",
-                            );
-                            setRefresh((value) => value + 1);
-                            return;
-                          }
-                          setResultKind("simulation");
-                          setResult({
-                            ...next,
-                            trace: redactExecutionTrace(next.trace, catalog),
-                          });
-                        } catch (error) {
-                          if (generation === requestGeneration.current)
-                            setRunError(
-                              error instanceof Error
-                                ? error.message
-                                : String(error),
-                            );
-                        } finally {
-                          if (generation === requestGeneration.current)
-                            setRunning(false);
-                        }
-                      })();
-                    }}
-                  >
-                    <h3 className="font-medium">Advanced inputs</h3>
-                    <label>
-                      Snapshot (JSON)
-                      <textarea
-                        className="w-full rounded border p-2"
-                        value={simulation}
-                        onChange={(e) => setSimulation(e.currentTarget.value)}
-                      />
-                    </label>
-                    <label htmlFor="live-current-state">
-                      Current state
-                      <Input
-                        id="live-current-state"
-                        value={currentState}
-                        onChange={(e) => setCurrentState(e.currentTarget.value)}
-                      />
-                    </label>
-                    <label htmlFor="live-event">
-                      Event
-                      <Input
-                        id="live-event"
-                        value={eventName}
-                        onChange={(e) => setEventName(e.currentTarget.value)}
-                      />
-                    </label>
-                    <Button type="submit" size="sm" disabled={running}>
-                      Simulate
-                    </Button>
-                  </form>
+      <div className="grid min-w-0 divide-y divide-border border-t border-border [&_summary]:cursor-pointer [&_summary]:focus-visible:outline-none [&_summary]:focus-visible:ring-1 [&_summary]:focus-visible:ring-ring">
+        {explanation && (
+          <details
+            className="px-3 py-2.5 sm:px-4"
+            open={
+              !isRunnable ||
+              !hasFlowCapability(capability, "debugger") ||
+              undefined
+            }
+          >
+            <summary className="text-sm font-medium">Business rules</summary>
+            <div className="grid gap-2 pt-2 text-sm">
+              {explanation.description &&
+                explanation.description !== live.description && (
+                  <p className="max-w-prose text-muted-foreground">
+                    {explanation.description}
+                  </p>
                 )}
-              </details>
-              <details className="rounded-md border border-border p-3">
-                <summary>Flow diagram</summary>
+              {explanation.coverageGaps.map((gap) => (
+                <p key={JSON.stringify(gap)} className="text-muted-foreground">
+                  Coverage: {gap.summary}
+                </p>
+              ))}
+              <div className="divide-y divide-border">
+                {explanation.nodes.map((node) => (
+                  <div key={node.id} className="grid min-w-0 gap-1 py-2">
+                    <h4 className="break-words text-sm font-medium">
+                      {node.label}
+                    </h4>
+                    {node.description && (
+                      <p className="break-words text-muted-foreground">
+                        {node.description}
+                      </p>
+                    )}
+                    {node.rules.length > 0 && (
+                      <ul className="grid gap-1 text-muted-foreground">
+                        {node.rules.map((rule) => (
+                          <li key={rule.id} className="break-words">
+                            {rule.label && (
+                              <strong className="font-medium text-foreground">
+                                {rule.label} ·{" "}
+                              </strong>
+                            )}
+                            {rule.when}
+                            {rule.disabled && (
+                              <span className="ml-2 text-xs">Disabled</span>
+                            )}
+                            {rule.target && (
+                              <span className="font-medium text-foreground">
+                                {" → "}
+                                {explanation.nodes.find(
+                                  ({ id }) => id === rule.target,
+                                )?.label ?? labelForKey(rule.target)}
+                              </span>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          </details>
+        )}
+        {document && (
+          <>
+            <details className="px-3 py-2.5 sm:px-4">
+              <summary className="text-sm font-medium">
+                What-if simulation
+              </summary>
+              <p className="pt-2 text-sm text-muted-foreground">
+                Try hypothetical inputs without saved case data.
+              </p>
+              {onWhatIf && (
+                <form
+                  className="grid gap-2 pt-2"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    if (running) return;
+                    const generation = ++requestGeneration.current;
+                    setRunning(true);
+                    setResult(null);
+                    setRunError(null);
+                    void (async () => {
+                      try {
+                        const snapshot = JSON.parse(simulation);
+                        if (
+                          !snapshot ||
+                          !snapshot.db ||
+                          Array.isArray(snapshot.db) ||
+                          typeof snapshot.db !== "object" ||
+                          !snapshot.req ||
+                          Array.isArray(snapshot.req) ||
+                          typeof snapshot.req !== "object"
+                        )
+                          throw new Error("Provide db and req objects.");
+                        const next = await onWhatIf(live.flowId, {
+                          snapshot,
+                          currentState: currentState || undefined,
+                          event: eventName || undefined,
+                        });
+                        if (generation !== requestGeneration.current) return;
+                        if (next.trace.logicHash !== live.logicHash) {
+                          setRunError(
+                            "Live logic changed during simulation. Review the refreshed flow and run again.",
+                          );
+                          setRefresh((value) => value + 1);
+                          return;
+                        }
+                        setResultKind("simulation");
+                        setResult({
+                          ...next,
+                          trace: redactExecutionTrace(next.trace, catalog),
+                        });
+                      } catch (error) {
+                        if (generation === requestGeneration.current)
+                          setRunError(
+                            error instanceof Error
+                              ? error.message
+                              : String(error),
+                          );
+                      } finally {
+                        if (generation === requestGeneration.current)
+                          setRunning(false);
+                      }
+                    })();
+                  }}
+                >
+                  <label className="grid gap-1 text-xs font-medium">
+                    Snapshot (JSON)
+                    <textarea
+                      className="min-h-20 w-full rounded-md border border-input bg-background p-2 font-mono text-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      value={simulation}
+                      onChange={(e) => setSimulation(e.currentTarget.value)}
+                    />
+                  </label>
+                  <label
+                    htmlFor="live-current-state"
+                    className="grid gap-1 text-xs font-medium"
+                  >
+                    Current state
+                    <Input
+                      id="live-current-state"
+                      value={currentState}
+                      onChange={(e) => setCurrentState(e.currentTarget.value)}
+                    />
+                  </label>
+                  <label
+                    htmlFor="live-event"
+                    className="grid gap-1 text-xs font-medium"
+                  >
+                    Event
+                    <Input
+                      id="live-event"
+                      value={eventName}
+                      onChange={(e) => setEventName(e.currentTarget.value)}
+                    />
+                  </label>
+                  <Button
+                    type="submit"
+                    size="sm"
+                    className="justify-self-start"
+                    disabled={running}
+                  >
+                    Simulate
+                  </Button>
+                </form>
+              )}
+            </details>
+            <details
+              className="px-3 py-2.5 sm:px-4"
+              open={showDiagram}
+              onToggle={(event) => setShowDiagram(event.currentTarget.open)}
+            >
+              <summary className="text-sm font-medium">Flow diagram</summary>
+              {showDiagram && (
                 <FlowCanvas
                   doc={document}
                   selectedStateId={selectedState}
@@ -904,189 +1078,160 @@ function LiveFlow({
                   evaluationResult={verifiedResult}
                   readOnly
                 />
-                <div>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    onClick={() => {
-                      try {
-                        setShareUrl(
-                          encodeStudioHashUrl(
-                            window.location.href,
-                            createShareableLogicDocument(document, catalog),
-                          ),
-                        );
-                        setRunError(null);
-                      } catch (error) {
-                        setRunError(
-                          error instanceof Error
-                            ? error.message
-                            : String(error),
-                        );
-                      }
-                    }}
-                  >
-                    Create definition-only share link
-                  </Button>
-                  {shareUrl && (
-                    <Input
-                      aria-label="Definition-only share link"
-                      readOnly
-                      value={shareUrl}
+              )}
+              <div className="mt-2 grid justify-items-start gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    try {
+                      setShareUrl(
+                        encodeStudioHashUrl(
+                          window.location.href,
+                          createShareableLogicDocument(document, catalog),
+                        ),
+                      );
+                      setRunError(null);
+                    } catch (error) {
+                      setRunError(
+                        error instanceof Error ? error.message : String(error),
+                      );
+                    }
+                  }}
+                >
+                  Create definition-only share link
+                </Button>
+                {shareUrl && (
+                  <Input
+                    aria-label="Definition-only share link"
+                    readOnly
+                    value={shareUrl}
+                  />
+                )}
+              </div>
+            </details>
+          </>
+        )}
+        <details className="px-3 py-2.5 sm:px-4">
+          <summary className="text-sm font-medium">Runtime details</summary>
+          <dl className="grid gap-2 pt-2 text-xs sm:grid-cols-2 lg:grid-cols-3">
+            <div>
+              <dt className="text-muted-foreground">Last activated by</dt>
+              <dd>{live.lastActivatedBy || "—"}</dd>
+            </div>
+            <div>
+              <dt className="text-muted-foreground">Last activated at</dt>
+              <dd>
+                {live.lastActivatedAt ? (
+                  <time dateTime={live.lastActivatedAt}>
+                    {live.lastActivatedAt}
+                  </time>
+                ) : (
+                  "—"
+                )}
+              </dd>
+            </div>
+            <div className="min-w-0">
+              <dt className="text-muted-foreground">Runtime logic hash</dt>
+              <dd>
+                {live.logicHash ? (
+                  <code className="break-all">{live.logicHash}</code>
+                ) : (
+                  "—"
+                )}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-muted-foreground">Bindings</dt>
+              <dd className="break-words">{live.bindings.join(", ") || "—"}</dd>
+            </div>
+            {live.shadowParitySummary && (
+              <div>
+                <dt>Shadow parity</dt>
+                <dd>
+                  {live.shadowParitySummary.matchRatePct}% of{" "}
+                  {live.shadowParitySummary.comparedCount} comparisons
+                </dd>
+              </div>
+            )}
+          </dl>
+        </details>
+        <details className="px-3 py-2.5 sm:px-4">
+          <summary className="text-sm font-medium">Data dictionary</summary>
+          <DataDictionary catalog={catalog} />
+        </details>
+        {audit && (
+          <details className="px-3 py-2.5 sm:px-4">
+            <summary className="text-sm font-medium">Audit timeline</summary>
+            {audit
+              .filter((entry) => entry.flowId === live.flowId)
+              .map((entry) => (
+                <p key={JSON.stringify(entry)} className="text-sm">
+                  {entry.createdAt} · {entry.action} · {entry.actor} ·{" "}
+                  {entry.reason}
+                </p>
+              ))}
+          </details>
+        )}
+        {hasFlowCapability(capability, "debugger") && receipts && (
+          <details className="px-3 py-2.5 sm:px-4">
+            <summary className="text-sm font-medium">
+              Execution receipts
+            </summary>
+            {receipts
+              .filter((receipt) => receipt.flowId === live.flowId)
+              .map((receipt) => (
+                <details
+                  key={receipt.traceId}
+                  className="mt-2 border-t border-border pt-2 text-sm"
+                >
+                  <summary className="break-words">
+                    {receipt.executedAt} · {receipt.traceId} · v
+                    {receipt.version} · {receipt.exitPort}
+                  </summary>
+                  <p className="break-words text-xs text-muted-foreground">
+                    Logic hash: {receipt.logicHash} · Snapshot hash:{" "}
+                    {receipt.redactedSnapshotHash ?? "—"} · {receipt.durationMs}{" "}
+                    ms · Shadow match: {String(receipt.shadowMatch ?? "—")}
+                  </p>
+                  <Waterfall spans={receipt.spans} />
+                  {receipt.trace && (
+                    <DecisionTrace
+                      trace={redactExecutionTrace(receipt.trace, catalog)}
+                      catalog={catalog}
+                      nodes={explanation?.nodes ?? []}
                     />
                   )}
-                </div>
-              </details>
-            </>
-          )}
-          <details className="rounded-md border border-border p-3">
-            <summary>Runtime details</summary>
-            <div className="mb-3 mt-2 flex flex-wrap items-center gap-2">
-              <Badge variant="outline">
-                {bindingLabels[live.bindingStatus]}
-              </Badge>
-              <Badge variant="outline">
-                {labelForKey(live.runtimeMode)} mode
-              </Badge>
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
-                disabled={running}
-                onClick={() => {
-                  setRunError(null);
-                  setRefresh((value) => value + 1);
-                }}
-              >
-                Refresh flow
-              </Button>
-            </div>
-            <dl className="grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-3">
-              <div>
-                <dt className="text-muted-foreground">Active version</dt>
-                <dd>
-                  {live.activeVersion === null ? "—" : `v${live.activeVersion}`}
-                </dd>
-              </div>
-              <div>
-                <dt className="text-muted-foreground">Last activated by</dt>
-                <dd>{live.lastActivatedBy || "—"}</dd>
-              </div>
-              <div>
-                <dt className="text-muted-foreground">Last activated at</dt>
-                <dd>
-                  {live.lastActivatedAt ? (
-                    <time dateTime={live.lastActivatedAt}>
-                      {live.lastActivatedAt}
-                    </time>
-                  ) : (
-                    "—"
-                  )}
-                </dd>
-              </div>
-              <div className="min-w-0">
-                <dt className="text-muted-foreground">Runtime logic hash</dt>
-                <dd>
-                  {live.logicHash ? (
-                    <code className="break-all">{live.logicHash}</code>
-                  ) : (
-                    "—"
-                  )}
-                </dd>
-              </div>
-              <div>
-                <dt className="text-muted-foreground">Runtime scopes</dt>
-                <dd>
-                  {live.runtimeScopes
-                    .map((scope) => `${scope.label} (${scope.mode})`)
-                    .join(", ") || "No scopes declared"}
-                </dd>
-              </div>
-              <div>
-                <dt className="text-muted-foreground">Bindings</dt>
-                <dd>{live.bindings.join(", ") || "—"}</dd>
-              </div>
-              <div>
-                <dt className="text-muted-foreground">Owner</dt>
-                <dd>
-                  {[live.ownerTeam, ...(live.owners ?? [])]
-                    .filter(Boolean)
-                    .join(", ") || "—"}
-                </dd>
-              </div>
-              {live.shadowParitySummary && (
-                <div>
-                  <dt>Shadow parity</dt>
-                  <dd>
-                    {live.shadowParitySummary.matchRatePct}% of{" "}
-                    {live.shadowParitySummary.comparedCount} comparisons
-                  </dd>
-                </div>
-              )}
-            </dl>
-            <details>
-              <summary>Data dictionary</summary>
-              <DataDictionary catalog={catalog} />
-            </details>
+                </details>
+              ))}
           </details>
-          {audit && (
-            <details>
-              <summary>Audit timeline</summary>
-              {audit
-                .filter((entry) => entry.flowId === live.flowId)
-                .map((entry) => (
-                  <p key={JSON.stringify(entry)} className="text-sm">
-                    {entry.createdAt} · {entry.action} · {entry.actor} ·{" "}
-                    {entry.reason}
-                  </p>
-                ))}
-            </details>
-          )}
-          {hasFlowCapability(capability, "debugger") && receipts && (
-            <details>
-              <summary>Execution receipts</summary>
-              {receipts
-                .filter((receipt) => receipt.flowId === live.flowId)
-                .map((receipt) => (
-                  <details key={receipt.traceId}>
-                    <summary>
-                      {receipt.executedAt} · {receipt.traceId} · v
-                      {receipt.version} · {receipt.exitPort}
-                    </summary>
-                    <p>
-                      Logic hash: {receipt.logicHash} · Snapshot hash:{" "}
-                      {receipt.redactedSnapshotHash ?? "—"} ·{" "}
-                      {receipt.durationMs} ms · Shadow match:{" "}
-                      {String(receipt.shadowMatch ?? "—")}
-                    </p>
-                    <Waterfall spans={receipt.spans} />
-                    {receipt.trace && (
-                      <DecisionTrace
-                        trace={redactExecutionTrace(receipt.trace, catalog)}
-                        catalog={catalog}
-                        nodes={explanation?.nodes ?? []}
-                      />
-                    )}
-                  </details>
-                ))}
-            </details>
-          )}
-        </div>
-      </details>
+        )}
+      </div>
     </>
   );
 }
 
 function Waterfall({ spans }: { spans: ExecutionReceipt["spans"] }) {
   return (
-    <section aria-label="Execution waterfall">
-      <h4>Execution waterfall</h4>
-      {spans.map((span) => (
-        <div key={span.spanId} className="text-sm">
-          {span.name} · {span.durationMs.toFixed(2)} ms · {span.status}
-        </div>
-      ))}
-    </section>
+    <details className="border-t border-border py-2">
+      <summary className="cursor-pointer text-xs font-medium text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring">
+        Execution waterfall
+      </summary>
+      <ul className="mt-2 divide-y divide-border text-xs">
+        {spans.map((span) => (
+          <li
+            key={span.spanId}
+            className="flex flex-wrap gap-x-2 break-words py-1"
+          >
+            <span>{span.name}</span>
+            <span className="tabular-nums text-muted-foreground">
+              {span.durationMs.toFixed(2)} ms
+            </span>
+            <span className="text-muted-foreground">{span.status}</span>
+          </li>
+        ))}
+      </ul>
+    </details>
   );
 }
