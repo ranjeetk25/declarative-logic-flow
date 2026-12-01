@@ -5,6 +5,7 @@ import {
   createServer,
 } from "node:http";
 import type { FactCatalog, LogicDocument } from "../core";
+import { appearanceBootstrap } from "./appearance-state";
 import {
   StudioConflictError,
   type StudioFile,
@@ -18,6 +19,7 @@ const page = `<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Logic Flow Studio</title>
+<script>${appearanceBootstrap}</script>
 <link rel="stylesheet" href="/studio.css">
 <main id="root"><p role="status">Loading Studio…</p></main>
 <script type="module" src="/studio.js"></script>

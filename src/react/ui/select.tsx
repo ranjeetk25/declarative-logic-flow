@@ -1,11 +1,28 @@
-import { Check, ChevronDown, Search } from "lucide-react";
+import { Check, ChevronsUpDown } from "lucide-react";
 import * as React from "react";
-import { createPortal } from "react-dom";
 import { compileSafeRegex } from "../../core/safeRegex";
+import { Button } from "./button";
 import { cn } from "./cn";
+import {
+  Command,
+  CommandEmpty,
+  CommandGroup,
+  CommandInput,
+  CommandItem,
+  CommandList,
+} from "./command";
+import { Popover, PopoverContent, PopoverTrigger } from "./popover";
+import {
+  Select as RadixSelect,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectLabel,
+  SelectTrigger,
+  SelectValue,
+} from "./radix-select";
 
-export const SELECT_CLASS =
-  "h-8 inline-flex items-center justify-between gap-2 rounded-md border border-input bg-background px-2.5 text-xs text-foreground shadow-sm transition-colors hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50";
+export const SELECT_CLASS = "h-8 min-w-0 justify-between gap-2 px-2.5 text-xs";
 
 export interface SelectOption {
   value: string;
@@ -101,6 +118,30 @@ function collectOptionsFromChildren(
   return result;
 }
 
+function groupOptions(options: readonly SelectOption[]) {
+  const groups = new Map<string | undefined, SelectOption[]>();
+  for (const option of options) {
+    const group = groups.get(option.group);
+    if (group) group.push(option);
+    else groups.set(option.group, [option]);
+  }
+  return [...groups];
+}
+
+function filterOptions(options: readonly SelectOption[], query: string) {
+  const pattern = query.trim();
+  if (!pattern) return options;
+  const slashMatch = /^\/(.+)\/([gimsuy]*)$/.exec(pattern);
+  const lower = pattern.toLowerCase();
+  const matches =
+    compileSafeRegex(slashMatch?.[1] ?? pattern, `${slashMatch?.[2] ?? ""}i`) ??
+    ((text: string) => text.toLowerCase().includes(lower));
+  return options.filter(
+    ({ label, value, group }) =>
+      matches(label) || matches(value) || (group && matches(group)),
+  );
+}
+
 export const Select = React.forwardRef<HTMLButtonElement, SelectProps>(
   (
     {
@@ -108,361 +149,152 @@ export const Select = React.forwardRef<HTMLButtonElement, SelectProps>(
       name,
       value,
       defaultValue,
-      disabled = false,
+      disabled,
       className,
       wrapperClassName,
-      placeholder = "Select...",
-      searchPlaceholder = "Search options...",
+      placeholder,
+      searchPlaceholder = "Search options…",
       searchable,
       "aria-label": ariaLabel,
       onChange,
       onValueChange,
-      options: propOptions,
+      options,
       children,
     },
     ref,
   ) => {
-    const triggerRef = React.useRef<HTMLButtonElement | null>(null);
-    const popoverRef = React.useRef<HTMLDivElement | null>(null);
-    const searchInputRef = React.useRef<HTMLInputElement | null>(null);
-
     const [open, setOpen] = React.useState(false);
     const [query, setQuery] = React.useState("");
-    const [activeIndex, setActiveIndex] = React.useState(0);
-    const [internalValue, setInternalValue] = React.useState<string>(
-      defaultValue !== undefined ? String(defaultValue) : "",
+    const [selection, setSelection] = React.useState(
+      defaultValue === undefined ? "" : String(defaultValue),
     );
-    const [coords, setCoords] = React.useState<{
-      top: number;
-      left: number;
-      width: number;
-      maxHeight: number;
-      above: boolean;
-    }>({ top: 0, left: 0, width: 220, maxHeight: 280, above: false });
-
-    const setMergedRef = React.useCallback(
-      (node: HTMLButtonElement | null) => {
-        triggerRef.current = node;
-        if (typeof ref === "function") ref(node);
-        else if (ref) ref.current = node;
-      },
-      [ref],
+    const selected = value === undefined ? selection : String(value);
+    const items = React.useMemo(
+      () => options ?? collectOptionsFromChildren(children),
+      [options, children],
+    );
+    const current = items.find((item) => item.value === selected);
+    const searchEnabled = searchable ?? items.length > 5;
+    const groups = React.useMemo(
+      () => groupOptions(searchEnabled ? filterOptions(items, query) : items),
+      [items, query, searchEnabled],
     );
 
-    const allOptions = React.useMemo(
-      () =>
-        propOptions ? [...propOptions] : collectOptionsFromChildren(children),
-      [propOptions, children],
-    );
+    function changeSelection(next: string) {
+      if (value === undefined) setSelection(next);
+      const target = { id, name, value: next };
+      onChange?.({ target, currentTarget: target });
+      onValueChange?.(next);
+    }
 
-    const selectedValue = value !== undefined ? String(value) : internalValue;
+    function changeOpen(next: boolean) {
+      setOpen(next);
+      if (!next) setQuery("");
+    }
 
-    const selectedOption = React.useMemo(
-      () => allOptions.find((o) => o.value === selectedValue),
-      [allOptions, selectedValue],
-    );
-
-    const isSearchable =
-      searchable !== undefined ? searchable : allOptions.length > 5;
-
-    const filteredOptions = React.useMemo(() => {
-      const raw = query.trim();
-      if (!raw) return allOptions;
-
-      const slashMatch = /^\/(.+)\/([gimsuy]*)$/.exec(raw);
-      const lower = raw.toLowerCase();
-      const matcher =
-        compileSafeRegex(slashMatch?.[1] ?? raw, `${slashMatch?.[2] ?? ""}i`) ??
-        ((text: string) => text.toLowerCase().includes(lower));
-
-      return allOptions.filter(
-        (opt) =>
-          matcher(opt.label) ||
-          matcher(opt.value) ||
-          (opt.group ? matcher(opt.group) : false),
-      );
-    }, [allOptions, query]);
-
-    const groupedSections = React.useMemo(() => {
-      const groups: Array<{ group?: string; items: SelectOption[] }> = [];
-      const indexByGroup = new Map<string, number>();
-      for (const opt of filteredOptions) {
-        const key = opt.group ?? "__ungrouped__";
-        const idx = indexByGroup.get(key);
-        if (idx === undefined) {
-          indexByGroup.set(key, groups.length);
-          groups.push({ group: opt.group, items: [opt] });
-        } else {
-          groups[idx]?.items.push(opt);
-        }
-      }
-      return groups;
-    }, [filteredOptions]);
-
-    const updatePosition = React.useCallback(() => {
-      const el = triggerRef.current;
-      if (!el || typeof window === "undefined") return;
-      const rect = el.getBoundingClientRect();
-      const viewportH = window.innerHeight;
-      const viewportW = window.innerWidth;
-      const minWidth = Math.max(rect.width, isSearchable ? 240 : 160);
-      const maxWidth = Math.min(360, viewportW - 16);
-      const width = Math.min(minWidth, maxWidth);
-      const spaceBelow = viewportH - rect.bottom - 12;
-      const spaceAbove = rect.top - 12;
-      const preferBelow = spaceBelow >= 180 || spaceBelow >= spaceAbove;
-      const maxHeight = Math.max(
-        140,
-        Math.min(300, preferBelow ? spaceBelow : spaceAbove),
-      );
-      const left = Math.max(8, Math.min(rect.left, viewportW - width - 8));
-      const top = preferBelow ? rect.bottom + 4 : rect.top - 4;
-      setCoords({ top, left, width, maxHeight, above: !preferBelow });
-    }, [isSearchable]);
-
-    React.useLayoutEffect(() => {
-      if (open) updatePosition();
-    }, [open, updatePosition]);
-
-    React.useEffect(() => {
-      if (!open) {
-        setQuery("");
-        return;
-      }
-      const idx = filteredOptions.findIndex(
-        (o) => o.value === selectedValue && !o.disabled,
-      );
-      setActiveIndex(idx >= 0 ? idx : 0);
-
-      const timer = setTimeout(() => {
-        searchInputRef.current?.focus();
-      }, 0);
-
-      const handleOutside = (e: MouseEvent) => {
-        const target = e.target as Node | null;
-        if (
-          target &&
-          (triggerRef.current?.contains(target) ||
-            popoverRef.current?.contains(target))
-        ) {
-          return;
-        }
-        setOpen(false);
-      };
-
-      const handleResizeOrScroll = (e: Event) => {
-        if (
-          e.target instanceof Node &&
-          popoverRef.current?.contains(e.target)
-        ) {
-          return;
-        }
-        updatePosition();
-      };
-
-      document.addEventListener("mousedown", handleOutside);
-      window.addEventListener("resize", handleResizeOrScroll);
-      window.addEventListener("scroll", handleResizeOrScroll, true);
-      return () => {
-        clearTimeout(timer);
-        document.removeEventListener("mousedown", handleOutside);
-        window.removeEventListener("resize", handleResizeOrScroll);
-        window.removeEventListener("scroll", handleResizeOrScroll, true);
-      };
-    }, [open, updatePosition, filteredOptions, selectedValue]);
-
-    const commitSelection = React.useCallback(
-      (nextVal: string) => {
-        if (value === undefined) {
-          setInternalValue(nextVal);
-        }
-        const synthetic: SelectChangeEvent = {
-          target: { value: nextVal, id, name },
-          currentTarget: { value: nextVal, id, name },
-        };
-        onChange?.(synthetic);
-        onValueChange?.(nextVal);
-        setOpen(false);
-        triggerRef.current?.focus();
-      },
-      [value, id, name, onChange, onValueChange],
-    );
-
-    const handleKeyDown = (e: React.KeyboardEvent) => {
-      if (disabled) return;
-      if (!open) {
-        if (
-          e.key === "Enter" ||
-          e.key === " " ||
-          e.key === "ArrowDown" ||
-          e.key === "ArrowUp"
-        ) {
-          e.preventDefault();
-          setOpen(true);
-        }
-        return;
-      }
-      if (e.key === "Escape") {
-        e.preventDefault();
-        setOpen(false);
-        triggerRef.current?.focus();
-      } else if (e.key === "ArrowDown") {
-        e.preventDefault();
-        setActiveIndex((prev) =>
-          filteredOptions.length === 0
-            ? 0
-            : (prev + 1) % filteredOptions.length,
-        );
-      } else if (e.key === "ArrowUp") {
-        e.preventDefault();
-        setActiveIndex((prev) =>
-          filteredOptions.length === 0
-            ? 0
-            : (prev - 1 + filteredOptions.length) % filteredOptions.length,
-        );
-      } else if (e.key === "Enter") {
-        e.preventDefault();
-        const picked = filteredOptions[activeIndex];
-        if (picked && !picked.disabled) {
-          commitSelection(picked.value);
-        }
-      }
+    const trigger = {
+      id,
+      name,
+      "aria-label": ariaLabel,
+      "data-value": selected,
+      className: cn(SELECT_CLASS, className),
     };
-
-    const portalTarget = typeof document !== "undefined" ? document.body : null;
-
-    let flatIdx = -1;
 
     return (
       <span
-        className={cn(
-          "relative inline-flex max-w-full items-center",
-          wrapperClassName,
-        )}
+        className={cn("inline-flex max-w-full items-center", wrapperClassName)}
       >
-        <button
-          ref={setMergedRef}
-          id={id}
-          name={name}
-          type="button"
-          data-value={selectedValue}
-          aria-label={ariaLabel}
-          aria-expanded={open}
-          disabled={disabled}
-          onClick={() => !disabled && setOpen((prev) => !prev)}
-          onKeyDown={handleKeyDown}
-          className={cn(SELECT_CLASS, "min-w-0", className)}
-        >
-          <span className="min-w-0 flex-1 truncate text-left">
-            {selectedOption?.label ?? (selectedValue || placeholder)}
-          </span>
-          <ChevronDown
-            aria-hidden="true"
-            className={cn(
-              "h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform",
-              open && "rotate-180",
-            )}
-          />
-        </button>
-
-        {open &&
-          portalTarget &&
-          createPortal(
-            <div
-              ref={popoverRef}
-              onKeyDown={handleKeyDown}
-              style={{
-                position: "fixed",
-                top: coords.top,
-                left: coords.left,
-                width: coords.width,
-                transform: coords.above ? "translateY(-100%)" : undefined,
-                zIndex: 9999,
-              }}
-              className="overflow-hidden rounded-md border border-border bg-popover text-popover-foreground shadow-xl"
-            >
-              {isSearchable && (
-                <div className="flex items-center gap-1.5 border-b border-border px-2.5 py-1.5">
-                  <Search
-                    aria-hidden="true"
-                    className="h-3.5 w-3.5 shrink-0 text-muted-foreground"
-                  />
-                  <input
-                    ref={searchInputRef}
-                    type="text"
-                    value={query}
-                    onChange={(e) => {
-                      setQuery(e.target.value);
-                      setActiveIndex(0);
-                    }}
-                    placeholder={searchPlaceholder}
-                    className="h-6 w-full bg-transparent text-xs text-foreground placeholder:text-muted-foreground focus:outline-none"
-                  />
-                </div>
-              )}
-
-              <div
-                style={{
-                  maxHeight: coords.maxHeight - (isSearchable ? 40 : 8),
-                }}
-                className="overflow-y-auto p-1"
+        {searchEnabled ? (
+          <Popover open={open} onOpenChange={changeOpen}>
+            <PopoverTrigger asChild>
+              <Button
+                {...trigger}
+                ref={ref}
+                variant="outline"
+                disabled={disabled}
               >
-                {filteredOptions.length === 0 ? (
-                  <div className="px-2.5 py-3 text-center text-xs text-muted-foreground">
-                    No matching options
-                  </div>
-                ) : (
-                  groupedSections.map((section) => (
-                    <div
-                      key={section.group ?? "__ungrouped__"}
-                      className="mb-1 last:mb-0"
-                    >
-                      {section.group && (
-                        <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-                          {section.group}
-                        </div>
-                      )}
-                      {section.items.map((opt) => {
-                        flatIdx += 1;
-                        const isSelected = opt.value === selectedValue;
-                        const isHighlighted = flatIdx === activeIndex;
-                        return (
-                          <button
-                            key={`${section.group ?? ""}:${opt.value}`}
-                            type="button"
-                            aria-pressed={isSelected}
-                            disabled={opt.disabled}
-                            onClick={() =>
-                              !opt.disabled && commitSelection(opt.value)
-                            }
+                <span className="truncate">
+                  {current?.label ?? (selected || placeholder)}
+                </span>
+                <ChevronsUpDown className="size-4 shrink-0 opacity-50" />
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent
+              align="start"
+              aria-label={ariaLabel}
+              className="w-max min-w-[var(--radix-popover-trigger-width)] max-w-[var(--radix-popover-content-available-width)] p-0"
+            >
+              <Command label={ariaLabel ?? "Options"} shouldFilter={false}>
+                <CommandInput
+                  value={query}
+                  onValueChange={setQuery}
+                  placeholder={searchPlaceholder}
+                />
+                <CommandList className="max-h-[min(18rem,var(--radix-popover-content-available-height))]">
+                  <CommandEmpty>No options found.</CommandEmpty>
+                  {groups.map(([group, groupItems]) => (
+                    <CommandGroup key={group ?? ""} heading={group}>
+                      {groupItems.map((option) => (
+                        <CommandItem
+                          key={option.value}
+                          value={`option:${option.value}`}
+                          disabled={option.disabled}
+                          onSelect={() => {
+                            changeSelection(option.value);
+                            changeOpen(false);
+                          }}
+                        >
+                          <Check
+                            aria-hidden="true"
                             className={cn(
-                              "flex w-full items-center justify-between gap-2 rounded-sm px-2 py-1.5 text-left text-xs transition-colors",
-                              isHighlighted &&
-                                "bg-accent text-accent-foreground",
-                              !isHighlighted && "hover:bg-accent/70",
-                              isSelected && "font-medium text-foreground",
-                              opt.disabled && "cursor-not-allowed opacity-50",
+                              "mr-2 size-4",
+                              selected !== option.value && "opacity-0",
                             )}
-                          >
-                            <span className="min-w-0 flex-1 truncate">
-                              {opt.label}
-                            </span>
-                            {isSelected && (
-                              <Check
-                                aria-hidden="true"
-                                className="h-3.5 w-3.5 shrink-0 text-primary"
-                              />
-                            )}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  ))
-                )}
-              </div>
-            </div>,
-            portalTarget,
-          )}
+                          />
+                          {option.label}
+                        </CommandItem>
+                      ))}
+                    </CommandGroup>
+                  ))}
+                </CommandList>
+              </Command>
+            </PopoverContent>
+          </Popover>
+        ) : (
+          <RadixSelect
+            disabled={disabled}
+            value={current ? `option:${selected}` : ""}
+            onValueChange={(next) =>
+              changeSelection(next.slice("option:".length))
+            }
+          >
+            <SelectTrigger
+              {...trigger}
+              ref={ref}
+              className={cn(SELECT_CLASS, "w-auto", className)}
+            >
+              <SelectValue placeholder={selected || placeholder}>
+                {current?.label}
+              </SelectValue>
+            </SelectTrigger>
+            <SelectContent position="popper" align="start">
+              {groups.map(([group, groupItems]) => (
+                <SelectGroup key={group ?? ""}>
+                  {group && <SelectLabel>{group}</SelectLabel>}
+                  {groupItems.map((option) => (
+                    <SelectItem
+                      key={option.value}
+                      value={`option:${option.value}`}
+                      disabled={option.disabled}
+                    >
+                      {option.label}
+                    </SelectItem>
+                  ))}
+                </SelectGroup>
+              ))}
+            </SelectContent>
+          </RadixSelect>
+        )}
       </span>
     );
   },

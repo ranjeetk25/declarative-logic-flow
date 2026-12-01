@@ -1,20 +1,25 @@
+"use client";
+
+import * as LabelPrimitive from "@radix-ui/react-label";
+import { cva } from "class-variance-authority";
 import * as React from "react";
+
 import { cn } from "./cn";
 
-export type LabelProps = React.LabelHTMLAttributes<HTMLLabelElement>;
+const labelVariants = cva(
+  "text-sm font-medium leading-none peer-disabled:cursor-not-allowed peer-disabled:opacity-70",
+);
 
-/** Form field label primitive aligned with Tailwind semantic text tokens. */
-export const Label = React.forwardRef<HTMLLabelElement, LabelProps>(
+const Label = React.forwardRef<HTMLLabelElement, LabelProps>(
   ({ className, ...props }, ref) => (
-    // biome-ignore lint/a11y/noLabelWithoutControl: consumers pass htmlFor or wrap controls inside Label
-    <label
+    <LabelPrimitive.Root
       ref={ref}
-      className={cn(
-        "text-xs font-medium leading-none text-foreground peer-disabled:cursor-not-allowed peer-disabled:opacity-70",
-        className,
-      )}
+      className={cn(labelVariants(), className)}
       {...props}
     />
   ),
 );
-Label.displayName = "Label";
+Label.displayName = LabelPrimitive.Root.displayName;
+
+export { Label };
+export type LabelProps = React.LabelHTMLAttributes<HTMLLabelElement>;

@@ -1,5 +1,14 @@
-import { CircleCheck, GitBranch, ListChecks, Play } from "lucide-react";
+import {
+  BookOpen,
+  CircleCheck,
+  GitBranch,
+  GripHorizontal,
+  GripVertical,
+  ListChecks,
+  Play,
+} from "lucide-react";
 import * as React from "react";
+import { toast } from "sonner";
 import type { BulkRunResult } from "../contract";
 import {
   type EvaluationResult,
@@ -12,6 +21,8 @@ import {
 import { hasFlowCapability } from "../core/ports";
 import { DiagnosticsSidebar } from "./DiagnosticsSidebar";
 import { FlowCanvas } from "./FlowCanvas";
+import { FlowComposition } from "./FlowComposition";
+import { FlowPurpose } from "./FlowPurpose";
 import { PlaygroundDrawer } from "./PlaygroundDrawer";
 import { RuleMatrixEditor } from "./RuleMatrixEditor";
 import { StudioHeader } from "./StudioHeader";
@@ -31,8 +42,10 @@ import type { LogicStudioProps } from "./types";
 import { Button } from "./ui/button";
 import { cn } from "./ui/cn";
 import { Select } from "./ui/select";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "./ui/tabs";
 
 const DRAFT_VIEWS = [
+  { id: "overview", label: "Overview", icon: BookOpen },
   { id: "rules", label: "Rules", icon: ListChecks },
   { id: "graph", label: "Graph", icon: GitBranch },
   { id: "test", label: "Test", icon: Play },
@@ -81,8 +94,16 @@ export function LogicStudio({
     () => (value.logic.initialState ? [value.logic.initialState] : []),
   );
   const [view, setView] =
-    React.useState<(typeof DRAFT_VIEWS)[number]["id"]>("rules");
+    React.useState<(typeof DRAFT_VIEWS)[number]["id"]>("overview");
   const [graphOpened, setGraphOpened] = React.useState(false);
+  const [inspectorWidth, setInspectorWidth] = React.useState(35);
+  const [graphHeight, setGraphHeight] = React.useState(600);
+  const splitRef = React.useRef<HTMLDivElement>(null);
+  const resizeStartRef = React.useRef<{ y: number; height: number } | null>(
+    null,
+  );
+  const clamp = (value: number, min: number, max: number) =>
+    Math.max(min, Math.min(max, value));
   const rulesButtonRef = React.useRef<HTMLButtonElement>(null);
 
   const [snapshot, setSnapshot] = React.useState<FactSnapshot>({
@@ -216,7 +237,9 @@ export function LogicStudio({
     (diag: StaticDiagnostic) => {
       if (readOnly) return;
       const nextDoc = applyGapSuggestion(docRef.current, diag);
+      if (nextDoc === docRef.current) return;
       commitDocument(nextDoc);
+      toast.success("Gap rule applied");
       if (diag.stateId) {
         handleSelectSingleState(diag.stateId);
       }
@@ -259,6 +282,7 @@ export function LogicStudio({
             : onPublish
         }
       />
+      <FlowPurpose document={doc} catalog={catalog} />
       {release && hasFlowCapability(capability, "author") && (
         <StudioReleaseControls
           key={release.state.flowId}
@@ -269,25 +293,27 @@ export function LogicStudio({
         />
       )}
 
-      <div className="min-w-0">
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-border pb-2">
-          <nav
+      <Tabs
+        value={view}
+        onValueChange={(value) => {
+          const next = DRAFT_VIEWS.find(({ id }) => id === value);
+          if (!next) return;
+          setView(next.id);
+          if (next.id === "graph") setGraphOpened(true);
+        }}
+        className="min-w-0"
+      >
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <TabsList
             aria-label="Draft views"
-            className="flex flex-wrap items-center gap-1"
+            className="h-auto min-h-9 flex-wrap justify-start"
           >
             {DRAFT_VIEWS.map(({ id, label, icon: Icon }) => (
-              <Button
+              <TabsTrigger
                 key={id}
                 ref={id === "rules" ? rulesButtonRef : undefined}
-                type="button"
-                size="sm"
-                variant={view === id ? "secondary" : "ghost"}
-                aria-pressed={view === id}
-                onClick={() => {
-                  setView(id);
-                  if (id === "graph") setGraphOpened(true);
-                }}
-                className="h-8 gap-1.5 px-2.5 text-xs"
+                value={id}
+                className="gap-1.5 px-2.5"
               >
                 <Icon aria-hidden="true" className="size-3.5" />
                 {label}
@@ -296,9 +322,9 @@ export function LogicStudio({
                     {diagnostics.length}
                   </span>
                 )}
-              </Button>
+              </TabsTrigger>
             ))}
-          </nav>
+          </TabsList>
           {view === "rules" && Object.keys(doc.logic.states).length > 0 && (
             <div className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
               <span>State</span>
@@ -321,93 +347,243 @@ export function LogicStudio({
           )}
         </div>
 
-        <div
-          hidden={view !== "rules" && view !== "graph"}
-          className={cn(
-            "min-w-0",
-            view === "graph" &&
-              "flex flex-col gap-3 lg:flex-row lg:items-stretch",
-          )}
-        >
-          {graphOpened && (
-            <div
-              hidden={view !== "graph"}
-              className={cn("min-w-0 flex-1", view === "graph" && "flex")}
-            >
-              <FlowCanvas
-                doc={doc}
-                selectedStateId={selectedStateId}
-                selectedStateIds={selectedStateIds}
-                onSelectState={setSelectedStateId}
-                onSelectionChange={setSelectedStateIds}
-                onChangeDocument={commitDocument}
-                onCreateSubflow={onCreateSubflow}
-                diagnostics={diagnostics}
-                coverage={bulkResult?.coverage ?? null}
-                evaluationResult={evaluationResult}
-                readOnly={readOnly}
-                className="min-w-0 flex-1"
+        <TabsContent value={view} className="mt-0 min-w-0">
+          {view === "overview" && (
+            <div className="space-y-4">
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setView("rules")}
+                >
+                  <ListChecks aria-hidden="true" /> Inspect rules
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setView("test")}
+                >
+                  <Play aria-hidden="true" /> Test a scenario
+                </Button>
+              </div>
+              <FlowComposition
+                document={doc}
+                catalog={catalog}
+                subflows={subflows}
               />
             </div>
           )}
-
           <div
+            ref={splitRef}
+            hidden={view !== "rules" && view !== "graph"}
             className={cn(
               "min-w-0",
               view === "graph" &&
-                "lg:max-h-[calc(60vh+6.75rem)] lg:w-[420px] lg:min-w-[320px] lg:max-w-[65%] lg:resize-x lg:overflow-auto",
+                "flex flex-col gap-3 lg:flex-row lg:items-start lg:gap-0",
             )}
           >
-            <RuleMatrixEditor
+            {graphOpened && (
+              <div
+                hidden={view !== "graph"}
+                className={cn(
+                  "min-w-0 flex-1",
+                  view === "graph" && "flex flex-col",
+                )}
+              >
+                <div className="flex min-w-0" style={{ height: graphHeight }}>
+                  <FlowCanvas
+                    doc={doc}
+                    selectedStateId={selectedStateId}
+                    selectedStateIds={selectedStateIds}
+                    onSelectState={setSelectedStateId}
+                    onSelectionChange={setSelectedStateIds}
+                    onChangeDocument={commitDocument}
+                    onCreateSubflow={onCreateSubflow}
+                    diagnostics={diagnostics}
+                    coverage={bulkResult?.coverage ?? null}
+                    evaluationResult={evaluationResult}
+                    readOnly={readOnly}
+                    className="h-full min-w-0 flex-1"
+                  />
+                </div>
+                {/* biome-ignore lint/a11y/useSemanticElements: A focusable, interactive splitter cannot use an hr element. */}
+                <div
+                  role="separator"
+                  aria-label="Resize graph height"
+                  aria-orientation="horizontal"
+                  aria-valuemin={420}
+                  aria-valuemax={1000}
+                  aria-valuenow={graphHeight}
+                  tabIndex={0}
+                  title="Drag or use arrow keys to resize graph height; double-click to reset"
+                  className="flex h-6 cursor-row-resize touch-none items-center justify-center gap-1 rounded bg-muted/50 text-xs text-muted-foreground hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring"
+                  onPointerDown={(event) => {
+                    resizeStartRef.current = {
+                      y: event.clientY,
+                      height: graphHeight,
+                    };
+                    event.currentTarget.setPointerCapture(event.pointerId);
+                  }}
+                  onPointerMove={(event) => {
+                    if (
+                      resizeStartRef.current &&
+                      event.currentTarget.hasPointerCapture(event.pointerId)
+                    ) {
+                      setGraphHeight(
+                        clamp(
+                          resizeStartRef.current.height +
+                            event.clientY -
+                            resizeStartRef.current.y,
+                          420,
+                          1000,
+                        ),
+                      );
+                    }
+                  }}
+                  onPointerUp={() => {
+                    resizeStartRef.current = null;
+                  }}
+                  onPointerCancel={() => {
+                    resizeStartRef.current = null;
+                  }}
+                  onDoubleClick={() => setGraphHeight(600)}
+                  onKeyDown={(event) => {
+                    if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+                      event.preventDefault();
+                      setGraphHeight((height) =>
+                        clamp(
+                          height + (event.key === "ArrowDown" ? 20 : -20),
+                          420,
+                          1000,
+                        ),
+                      );
+                    } else if (event.key === "Home" || event.key === "End") {
+                      event.preventDefault();
+                      setGraphHeight(event.key === "Home" ? 420 : 1000);
+                    }
+                  }}
+                >
+                  <GripHorizontal className="h-4 w-4" aria-hidden="true" />
+                  <span>Drag to resize graph</span>
+                </div>
+              </div>
+            )}
+
+            {view === "graph" && graphOpened && (
+              // biome-ignore lint/a11y/useSemanticElements: A focusable, interactive splitter cannot use an hr element.
+              <div
+                role="separator"
+                aria-label="Resize graph and inspector"
+                aria-orientation="vertical"
+                aria-valuemin={25}
+                aria-valuemax={65}
+                aria-valuenow={inspectorWidth}
+                aria-valuetext={`Inspector ${Math.round(inspectorWidth)} percent wide`}
+                tabIndex={0}
+                title="Drag or use arrow keys to resize panels; double-click to reset"
+                className="hidden w-5 shrink-0 cursor-col-resize touch-none items-center justify-center self-stretch rounded bg-muted/50 text-muted-foreground hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring lg:flex"
+                onPointerDown={(event) =>
+                  event.currentTarget.setPointerCapture(event.pointerId)
+                }
+                onPointerMove={(event) => {
+                  if (
+                    !event.currentTarget.hasPointerCapture(event.pointerId) ||
+                    !splitRef.current
+                  )
+                    return;
+                  const bounds = splitRef.current.getBoundingClientRect();
+                  setInspectorWidth(
+                    clamp(
+                      ((bounds.right - event.clientX) / bounds.width) * 100,
+                      25,
+                      65,
+                    ),
+                  );
+                }}
+                onDoubleClick={() => setInspectorWidth(35)}
+                onKeyDown={(event) => {
+                  if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+                    event.preventDefault();
+                    setInspectorWidth((width) =>
+                      clamp(
+                        width + (event.key === "ArrowLeft" ? 5 : -5),
+                        25,
+                        65,
+                      ),
+                    );
+                  } else if (event.key === "Home" || event.key === "End") {
+                    event.preventDefault();
+                    setInspectorWidth(event.key === "Home" ? 65 : 25);
+                  }
+                }}
+              >
+                <GripVertical className="h-4 w-4" aria-hidden="true" />
+              </div>
+            )}
+            <div
+              className={cn(
+                "min-w-0",
+                view === "graph" &&
+                  "lg:max-h-[var(--graph-height)] lg:w-[var(--inspector-width)] lg:overflow-auto",
+              )}
+              style={
+                {
+                  "--inspector-width": `${inspectorWidth}%`,
+                  "--graph-height": `${graphHeight}px`,
+                } as React.CSSProperties
+              }
+            >
+              <RuleMatrixEditor
+                doc={doc}
+                stateId={selectedStateId}
+                catalog={catalog}
+                onChangeDocument={commitDocument}
+                diagnostics={diagnostics}
+                coverage={bulkResult?.coverage ?? null}
+                availableSubflows={availableSubflows}
+                onOpenSubflow={onOpenSubflow}
+                onSelectState={handleSelectSingleState}
+                readOnly={readOnly}
+              />
+            </div>
+          </div>
+
+          <div hidden={view !== "test"}>
+            <PlaygroundDrawer
               doc={doc}
-              stateId={selectedStateId}
               catalog={catalog}
-              onChangeDocument={commitDocument}
+              subflows={subflows}
+              snapshot={snapshot}
+              onChangeSnapshot={setSnapshot}
+              evaluationResult={evaluationResult}
+              onEvaluationResult={setEvaluationResult}
+              bulkResult={bulkResult}
+              onBulkResult={setBulkResult}
+              onSelectState={openStateRules}
+              onLoadRealSnapshot={
+                hasFlowCapability(capability, "debugger")
+                  ? onLoadRealSnapshot
+                  : undefined
+              }
+              onVerifyApiParity={onVerifyApiParity}
+            />
+          </div>
+          <div hidden={view !== "diagnostics"}>
+            <DiagnosticsSidebar
+              doc={doc}
+              catalog={catalog}
               diagnostics={diagnostics}
-              coverage={bulkResult?.coverage ?? null}
-              availableSubflows={availableSubflows}
-              onOpenSubflow={onOpenSubflow}
-              onSelectState={handleSelectSingleState}
+              onSelectState={openStateRules}
+              onApplyGapSuggestion={(diagnostic) => {
+                handleApplyGapSuggestion(diagnostic);
+                setView("rules");
+                rulesButtonRef.current?.focus();
+              }}
               readOnly={readOnly}
             />
           </div>
-        </div>
-
-        <div hidden={view !== "test"}>
-          <PlaygroundDrawer
-            doc={doc}
-            catalog={catalog}
-            subflows={subflows}
-            snapshot={snapshot}
-            onChangeSnapshot={setSnapshot}
-            evaluationResult={evaluationResult}
-            onEvaluationResult={setEvaluationResult}
-            bulkResult={bulkResult}
-            onBulkResult={setBulkResult}
-            onSelectState={openStateRules}
-            onLoadRealSnapshot={
-              hasFlowCapability(capability, "debugger")
-                ? onLoadRealSnapshot
-                : undefined
-            }
-            onVerifyApiParity={onVerifyApiParity}
-          />
-        </div>
-        <div hidden={view !== "diagnostics"}>
-          <DiagnosticsSidebar
-            doc={doc}
-            catalog={catalog}
-            diagnostics={diagnostics}
-            onSelectState={openStateRules}
-            onApplyGapSuggestion={(diagnostic) => {
-              handleApplyGapSuggestion(diagnostic);
-              setView("rules");
-              rulesButtonRef.current?.focus();
-            }}
-            readOnly={readOnly}
-          />
-        </div>
-      </div>
+        </TabsContent>
+      </Tabs>
     </div>
   );
 }

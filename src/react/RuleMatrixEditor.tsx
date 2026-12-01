@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowLeft,
   ArrowRight,
@@ -52,14 +53,43 @@ import {
   updateStepTransition,
 } from "./studioState";
 import type { LogicStudioProps } from "./types";
+import {
+  Accordion,
+  AccordionContent,
+  AccordionItem,
+  AccordionTrigger,
+} from "./ui/accordion";
+import { Alert } from "./ui/alert";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "./ui/card";
 import { cn } from "./ui/cn";
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "./ui/collapsible";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "./ui/dialog";
 import { Input } from "./ui/input";
 import { Label } from "./ui/label";
 import { SELECT_CLASS, Select } from "./ui/select";
 import { Switch } from "./ui/switch";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "./ui/table";
 import { Textarea } from "./ui/textarea";
 
 // Shared SELECT_CLASS imported from ./ui/select
@@ -721,60 +751,75 @@ function DecisionTableView({
       </div>
 
       {gapDiagnostics.length > 0 && (
-        <details className="rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5">
-          <summary className="cursor-pointer text-xs font-medium text-amber-800 dark:text-amber-300">
-            {gapDiagnostics.length} uncovered domain{" "}
-            {gapDiagnostics.length === 1 ? "gap" : "gaps"}
-          </summary>
-          {gapDiagnostics.map((diag, idx) => (
-            <div
-              key={`${diag.code}-${idx}`}
-              className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded border border-amber-500/30 bg-background/80 p-2 text-xs"
+        <Alert variant="warning" role="note">
+          <AlertTriangle aria-hidden="true" />
+          <Collapsible>
+            <CollapsibleTrigger asChild>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-auto gap-1 px-1 py-1 text-sm [&[data-state=open]>svg]:rotate-180"
+              >
+                <ChevronDown aria-hidden="true" />
+                {gapDiagnostics.length} uncovered domain{" "}
+                {gapDiagnostics.length === 1 ? "gap" : "gaps"}
+              </Button>
+            </CollapsibleTrigger>
+            <CollapsibleContent
+              forceMount
+              className="data-[state=closed]:hidden"
             >
-              <div className="flex flex-col gap-0.5">
-                <span>{diag.message}</span>
-                {diag.gapSuggestion && (
-                  <span className="font-mono text-[11px] text-muted-foreground">
-                    {Object.entries(diag.gapSuggestion)
-                      .map(
-                        ([col, pred]) =>
-                          `${col}: ${formatPredicateSummary(pred, catalog)}`,
-                      )
-                      .join(" | ")}
-                  </span>
-                )}
-              </div>
-              {!readOnly && (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  className="h-7 px-2.5 text-xs"
-                  onClick={() =>
-                    onChangeDocument(applyGapSuggestion(doc, diag))
-                  }
+              {gapDiagnostics.map((diag, idx) => (
+                <div
+                  key={`${diag.code}-${idx}`}
+                  className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded border border-border bg-background p-2 text-xs"
                 >
-                  <Sparkles className="mr-1 h-3 w-3" />
-                  Fill Gap Row
-                </Button>
-              )}
-            </div>
-          ))}
-        </details>
+                  <div className="flex flex-col gap-0.5">
+                    <span>{diag.message}</span>
+                    {diag.gapSuggestion && (
+                      <span className="font-mono text-[11px] text-muted-foreground">
+                        {Object.entries(diag.gapSuggestion)
+                          .map(
+                            ([col, pred]) =>
+                              `${col}: ${formatPredicateSummary(pred, catalog)}`,
+                          )
+                          .join(" | ")}
+                      </span>
+                    )}
+                  </div>
+                  {!readOnly && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-7 px-2.5 text-xs"
+                      onClick={() =>
+                        onChangeDocument(applyGapSuggestion(doc, diag))
+                      }
+                    >
+                      <Sparkles className="mr-1 h-3 w-3" />
+                      Fill Gap Row
+                    </Button>
+                  )}
+                </div>
+              ))}
+            </CollapsibleContent>
+          </Collapsible>
+        </Alert>
       )}
 
-      <div className="overflow-x-auto rounded-md border border-border">
-        <table className="w-full border-collapse text-left text-xs">
-          <thead className="bg-muted/40 text-[11px] font-semibold">
-            <tr className="border-b border-border">
-              <th className="p-2">Row</th>
+      <div className="rounded-md border">
+        <Table className="w-full border-collapse text-left text-xs">
+          <TableHeader className="bg-muted/40 text-[11px] font-semibold">
+            <TableRow className="border-b border-border">
+              <TableHead className="p-2">Row</TableHead>
               {table.hitPolicy === "PRIORITY" && (
-                <th className="p-2">Priority</th>
+                <TableHead className="p-2">Priority</TableHead>
               )}
               {table.inputs.map((colKey, colIdx) => {
                 const def = catalog.facts[colKey];
                 return (
-                  <th key={colKey} className="min-w-[160px] p-2">
+                  <TableHead key={colKey} className="min-w-[160px] p-2">
                     <div className="flex items-center justify-between gap-1">
                       <div className="flex flex-col">
                         <span>{def?.label ?? colKey}</span>
@@ -784,7 +829,9 @@ function DecisionTableView({
                       </div>
                       {!readOnly && (
                         <div className="flex items-center gap-0.5">
-                          <button
+                          <Button
+                            variant="ghost"
+                            size="sm"
                             type="button"
                             disabled={colIdx === 0}
                             onClick={() =>
@@ -798,11 +845,13 @@ function DecisionTableView({
                               )
                             }
                             aria-label={`Move column ${colKey} left`}
-                            className="rounded p-0.5 hover:bg-accent disabled:opacity-30"
+                            className="h-auto p-0 rounded p-0.5 hover:bg-accent disabled:opacity-30"
                           >
                             <ArrowLeft className="h-3 w-3" />
-                          </button>
-                          <button
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="sm"
                             type="button"
                             disabled={colIdx === table.inputs.length - 1}
                             onClick={() =>
@@ -816,11 +865,13 @@ function DecisionTableView({
                               )
                             }
                             aria-label={`Move column ${colKey} right`}
-                            className="rounded p-0.5 hover:bg-accent disabled:opacity-30"
+                            className="h-auto p-0 rounded p-0.5 hover:bg-accent disabled:opacity-30"
                           >
                             <ArrowRight className="h-3 w-3" />
-                          </button>
-                          <button
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="sm"
                             type="button"
                             onClick={() =>
                               onChangeDocument(
@@ -828,27 +879,29 @@ function DecisionTableView({
                               )
                             }
                             aria-label={`Remove column ${colKey}`}
-                            className="rounded p-0.5 text-destructive hover:bg-destructive/10"
+                            className="h-auto p-0 rounded p-0.5 text-destructive hover:bg-destructive/10"
                           >
                             <Trash2 className="h-3 w-3" />
-                          </button>
+                          </Button>
                         </div>
                       )}
                     </div>
-                  </th>
+                  </TableHead>
                 );
               })}
-              <th className="min-w-[130px] p-2">Target</th>
-              <th className="min-w-[160px] p-2">Output</th>
-              {coverage && <th className="min-w-[120px] p-2">Coverage</th>}
-              {!readOnly && <th className="p-2">Actions</th>}
-            </tr>
-          </thead>
+              <TableHead className="min-w-[130px] p-2">Target</TableHead>
+              <TableHead className="min-w-[160px] p-2">Output</TableHead>
+              {coverage && (
+                <TableHead className="min-w-[120px] p-2">Coverage</TableHead>
+              )}
+              {!readOnly && <TableHead className="p-2">Actions</TableHead>}
+            </TableRow>
+          </TableHeader>
 
-          <tbody>
+          <TableBody>
             {table.rows.length === 0 ? (
-              <tr>
-                <td
+              <TableRow>
+                <TableCell
                   colSpan={
                     3 +
                     table.inputs.length +
@@ -859,8 +912,8 @@ function DecisionTableView({
                   className="p-4 text-center text-xs text-muted-foreground"
                 >
                   No rows yet. Add a row to define decision matrix rules.
-                </td>
-              </tr>
+                </TableCell>
+              </TableRow>
             ) : (
               table.rows.map((row, rowIdx) => {
                 const rowCov = lookupRowCoverage(coverage, stateId, row.id);
@@ -875,13 +928,13 @@ function DecisionTableView({
 
                 return (
                   <React.Fragment key={row.id}>
-                    <tr
+                    <TableRow
                       className={cn(
                         "border-b border-border align-top",
                         row.enabled === false && "opacity-50",
                       )}
                     >
-                      <td className="p-2">
+                      <TableCell className="p-2">
                         <div className="flex flex-col gap-1">
                           <div className="flex items-center gap-1.5">
                             <Switch
@@ -915,10 +968,10 @@ function DecisionTableView({
                             className="h-6 w-28 text-[11px]"
                           />
                         </div>
-                      </td>
+                      </TableCell>
 
                       {table.hitPolicy === "PRIORITY" && (
-                        <td className="p-2">
+                        <TableCell className="p-2">
                           <Input
                             type="number"
                             aria-label={`Row ${row.id} priority`}
@@ -934,7 +987,7 @@ function DecisionTableView({
                             }}
                             className="h-7 w-16 text-xs"
                           />
-                        </td>
+                        </TableCell>
                       )}
 
                       {table.inputs.map((colKey) => {
@@ -949,8 +1002,10 @@ function DecisionTableView({
                           activeCell.colKey === colKey;
 
                         return (
-                          <td key={colKey} className="p-2">
-                            <button
+                          <TableCell key={colKey} className="p-2">
+                            <Button
+                              variant="ghost"
+                              size="sm"
                               type="button"
                               aria-expanded={isOpen}
                               onClick={() =>
@@ -959,19 +1014,19 @@ function DecisionTableView({
                                 )
                               }
                               className={cn(
-                                "w-full rounded-md border px-2 py-1 text-left text-[11px] transition-colors",
+                                "h-auto p-0 w-full rounded-md border px-2 py-1 text-left text-[11px] transition-colors",
                                 isOpen
                                   ? "border-primary bg-primary/10 font-medium"
                                   : "border-border bg-background hover:bg-accent",
                               )}
                             >
                               {formatPredicateSummary(cell, catalog)}
-                            </button>
-                          </td>
+                            </Button>
+                          </TableCell>
                         );
                       })}
 
-                      <td className="p-2">
+                      <TableCell className="p-2">
                         <StateTargetSelect
                           ariaLabel={`Target for row ${row.id}`}
                           value={row.target}
@@ -986,9 +1041,9 @@ function DecisionTableView({
                             )
                           }
                         />
-                      </td>
+                      </TableCell>
 
-                      <td className="p-2">
+                      <TableCell className="p-2">
                         <JsonRecordInput
                           label={`Row ${row.id} output`}
                           value={row.output}
@@ -1016,10 +1071,10 @@ function DecisionTableView({
                             }
                           />
                         )}
-                      </td>
+                      </TableCell>
 
                       {coverage && (
-                        <td className="p-2">
+                        <TableCell className="p-2">
                           <div className="flex flex-col gap-1">
                             <Badge
                               variant={rowCov.isDead ? "warning" : "success"}
@@ -1038,13 +1093,15 @@ function DecisionTableView({
                               </Badge>
                             )}
                           </div>
-                        </td>
+                        </TableCell>
                       )}
 
                       {!readOnly && (
-                        <td className="p-2">
+                        <TableCell className="p-2">
                           <div className="flex items-center gap-0.5">
-                            <button
+                            <Button
+                              variant="ghost"
+                              size="sm"
                               type="button"
                               disabled={rowIdx === 0}
                               onClick={() =>
@@ -1058,11 +1115,13 @@ function DecisionTableView({
                                 )
                               }
                               aria-label={`Move row ${row.id} up`}
-                              className="rounded p-1 hover:bg-accent disabled:opacity-30"
+                              className="h-auto p-0 rounded p-1 hover:bg-accent disabled:opacity-30"
                             >
                               <ArrowUp className="h-3.5 w-3.5" />
-                            </button>
-                            <button
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="sm"
                               type="button"
                               disabled={rowIdx === table.rows.length - 1}
                               onClick={() =>
@@ -1076,11 +1135,13 @@ function DecisionTableView({
                                 )
                               }
                               aria-label={`Move row ${row.id} down`}
-                              className="rounded p-1 hover:bg-accent disabled:opacity-30"
+                              className="h-auto p-0 rounded p-1 hover:bg-accent disabled:opacity-30"
                             >
                               <ArrowDown className="h-3.5 w-3.5" />
-                            </button>
-                            <button
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="sm"
                               type="button"
                               onClick={() =>
                                 onChangeDocument(
@@ -1088,18 +1149,18 @@ function DecisionTableView({
                                 )
                               }
                               aria-label={`Delete row ${row.id}`}
-                              className="rounded p-1 text-destructive hover:bg-destructive/10"
+                              className="h-auto p-0 rounded p-1 text-destructive hover:bg-destructive/10"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
-                            </button>
+                            </Button>
                           </div>
-                        </td>
+                        </TableCell>
                       )}
-                    </tr>
+                    </TableRow>
 
                     {activeRowCell && (
-                      <tr className="border-b border-border bg-muted/25">
-                        <td
+                      <TableRow className="border-b border-border bg-muted/25">
+                        <TableCell
                           colSpan={
                             3 +
                             table.inputs.length +
@@ -1145,15 +1206,15 @@ function DecisionTableView({
                               }
                             />
                           </div>
-                        </td>
-                      </tr>
+                        </TableCell>
+                      </TableRow>
                     )}
                   </React.Fragment>
                 );
               })
             )}
-          </tbody>
-        </table>
+          </TableBody>
+        </Table>
       </div>
 
       <JsonRecordInput
@@ -1368,13 +1429,21 @@ export function RuleMatrixEditor({
   className,
 }: RuleMatrixEditorProps): React.JSX.Element {
   const uid = React.useId();
+  const [deleteOpen, setDeleteOpen] = React.useState(false);
+  const cancelDeleteRef = React.useRef<HTMLButtonElement>(null);
   const pendingBranchRule = React.useRef<string | undefined>(undefined);
+  const [openBranchRules, setOpenBranchRules] = React.useState<{
+    stateId: string;
+    ruleIds: string[];
+  } | null>(null);
   const stateIds = Object.keys(doc.logic.states);
   const resolvedStateId =
     stateId && Object.hasOwn(doc.logic.states, stateId)
       ? stateId
       : doc.logic.initialState;
   const state: LogicStateNode | undefined = doc.logic.states[resolvedStateId];
+  const openRuleIds =
+    openBranchRules?.stateId === resolvedStateId ? openBranchRules.ruleIds : [];
 
   if (!state) {
     return (
@@ -1427,8 +1496,16 @@ export function RuleMatrixEditor({
                     const nextDocument = addBranchRule(doc, resolvedStateId);
                     const nextState =
                       nextDocument.logic.states[resolvedStateId];
-                    if (nextState?.kind === "branch") {
-                      pendingBranchRule.current = nextState.rules.at(-1)?.id;
+                    const ruleId =
+                      nextState?.kind === "branch"
+                        ? nextState.rules.at(-1)?.id
+                        : undefined;
+                    if (ruleId) {
+                      pendingBranchRule.current = ruleId;
+                      setOpenBranchRules({
+                        stateId: resolvedStateId,
+                        ruleIds: [...openRuleIds, ruleId],
+                      });
                     }
                     onChangeDocument(nextDocument);
                   }}
@@ -1439,161 +1516,178 @@ export function RuleMatrixEditor({
               )}
             </div>
 
-            {state.rules.map((rule, index) => (
-              <details
-                key={rule.id}
-                ref={(element) => {
-                  if (element && rule.id === pendingBranchRule.current) {
-                    pendingBranchRule.current = undefined;
-                    element.open = true;
-                    element.querySelector("summary")?.focus();
-                  }
-                }}
-                className="group rounded-md border border-border bg-card"
-              >
-                <summary className="grid cursor-pointer list-none grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-2 rounded-md px-3 py-2.5 text-xs hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:grid-cols-[2rem_minmax(0,1fr)_minmax(10rem,1fr)_auto] [&::-webkit-details-marker]:hidden">
-                  <span
-                    aria-label={`Priority ${index + 1}`}
-                    className="pt-0.5 font-mono tabular-nums text-muted-foreground"
+            <Accordion
+              type="multiple"
+              value={openRuleIds}
+              onValueChange={(ruleIds) =>
+                setOpenBranchRules({ stateId: resolvedStateId, ruleIds })
+              }
+              className="grid gap-2"
+            >
+              {state.rules.map((rule, index) => (
+                <AccordionItem
+                  key={rule.id}
+                  value={rule.id}
+                  className="min-w-0 rounded-md border bg-card"
+                >
+                  <AccordionTrigger
+                    ref={(element) => {
+                      if (element && rule.id === pendingBranchRule.current) {
+                        pendingBranchRule.current = undefined;
+                        element.focus();
+                      }
+                    }}
+                    className="grid w-full min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-2 rounded-md px-3 py-2.5 text-xs hover:bg-muted/50 hover:no-underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:grid-cols-[2rem_minmax(0,1fr)_minmax(10rem,1fr)_auto] [&>svg]:col-start-3 [&>svg]:row-start-1 sm:[&>svg]:col-start-4"
                   >
-                    {index + 1}
-                  </span>
-                  <span className="min-w-0 break-words">
-                    <span className="font-medium">{rule.label ?? rule.id}</span>
-                    {rule.enabled === false && (
-                      <span className="ml-2 text-muted-foreground">
-                        Disabled
-                      </span>
-                    )}
-                    <span className="mt-0.5 block text-muted-foreground">
-                      When {describeConditionNode(rule.when, catalog)}
+                    <span
+                      aria-label={`Priority ${index + 1}`}
+                      className="pt-0.5 font-mono tabular-nums text-muted-foreground"
+                    >
+                      {index + 1}
                     </span>
-                  </span>
-                  <span className="col-start-2 row-start-2 min-w-0 break-words text-muted-foreground sm:col-start-3 sm:row-start-1 sm:pt-0.5">
-                    Use{" "}
-                    <span className="font-medium text-foreground">
-                      {doc.logic.states[rule.target]?.label ?? rule.target}
-                    </span>
-                  </span>
-                  <ChevronDown
-                    aria-hidden="true"
-                    className="col-start-3 row-start-1 mt-0.5 size-4 text-muted-foreground group-open:rotate-180 sm:col-start-4"
-                  />
-                </summary>
-                <div className="flex flex-col gap-2 border-t border-border p-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Switch
-                        aria-label={`Enable rule ${rule.id}`}
-                        checked={rule.enabled !== false}
-                        disabled={readOnly}
-                        onCheckedChange={(checked) =>
-                          onChangeDocument(
-                            updateBranchRule(doc, resolvedStateId, rule.id, {
-                              enabled: checked,
-                            }),
-                          )
-                        }
-                      />
-                      <Badge
-                        variant="outline"
-                        className="font-mono text-[11px]"
-                      >
-                        {rule.id}
-                      </Badge>
-                      <Input
-                        aria-label={`Rule ${rule.id} label`}
-                        value={rule.label ?? ""}
-                        placeholder="Rule label"
-                        disabled={readOnly}
-                        onChange={(e) =>
-                          onChangeDocument(
-                            updateBranchRule(doc, resolvedStateId, rule.id, {
-                              label: e.target.value || undefined,
-                            }),
-                          )
-                        }
-                        className="h-7 w-44 text-xs"
-                      />
-                      <span className="text-xs text-muted-foreground">
-                        -&gt;
+                    <span className="min-w-0 break-words">
+                      <span className="font-medium">
+                        {rule.label ?? rule.id}
                       </span>
-                      <StateTargetSelect
-                        ariaLabel={`Target for rule ${rule.id}`}
-                        value={rule.target}
-                        stateIds={stateIds}
-                        readOnly={readOnly}
-                        onChange={(target) => {
-                          if (!target) return;
-                          onChangeDocument(
-                            updateBranchRule(doc, resolvedStateId, rule.id, {
-                              target,
-                            }),
-                          );
-                        }}
-                      />
+                      {rule.enabled === false && (
+                        <span className="ml-2 text-muted-foreground">
+                          Disabled
+                        </span>
+                      )}
+                      <span className="mt-0.5 block text-muted-foreground">
+                        When {describeConditionNode(rule.when, catalog)}
+                      </span>
+                    </span>
+                    <span className="col-start-2 row-start-2 min-w-0 break-words text-muted-foreground sm:col-start-3 sm:row-start-1 sm:pt-0.5">
+                      Use{" "}
+                      <span className="font-medium text-foreground">
+                        {doc.logic.states[rule.target]?.label ?? rule.target}
+                      </span>
+                    </span>
+                  </AccordionTrigger>
+                  <AccordionContent
+                    forceMount
+                    style={
+                      openRuleIds.includes(rule.id)
+                        ? undefined
+                        : { display: "none" }
+                    }
+                    className="flex flex-col gap-2 border-t p-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Switch
+                          aria-label={`Enable rule ${rule.id}`}
+                          checked={rule.enabled !== false}
+                          disabled={readOnly}
+                          onCheckedChange={(checked) =>
+                            onChangeDocument(
+                              updateBranchRule(doc, resolvedStateId, rule.id, {
+                                enabled: checked,
+                              }),
+                            )
+                          }
+                        />
+                        <Badge
+                          variant="outline"
+                          className="font-mono text-[11px]"
+                        >
+                          {rule.id}
+                        </Badge>
+                        <Input
+                          aria-label={`Rule ${rule.id} label`}
+                          value={rule.label ?? ""}
+                          placeholder="Rule label"
+                          disabled={readOnly}
+                          onChange={(e) =>
+                            onChangeDocument(
+                              updateBranchRule(doc, resolvedStateId, rule.id, {
+                                label: e.target.value || undefined,
+                              }),
+                            )
+                          }
+                          className="h-7 w-44 text-xs"
+                        />
+                        <span className="text-xs text-muted-foreground">
+                          -&gt;
+                        </span>
+                        <StateTargetSelect
+                          ariaLabel={`Target for rule ${rule.id}`}
+                          value={rule.target}
+                          stateIds={stateIds}
+                          readOnly={readOnly}
+                          onChange={(target) => {
+                            if (!target) return;
+                            onChangeDocument(
+                              updateBranchRule(doc, resolvedStateId, rule.id, {
+                                target,
+                              }),
+                            );
+                          }}
+                        />
+                      </div>
+                      {!readOnly && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          className="h-7 px-1.5 text-destructive"
+                          aria-label={`Delete rule ${rule.id}`}
+                          onClick={() =>
+                            onChangeDocument(
+                              removeBranchRule(doc, resolvedStateId, rule.id),
+                            )
+                          }
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </Button>
+                      )}
                     </div>
-                    {!readOnly && (
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="ghost"
-                        className="h-7 px-1.5 text-destructive"
-                        aria-label={`Delete rule ${rule.id}`}
-                        onClick={() =>
-                          onChangeDocument(
-                            removeBranchRule(doc, resolvedStateId, rule.id),
-                          )
-                        }
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </Button>
-                    )}
-                  </div>
 
-                  <ConditionBuilder
-                    value={rule.when}
-                    catalog={catalog}
-                    derivedFacts={doc.logic.variables.derived}
-                    readOnly={readOnly}
-                    onChange={(when) =>
-                      onChangeDocument(
-                        updateBranchRule(doc, resolvedStateId, rule.id, {
-                          when,
-                        }),
-                      )
-                    }
-                  />
-
-                  <JsonRecordInput
-                    label={`Rule ${rule.id} output`}
-                    value={rule.output}
-                    readOnly={readOnly}
-                    onChange={(output) =>
-                      onChangeDocument(
-                        updateBranchRule(doc, resolvedStateId, rule.id, {
-                          output,
-                        }),
-                      )
-                    }
-                  />
-                  {(!readOnly || rule.outputExpressions) && (
-                    <OutputExpressionsInput
-                      label="Computed output"
-                      value={rule.outputExpressions}
+                    <ConditionBuilder
+                      value={rule.when}
+                      catalog={catalog}
+                      derivedFacts={doc.logic.variables.derived}
                       readOnly={readOnly}
-                      onChange={(outputExpressions) =>
+                      onChange={(when) =>
                         onChangeDocument(
                           updateBranchRule(doc, resolvedStateId, rule.id, {
-                            outputExpressions,
+                            when,
                           }),
                         )
                       }
                     />
-                  )}
-                </div>
-              </details>
-            ))}
+
+                    <JsonRecordInput
+                      label={`Rule ${rule.id} output`}
+                      value={rule.output}
+                      readOnly={readOnly}
+                      onChange={(output) =>
+                        onChangeDocument(
+                          updateBranchRule(doc, resolvedStateId, rule.id, {
+                            output,
+                          }),
+                        )
+                      }
+                    />
+                    {(!readOnly || rule.outputExpressions) && (
+                      <OutputExpressionsInput
+                        label="Computed output"
+                        value={rule.outputExpressions}
+                        readOnly={readOnly}
+                        onChange={(outputExpressions) =>
+                          onChangeDocument(
+                            updateBranchRule(doc, resolvedStateId, rule.id, {
+                              outputExpressions,
+                            }),
+                          )
+                        }
+                      />
+                    )}
+                  </AccordionContent>
+                </AccordionItem>
+              ))}
+            </Accordion>
 
             <div className="flex flex-col gap-2 rounded-md border border-border bg-muted/20 p-2.5">
               <div className="flex flex-wrap items-center gap-2">
@@ -1622,11 +1716,21 @@ export function RuleMatrixEditor({
               {(!readOnly ||
                 state.defaultOutput ||
                 state.defaultOutputExpressions) && (
-                <details>
-                  <summary className="cursor-pointer text-xs font-medium">
-                    Fallback output
-                  </summary>
-                  <div className="mt-2 grid gap-2 md:grid-cols-2">
+                <Collapsible>
+                  <CollapsibleTrigger asChild>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-auto gap-1 px-1 py-1 text-xs [&[data-state=open]>svg]:rotate-180"
+                    >
+                      <ChevronDown aria-hidden="true" />
+                      Fallback output
+                    </Button>
+                  </CollapsibleTrigger>
+                  <CollapsibleContent
+                    forceMount
+                    className="mt-2 grid gap-2 md:grid-cols-2 data-[state=closed]:hidden"
+                  >
                     <JsonRecordInput
                       label="Default Output"
                       value={state.defaultOutput}
@@ -1655,8 +1759,8 @@ export function RuleMatrixEditor({
                         }
                       />
                     )}
-                  </div>
-                </details>
+                  </CollapsibleContent>
+                </Collapsible>
               )}
             </div>
           </div>
@@ -2140,8 +2244,8 @@ export function RuleMatrixEditor({
                 </div>
               )}
 
-              <div className="flex items-end gap-2">
-                <div className="flex flex-1 flex-col gap-1">
+              <div className="flex flex-wrap items-end gap-2">
+                <div className="flex min-w-[10rem] flex-1 flex-col gap-1">
                   <Label htmlFor={`${uid}-sf-flowid`} className="text-[11px]">
                     flowId
                   </Label>
@@ -2419,7 +2523,7 @@ export function RuleMatrixEditor({
           </div>
 
           {!readOnly && (
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-2">
               <Input
                 aria-label="State label"
                 value={state.label ?? ""}
@@ -2432,14 +2536,14 @@ export function RuleMatrixEditor({
                     }),
                   )
                 }
-                className="h-7 w-44 text-xs"
+                className="h-8 w-44 max-w-full text-xs"
               />
               {doc.logic.initialState !== resolvedStateId && (
                 <Button
                   type="button"
                   size="sm"
                   variant="outline"
-                  className="h-7 px-2 text-xs"
+                  className="h-8 px-2.5 text-xs"
                   onClick={() =>
                     onChangeDocument(setInitialState(doc, resolvedStateId))
                   }
@@ -2448,20 +2552,49 @@ export function RuleMatrixEditor({
                 </Button>
               )}
               {stateIds.length > 1 && (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  className="h-7 px-2 text-xs text-destructive"
-                  onClick={() => {
-                    const nextDoc = removeState(doc, resolvedStateId);
-                    onChangeDocument(nextDoc);
-                    onSelectState?.(nextDoc.logic.initialState);
-                  }}
-                >
-                  <Trash2 className="mr-1 h-3.5 w-3.5" />
-                  Delete State
-                </Button>
+                <Dialog open={deleteOpen} onOpenChange={setDeleteOpen}>
+                  <DialogTrigger asChild>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-8 border-danger/40 bg-danger/10 px-2.5 text-xs text-danger-foreground hover:bg-danger/20 hover:text-danger-foreground"
+                    >
+                      <Trash2 className="mr-1 h-3.5 w-3.5" />
+                      Delete State
+                    </Button>
+                  </DialogTrigger>
+                  <DialogContent
+                    onOpenAutoFocus={(event) => {
+                      event.preventDefault();
+                      cancelDeleteRef.current?.focus();
+                    }}
+                  >
+                    <DialogHeader>
+                      <DialogTitle>Delete state?</DialogTitle>
+                      <DialogDescription>
+                        Delete {state.label ?? resolvedStateId} from this flow?
+                      </DialogDescription>
+                    </DialogHeader>
+                    <DialogFooter>
+                      <Button ref={cancelDeleteRef} variant="outline" onClick={() => setDeleteOpen(false)}>
+                        Cancel
+                      </Button>
+                      <Button
+                        variant="outline"
+                        className="border-danger/40 bg-danger/10 text-danger-foreground hover:bg-danger/20 hover:text-danger-foreground"
+                        onClick={() => {
+                          const nextDoc = removeState(doc, resolvedStateId);
+                          setDeleteOpen(false);
+                          onChangeDocument(nextDoc);
+                          onSelectState?.(nextDoc.logic.initialState);
+                        }}
+                      >
+                        Delete State
+                      </Button>
+                    </DialogFooter>
+                  </DialogContent>
+                </Dialog>
               )}
             </div>
           )}

@@ -934,13 +934,12 @@ describe("Track C React Studio SSR rendering", () => {
 
     expect(editableHtml).toContain("Admissions Routing");
     expect(editableHtml).toContain("Slot Window Gate");
-    expect(editableHtml).toContain("Share #pako");
-    expect(editableHtml).toContain("Export QA Pack");
+    expect(editableHtml).toMatch(/aria-haspopup="menu"[^>]*>Export/);
     expect(editableHtml).toContain("Load Real Snapshot");
     expect(editableHtml).toContain("Verify API Parity");
     expect(editableHtml).toContain("Static Analysis");
     expect(editableHtml).toMatch(
-      /aria-pressed="true"[^>]*>(?:(?!<\/button>)[\s\S])*Rules<\/button>/,
+      /aria-selected="true"[^>]*>(?:(?!<\/button>)[\s\S])*Overview<\/button>/,
     );
     expect(editableHtml).toContain("Graph</button>");
 
@@ -1159,8 +1158,7 @@ describe("Track C React Studio SSR rendering", () => {
       }),
     );
     expect(headerHtml).toContain("Admissions Routing");
-    expect(headerHtml).toContain("Export QA Pack");
-    expect(headerHtml).toContain("Share #pako");
+    expect(headerHtml).toMatch(/aria-haspopup="menu"[^>]*>Export/);
   });
 
   test("uncontrolled <LogicStudio /> and async controlled value sync never revert edits or undo/redo", () => {
@@ -1589,7 +1587,7 @@ describe("Track C React Studio SSR rendering", () => {
     expect(negOffsetHtml).toContain('value="-3"');
     expect(negOffsetHtml).toContain('inputMode="decimal"');
 
-    // PlaygroundDrawer SnapshotSectionEditor maps null cleanly to __null__ on both enum and boolean selects
+    // Saved null values stay in the snapshot while advanced fact editors are collapsed.
     const doc = createFixtureDoc();
     const playgroundNullHtml = renderToStaticMarkup(
       React.createElement(PlaygroundDrawer, {
@@ -1606,10 +1604,11 @@ describe("Track C React Studio SSR rendering", () => {
         onBulkResult: () => {},
       }),
     );
-    const nullSelectedMatches = playgroundNullHtml.match(
-      /data-value="__null__"/g,
+    expect(playgroundNullHtml).toContain("Test scenario");
+    expect(playgroundNullHtml).toMatch(
+      /aria-expanded="false"[^>]*>Edit all input facts/,
     );
-    expect(nullSelectedMatches?.length).toBe(2);
+    expect(playgroundNullHtml).not.toContain("DB Facts Snapshot");
 
     // RuleMatrixEditor uses Tailwind v3-compatible opacity-50 (no opacity-55) and renders DerivedExpr JSON
     const disabledRowDoc = updateDecisionTableRow(

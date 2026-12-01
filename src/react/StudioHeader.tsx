@@ -1,6 +1,8 @@
 import {
   Check,
   ChevronDown,
+  CircleAlert,
+  CircleCheck,
   Download,
   Globe,
   LayoutGrid,
@@ -13,6 +15,7 @@ import {
   Upload,
 } from "lucide-react";
 import * as React from "react";
+import { toast } from "sonner";
 import {
   type FactCatalog,
   type LogicDocument,
@@ -25,9 +28,24 @@ import {
   syncLogicDocument,
   updateDocumentMeta,
 } from "./studioState";
+import { Alert, AlertDescription, AlertTitle } from "./ui/alert";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { cn } from "./ui/cn";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "./ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "./ui/dropdown-menu";
 import { Input } from "./ui/input";
 import { Label } from "./ui/label";
 import { Select } from "./ui/select";
@@ -88,7 +106,11 @@ export function StudioHeader({
     React.useState<QaAutomationPack | null>(null);
   const [saving, setSaving] = React.useState(false);
   const [publishing, setPublishing] = React.useState(false);
-  const [actionMessage, setActionMessage] = React.useState<string | null>(null);
+  const [actionMessage, setActionMessage] = React.useState<{
+    kind: "success" | "destructive";
+    title: string;
+    description?: string;
+  } | null>(null);
 
   const timezone = doc.timezone ?? catalog.defaultTimezone ?? "UTC";
 
@@ -131,21 +153,24 @@ export function StudioHeader({
       setShareError(null);
       setImportDraft("");
       setShareOpen(false);
+      toast.success("Flow imported");
     } catch (err) {
       setShareError(err instanceof Error ? err.message : String(err));
     }
   };
 
   const handleExportQa = () => {
+    setActionMessage(null);
     try {
       const pack = generateQaAutomationPack(doc, { catalog });
       setQaPackPreview(pack);
       onExportQaPack?.(pack);
-      setActionMessage(
-        `QA Pack ready (${pack.vectors.length} vectors, ${pack.brunoFiles.length} Bruno files)`,
-      );
     } catch (err) {
-      setActionMessage(err instanceof Error ? err.message : String(err));
+      setActionMessage({
+        kind: "destructive",
+        title: "Could not export QA pack",
+        description: err instanceof Error ? err.message : String(err),
+      });
     }
   };
 
@@ -155,9 +180,13 @@ export function StudioHeader({
     setActionMessage(null);
     try {
       await onSave(doc);
-      setActionMessage("Saved flow document.");
+      setActionMessage({ kind: "success", title: "Flow document saved" });
     } catch (err) {
-      setActionMessage(err instanceof Error ? err.message : String(err));
+      setActionMessage({
+        kind: "destructive",
+        title: "Could not save flow document",
+        description: err instanceof Error ? err.message : String(err),
+      });
     } finally {
       setSaving(false);
     }
@@ -169,9 +198,13 @@ export function StudioHeader({
     setActionMessage(null);
     try {
       await onPublish(doc);
-      setActionMessage("Published flow document.");
+      setActionMessage({ kind: "success", title: "Flow document published" });
     } catch (err) {
-      setActionMessage(err instanceof Error ? err.message : String(err));
+      setActionMessage({
+        kind: "destructive",
+        title: "Could not publish flow document",
+        description: err instanceof Error ? err.message : String(err),
+      });
     } finally {
       setPublishing(false);
     }
@@ -201,42 +234,53 @@ export function StudioHeader({
             />
           )}
 
-          <details className="relative text-xs text-muted-foreground">
-            <summary className="cursor-pointer rounded-md px-2 py-1.5 hover:bg-muted">
-              Flow info
-            </summary>
-            <dl className="absolute left-0 z-20 mt-1 w-56 max-w-[75vw] space-y-2 rounded-md border border-border bg-popover p-3 shadow-lg">
-              <div>
-                <dt>Flow ID</dt>
-                <dd className="break-all font-mono text-foreground">
-                  {doc.id}
-                </dd>
-              </div>
-              <div>
-                <dt>Version</dt>
-                <dd className="text-foreground">{doc.version ?? 1}</dd>
-              </div>
-              <div>
-                <dt>Logic hash</dt>
-                <dd className="break-all font-mono text-foreground">
-                  {doc.contract.logicHash}
-                </dd>
-              </div>
-            </dl>
-          </details>
+          <Dialog>
+            <DialogTrigger asChild>
+              <Button type="button" variant="ghost" size="sm">
+                Flow info
+              </Button>
+            </DialogTrigger>
+            <DialogContent>
+              <DialogHeader>
+                <DialogTitle>Flow info</DialogTitle>
+                <DialogDescription>{doc.name}</DialogDescription>
+              </DialogHeader>
+              <dl className="space-y-3 text-sm text-muted-foreground">
+                <div>
+                  <dt>Flow ID</dt>
+                  <dd className="break-all font-mono text-foreground">
+                    {doc.id}
+                  </dd>
+                </div>
+                <div>
+                  <dt>Version</dt>
+                  <dd className="text-foreground">{doc.version ?? 1}</dd>
+                </div>
+                <div>
+                  <dt>Logic hash</dt>
+                  <dd className="break-all font-mono text-foreground">
+                    {doc.contract.logicHash}
+                  </dd>
+                </div>
+              </dl>
+            </DialogContent>
+          </Dialog>
 
           {readOnly && (
-            <Badge variant="warning" className="gap-1 text-[11px]">
+            <Badge variant="secondary" className="gap-1 text-[11px]">
               <Lock className="h-3 w-3" />
               Read-Only
             </Badge>
           )}
           <Badge
-            variant={errorCount > 0 ? "destructive" : "secondary"}
+            variant={errorCount > 0 ? "destructive" : "success"}
             className="gap-1 font-medium"
           >
             {errorCount > 0 ? (
-              `${errorCount} ${errorCount === 1 ? "error" : "errors"}`
+              <>
+                <CircleAlert aria-hidden="true" className="size-3" />
+                {errorCount} validation {errorCount === 1 ? "error" : "errors"}
+              </>
             ) : (
               <>
                 <Check aria-hidden="true" className="size-3" /> No validation
@@ -311,47 +355,27 @@ export function StudioHeader({
             </Button>
           )}
 
-          <details className="relative">
-            <summary className="flex h-8 cursor-pointer list-none items-center gap-1.5 rounded-md border border-border bg-background px-2.5 text-xs font-medium hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
-              Export
-              <ChevronDown
-                aria-hidden="true"
-                className="size-3.5 text-muted-foreground"
-              />
-            </summary>
-            <div className="absolute right-0 z-20 mt-1 grid min-w-36 gap-0.5 rounded-md border border-border bg-popover p-1 shadow-md">
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
-                className="h-8 justify-start gap-2 px-2 text-xs"
-                onClick={(event) => {
-                  const menu = event.currentTarget.closest("details");
-                  menu?.querySelector("summary")?.focus();
-                  if (menu) menu.open = false;
-                  void handleGenerateShareUrl();
-                }}
-              >
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button type="button" size="sm" variant="outline">
+                Export
+                <ChevronDown
+                  aria-hidden="true"
+                  className="size-3.5 text-muted-foreground"
+                />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuItem onSelect={() => void handleGenerateShareUrl()}>
                 <Link2 aria-hidden="true" className="size-3.5" />
                 Share #pako
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
-                className="h-8 justify-start gap-2 px-2 text-xs"
-                onClick={(event) => {
-                  const menu = event.currentTarget.closest("details");
-                  menu?.querySelector("summary")?.focus();
-                  if (menu) menu.open = false;
-                  handleExportQa();
-                }}
-              >
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={handleExportQa}>
                 <Download aria-hidden="true" className="size-3.5" />
                 Export QA Pack
-              </Button>
-            </div>
-          </details>
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
 
           {onSave && (
             <Button
@@ -383,16 +407,32 @@ export function StudioHeader({
       </div>
 
       {actionMessage && (
-        <div className="flex items-center justify-between rounded bg-muted/40 px-2.5 py-1 text-xs text-foreground">
-          <span>{actionMessage}</span>
-          <button
-            type="button"
-            onClick={() => setActionMessage(null)}
-            className="text-muted-foreground hover:text-foreground"
-          >
-            Dismiss
-          </button>
-        </div>
+        <Alert
+          variant={actionMessage.kind}
+          role={actionMessage.kind === "success" ? "status" : "alert"}
+        >
+          {actionMessage.kind === "success" ? (
+            <CircleCheck aria-hidden="true" />
+          ) : (
+            <CircleAlert aria-hidden="true" />
+          )}
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="min-w-0 break-words">
+              <AlertTitle>{actionMessage.title}</AlertTitle>
+              {actionMessage.description && (
+                <AlertDescription>{actionMessage.description}</AlertDescription>
+              )}
+            </div>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => setActionMessage(null)}
+            >
+              Dismiss
+            </Button>
+          </div>
+        </Alert>
       )}
 
       {shareOpen && (
@@ -403,7 +443,7 @@ export function StudioHeader({
             </span>
             <div className="flex items-center gap-2">
               {copiedShare && (
-                <span className="flex items-center gap-1 text-emerald-600">
+                <span className="flex items-center gap-1 text-muted-foreground">
                   <Check className="h-3 w-3" /> Copied
                 </span>
               )}
@@ -446,13 +486,17 @@ export function StudioHeader({
             </div>
           )}
           {shareError && (
-            <span className="text-xs text-destructive">{shareError}</span>
+            <Alert variant="destructive">
+              <CircleAlert aria-hidden="true" />
+              <AlertTitle>Share link could not be processed</AlertTitle>
+              <AlertDescription>{shareError}</AlertDescription>
+            </Alert>
           )}
         </div>
       )}
 
       {qaPackPreview && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-emerald-500/30 bg-emerald-500/5 px-3 py-2 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted px-3 py-2 text-xs">
           <div className="flex flex-wrap items-center gap-2">
             <span className="font-semibold">QA Pack Generated:</span>
             <Badge variant="outline">

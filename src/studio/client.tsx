@@ -1,8 +1,14 @@
+import { Workflow } from "lucide-react";
 import { useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { type LogicDocument, formatSubflowKey } from "../core";
 import { LogicStudio } from "../react/LogicStudio";
+import { Alert, AlertDescription } from "../react/ui/alert";
 import { Button } from "../react/ui/button";
+import { Label } from "../react/ui/label";
+import { Select } from "../react/ui/select";
+import { StudioToaster } from "../react/ui/sonner";
+import { StudioAppearance } from "./StudioAppearance";
 import type { StudioPayload } from "./server";
 
 function downloadFlow(flow: LogicDocument): void {
@@ -68,7 +74,12 @@ function Studio({ data }: { data: StudioPayload }) {
     return documents;
   }, [entries, workspace]);
   const entry = entries[selected];
-  if (!entry) return <p role="alert">No flow files are available.</p>;
+  if (!entry)
+    return (
+      <Alert>
+        <AlertDescription>No flow files are available.</AlertDescription>
+      </Alert>
+    );
 
   function updateEntry(key: number, update: Partial<FlowEntry>) {
     setEntries((previous) =>
@@ -80,23 +91,36 @@ function Studio({ data }: { data: StudioPayload }) {
 
   return (
     <>
+      <header className="flex min-h-14 flex-wrap items-center gap-x-3 gap-y-2 border-b bg-background px-4 py-2">
+        <div className="flex min-w-0 items-center gap-2 text-sm font-semibold">
+          <Workflow aria-hidden="true" className="size-4" />
+          Logic Flow Studio
+        </div>
+        <div className="ml-auto flex items-center gap-2">
+          <StudioAppearance />
+        </div>
+      </header>
       {(workspace || entry.revision) && (
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b bg-card px-3 py-1.5 text-xs">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b bg-background px-4 py-2 text-xs">
           {workspace && (
-            <label className="flex items-center gap-2 font-medium">
-              <span className="text-muted-foreground">Flow file</span>
-              <select
-                className="min-h-8 min-w-0 max-w-[65vw] rounded-md border border-input bg-background px-2 text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                value={selected}
-                onChange={(event) => setSelected(Number(event.target.value))}
+            <div className="flex items-center gap-2">
+              <Label
+                htmlFor="studio-flow-file"
+                className="text-xs text-muted-foreground"
               >
-                {entries.map((item, index) => (
-                  <option key={item.key} value={index}>
-                    {item.fileName}
-                  </option>
-                ))}
-              </select>
-            </label>
+                Flow file
+              </Label>
+              <Select
+                id="studio-flow-file"
+                className="max-w-[65vw]"
+                value={selected}
+                onValueChange={(value) => setSelected(Number(value))}
+                options={entries.map((item, index) => ({
+                  value: String(index),
+                  label: item.fileName ?? item.flow.name,
+                }))}
+              />
+            </div>
           )}
           {entry.revision && (
             <>
@@ -133,6 +157,7 @@ function Studio({ data }: { data: StudioPayload }) {
         }
         capability="author"
       />
+      <StudioToaster />
     </>
   );
 }
@@ -147,6 +172,12 @@ if (container) {
     })
     .then((data) => root.render(<Studio data={data} />))
     .catch(() =>
-      root.render(<p role="alert">Could not load the flow and catalog.</p>),
+      root.render(
+        <Alert variant="destructive">
+          <AlertDescription>
+            Could not load the flow and catalog.
+          </AlertDescription>
+        </Alert>,
+      ),
     );
 }

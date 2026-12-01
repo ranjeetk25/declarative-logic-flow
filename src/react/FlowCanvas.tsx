@@ -2,7 +2,6 @@ import {
   Background,
   BaseEdge,
   type Connection,
-  Controls,
   type Edge,
   type EdgeChange,
   EdgeLabelRenderer,
@@ -20,17 +19,25 @@ import {
   ReactFlow,
   ReactFlowProvider,
   getSmoothStepPath,
+  useReactFlow,
 } from "@xyflow/react";
 import {
   Activity,
   Calculator,
   CheckCircle2,
+  CircleAlert,
   GitBranch,
   Layers,
   LayoutGrid,
+  LockKeyhole,
+  LockKeyholeOpen,
+  Maximize,
+  Minus,
   Plus,
+  Route,
   Scissors,
   Table2,
+  TriangleAlert,
   Workflow,
 } from "lucide-react";
 import * as React from "react";
@@ -51,12 +58,86 @@ import {
   inferEntryStateId,
   updateStatePositions,
 } from "./studioState";
+import { Alert, AlertDescription, AlertTitle } from "./ui/alert";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
+import { Card, CardHeader, CardTitle } from "./ui/card";
 import { cn } from "./ui/cn";
 import { Input } from "./ui/input";
 import { Label } from "./ui/label";
-import { Select } from "./ui/select";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "./ui/radix-select";
+
+function CanvasControls({
+  readOnly,
+  locked,
+  onToggleLock,
+}: {
+  readOnly: boolean;
+  locked: boolean;
+  onToggleLock: () => void;
+}): React.JSX.Element {
+  const { zoomIn, zoomOut, fitView } = useReactFlow();
+  return (
+    <Panel
+      position="bottom-left"
+      className="flex flex-col gap-1 rounded-md border border-border bg-card p-1 shadow-sm"
+    >
+      <Button
+        variant="ghost"
+        size="icon"
+        className="h-8 w-8"
+        aria-label="Zoom in"
+        title="Zoom in"
+        onClick={() => void zoomIn()}
+      >
+        <Plus aria-hidden="true" />
+      </Button>
+      <Button
+        variant="ghost"
+        size="icon"
+        className="h-8 w-8"
+        aria-label="Zoom out"
+        title="Zoom out"
+        onClick={() => void zoomOut()}
+      >
+        <Minus aria-hidden="true" />
+      </Button>
+      <Button
+        variant="ghost"
+        size="icon"
+        className="h-8 w-8"
+        aria-label="Fit view"
+        title="Fit view"
+        onClick={() => void fitView()}
+      >
+        <Maximize aria-hidden="true" />
+      </Button>
+      {!readOnly && (
+        <Button
+          variant="ghost"
+          size="icon"
+          className="h-8 w-8"
+          aria-label={locked ? "Unlock canvas" : "Lock canvas"}
+          title={locked ? "Unlock canvas" : "Lock canvas"}
+          aria-pressed={locked}
+          onClick={onToggleLock}
+        >
+          {locked ? (
+            <LockKeyhole aria-hidden="true" />
+          ) : (
+            <LockKeyholeOpen aria-hidden="true" />
+          )}
+        </Button>
+      )}
+    </Panel>
+  );
+}
 
 // ============================================================================
 // ELK Auto-Layout (SSR-safe dynamic loader + deterministic layered fallback)
@@ -148,45 +229,32 @@ export type FlowCanvasNode = Node<FlowNodeData, LogicStateNode["kind"]>;
 
 interface KindVisualSpec {
   badge: string;
-  accentClass: string;
   Icon: React.ComponentType<{ className?: string }>;
 }
 
 const KIND_SPECS: Record<LogicStateNode["kind"], KindVisualSpec> = {
   branch: {
     badge: "Branch",
-    accentClass:
-      "border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300",
     Icon: GitBranch,
   },
   decisionTable: {
     badge: "Matrix",
-    accentClass:
-      "border-violet-500/40 bg-violet-500/10 text-violet-700 dark:text-violet-300",
     Icon: Table2,
   },
   compute: {
     badge: "Compute",
-    accentClass:
-      "border-indigo-500/40 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300",
     Icon: Calculator,
   },
   step: {
     badge: "Step",
-    accentClass:
-      "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300",
     Icon: Activity,
   },
   subflow: {
     badge: "Subflow",
-    accentClass:
-      "border-cyan-500/40 bg-cyan-500/10 text-cyan-800 dark:text-cyan-300",
     Icon: Workflow,
   },
   terminal: {
     badge: "Terminal",
-    accentClass:
-      "border-emerald-500/40 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300",
     Icon: CheckCircle2,
   },
 };
@@ -216,13 +284,12 @@ function LogicFlowNodeCard({
   const Icon = spec.Icon;
 
   return (
-    <div
+    <Card
       className={cn(
-        "min-w-[210px] max-w-[260px] rounded-lg border bg-card p-2.5 text-card-foreground shadow-sm transition-all",
-        selected && "ring-2 ring-primary",
-        data.isVisited &&
-          "border-emerald-500 bg-emerald-500/5 ring-2 ring-emerald-500/60",
-        data.errorCount > 0 && !data.isVisited && "border-destructive",
+        "block min-w-[210px] max-w-[260px] rounded-md p-2.5",
+        data.isVisited && "border-info-foreground bg-info/10",
+        data.errorCount > 0 && "border-destructive",
+        selected && "ring-2 ring-ring",
       )}
     >
       <Handle
@@ -233,18 +300,13 @@ function LogicFlowNodeCard({
 
       <div className="flex items-center justify-between gap-1.5">
         <div className="flex items-center gap-1.5 truncate">
-          <span
-            className={cn(
-              "inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-semibold",
-              spec.accentClass,
-            )}
-          >
+          <Badge variant="secondary" className="gap-1 px-1.5 py-0 text-[10px]">
             <Icon className="h-3 w-3" />
             {spec.badge}
-          </span>
+          </Badge>
           {data.isInitial && (
             <Badge variant="default" className="px-1.5 py-0 text-[10px]">
-              START
+              Start
             </Badge>
           )}
         </div>
@@ -255,17 +317,29 @@ function LogicFlowNodeCard({
               variant={data.isDead ? "warning" : "success"}
               className="px-1.5 py-0 text-[10px]"
             >
-              {data.isDead ? "Dead (0)" : `${data.hits} hits`}
+              {data.isDead ? "Uncovered" : `${data.hits} hits`}
             </Badge>
           )}
           {data.errorCount > 0 && (
-            <Badge variant="destructive" className="px-1.5 py-0 text-[10px]">
-              {data.errorCount} err
+            <Badge
+              variant="destructive"
+              className="gap-0.5 px-1.5 py-0 text-[10px]"
+              title={`${data.errorCount} errors`}
+            >
+              <CircleAlert className="h-3 w-3" aria-hidden="true" />
+              {data.errorCount}
+              <span className="sr-only"> errors</span>
             </Badge>
           )}
           {data.warnCount > 0 && (
-            <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
-              {data.warnCount} warn
+            <Badge
+              variant="warning"
+              className="gap-0.5 px-1.5 py-0 text-[10px]"
+              title={`${data.warnCount} warnings`}
+            >
+              <TriangleAlert className="h-3 w-3" aria-hidden="true" />
+              {data.warnCount}
+              <span className="sr-only"> warnings</span>
             </Badge>
           )}
         </div>
@@ -288,7 +362,7 @@ function LogicFlowNodeCard({
           className="!h-2.5 !w-2.5 !border-background !bg-primary"
         />
       )}
-    </div>
+    </Card>
   );
 }
 
@@ -312,6 +386,8 @@ function LabeledSmoothStepEdge({
   style,
   markerEnd,
   label,
+  animated,
+  selected,
 }: EdgeProps): React.JSX.Element {
   const [edgePath, labelX, labelY] = getSmoothStepPath({
     sourceX,
@@ -324,7 +400,19 @@ function LabeledSmoothStepEdge({
 
   return (
     <>
-      <BaseEdge id={id} path={edgePath} style={style} markerEnd={markerEnd} />
+      <BaseEdge
+        id={id}
+        path={edgePath}
+        style={style}
+        markerEnd={markerEnd}
+        className={
+          selected
+            ? "!stroke-primary"
+            : animated
+              ? "!stroke-info-foreground"
+              : "!stroke-muted-foreground"
+        }
+      />
       {label ? (
         <EdgeLabelRenderer>
           <div
@@ -416,6 +504,7 @@ export function FlowCanvas({
   const [extractError, setExtractError] = React.useState<string | null>(null);
   const [extractPending, setExtractPending] = React.useState(false);
   const [layoutPending, setLayoutPending] = React.useState(false);
+  const [canvasLocked, setCanvasLocked] = React.useState(false);
   const [selectedEdgeIds, setSelectedEdgeIds] = React.useState<string[]>([]);
 
   const activeSelection = React.useMemo(() => {
@@ -577,23 +666,11 @@ export function FlowCanvas({
         type: "smoothstep",
         zIndex: 10,
         label: edgeLabel,
-        labelStyle: {
-          fill: "hsl(var(--foreground))",
-          fontSize: 11,
-          fontWeight: 500,
-        },
-        labelBgStyle: {
-          fill: "hsl(var(--card))",
-          stroke: "hsl(var(--border))",
-          strokeWidth: 1,
-        },
-        labelBgPadding: [6, 3] as [number, number],
-        labelBgBorderRadius: 4,
         selected: selectedEdgeSet.has(g.id),
         animated: isTraced,
         markerEnd: { type: MarkerType.ArrowClosed },
         style: isTraced
-          ? { stroke: "#10b981", strokeWidth: 2.5 }
+          ? { strokeWidth: 2.5 }
           : g.allDefault
             ? { strokeDasharray: "5 4", strokeWidth: 1.5 }
             : { strokeWidth: 1.5 },
@@ -799,24 +876,22 @@ export function FlowCanvas({
   const addKindSelectId = `${uid}-add-kind`;
 
   return (
-    <div
+    <Card
       className={cn(
-        "flex flex-col overflow-hidden rounded-xl border border-border bg-card",
+        "flex min-h-[420px] min-w-0 flex-col gap-0 overflow-hidden py-0",
         className,
       )}
     >
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/30 px-3 py-2">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <Layers className="h-4 w-4 text-muted-foreground" />
-          <span className="text-xs font-semibold">Flow Graph</span>
-          <Badge variant="outline" className="text-[11px]">
+      <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0 border-b border-border px-3 py-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          <Layers
+            aria-hidden="true"
+            className="h-4 w-4 text-muted-foreground"
+          />
+          <CardTitle className="text-sm">Flow graph</CardTitle>
+          <Badge variant="secondary">
             {Object.keys(doc.logic.states).length} states
           </Badge>
-          {evaluationResult && (
-            <Badge variant="success" className="text-[11px]">
-              Trace: {evaluationResult.trace.visitedStates.join(" -> ")}
-            </Badge>
-          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
@@ -826,18 +901,21 @@ export function FlowCanvas({
                 New state kind
               </Label>
               <Select
-                id={addKindSelectId}
                 value={newStateKind}
-                onChange={(e) =>
-                  setNewStateKind(e.target.value as LogicStateNode["kind"])
+                onValueChange={(value) =>
+                  setNewStateKind(value as LogicStateNode["kind"])
                 }
-                className="h-7"
               >
-                {ADD_STATE_KINDS.map((item) => (
-                  <option key={item.kind} value={item.kind}>
-                    {item.label}
-                  </option>
-                ))}
+                <SelectTrigger id={addKindSelectId} className="h-7">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {ADD_STATE_KINDS.map((item) => (
+                    <SelectItem key={item.kind} value={item.kind}>
+                      {item.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
               </Select>
               <Button
                 type="button"
@@ -877,10 +955,22 @@ export function FlowCanvas({
             </>
           )}
         </div>
-      </div>
+      </CardHeader>
+
+      {evaluationResult && (
+        <div className="flex min-w-0 flex-wrap items-center gap-2 border-b border-border px-3 py-2">
+          <Badge variant="info" className="gap-1">
+            <Route className="h-3 w-3" aria-hidden="true" />
+            Evaluated path
+          </Badge>
+          <p className="break-words text-xs text-muted-foreground">
+            {evaluationResult.trace.visitedStates.join(" → ")}
+          </p>
+        </div>
+      )}
 
       {extractDialogOpen && !readOnly && (
-        <div className="flex flex-wrap items-end gap-2 border-b border-border bg-muted/20 px-3 py-2">
+        <div className="flex flex-wrap items-end gap-2 border-b border-border bg-muted px-3 py-2">
           <div className="flex flex-col gap-1">
             <Label htmlFor={`${uid}-sf-id`} className="text-[11px]">
               Subflow ID
@@ -922,7 +1012,13 @@ export function FlowCanvas({
             Cancel
           </Button>
           {extractError && (
-            <span className="text-xs text-destructive">{extractError}</span>
+            <Alert variant="destructive">
+              <CircleAlert className="h-4 w-4" aria-hidden="true" />
+              <AlertTitle>Could not extract subflow</AlertTitle>
+              <AlertDescription className="break-words">
+                {extractError}
+              </AlertDescription>
+            </Alert>
           )}
         </div>
       )}
@@ -937,35 +1033,42 @@ export function FlowCanvas({
           const isVisited = visitedSet.has(stateId);
           const hits = coverage?.stateHits[stateId];
           return (
-            <button
+            <Button
               key={stateId}
               type="button"
+              size="sm"
+              variant={
+                isSelected ? "default" : isVisited ? "secondary" : "outline"
+              }
+              aria-pressed={isSelected}
               onClick={(e) => toggleMultiSelectState(stateId, e.shiftKey)}
-              className={cn(
-                "inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors",
-                isSelected
-                  ? "border-primary bg-primary text-primary-foreground"
-                  : isVisited
-                    ? "border-emerald-500/50 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-                    : "border-border bg-card hover:bg-accent",
-              )}
+              className="h-7 gap-1 px-2"
             >
               <span>{state.label ?? stateId}</span>
               <span className="opacity-70">[{state.kind}]</span>
+              {isVisited && (
+                <>
+                  <Route className="h-3 w-3" aria-hidden="true" />
+                  <span className="sr-only">Visited</span>
+                </>
+              )}
               {hits !== undefined && (
-                <span className="rounded bg-black/10 px-1 text-[10px]">
+                <span
+                  className="px-0.5 text-[10px] tabular-nums"
+                  aria-label={`${hits} hits`}
+                >
                   {hits}
                 </span>
               )}
-            </button>
+            </Button>
           );
         })}
       </div>
 
-      <div className="relative min-h-[420px] w-full flex-1 lg:min-h-[60vh]">
+      <div className="relative min-h-0 w-full flex-1">
         <ReactFlowProvider>
           <ReactFlow<FlowCanvasNode>
-            className="!absolute inset-0"
+            className="!absolute inset-0 bg-background [&_.react-flow__arrowhead]:text-muted-foreground [&_.react-flow__attribution]:bg-background [&_.react-flow__attribution_a]:text-muted-foreground [&_.react-flow__connection-path]:stroke-primary"
             nodes={nodes}
             edges={edges}
             nodeTypes={NODE_TYPES}
@@ -973,28 +1076,48 @@ export function FlowCanvas({
             fitView
             zoomOnScroll={false}
             preventScrolling={false}
-            nodesDraggable={!readOnly}
-            nodesConnectable={!readOnly}
+            nodesDraggable={!readOnly && !canvasLocked}
+            nodesConnectable={!readOnly && !canvasLocked}
+            elementsSelectable={!canvasLocked || readOnly}
             multiSelectionKeyCode="Shift"
             onNodesChange={handleNodesChange}
             onEdgesChange={handleEdgesChange}
             onConnect={handleConnect}
+            defaultMarkerColor="currentColor"
             defaultEdgeOptions={DEFAULT_EDGE_OPTIONS}
           >
             <Panel
               position="top-left"
-              className="rounded border border-border bg-background/90 px-2 py-1 text-[10px] text-muted-foreground"
+              className="rounded-md border border-border bg-card px-2 py-1 text-xs text-muted-foreground"
             >
               {readOnly
                 ? "Select a state to inspect it • Shift-click to select multiple"
                 : "Drag nodes to reposition • Connect handles to wire states"}
             </Panel>
-            <MiniMap zoomable pannable />
-            <Controls showInteractive={!readOnly} />
-            <Background gap={16} size={1} />
+            <MiniMap<FlowCanvasNode>
+              zoomable
+              pannable
+              style={{ width: "min(150px, 35%)", height: 80 }}
+              className="overflow-hidden rounded-md border border-border shadow-sm"
+              bgColor="hsl(var(--card))"
+              maskColor="hsl(var(--muted) / 0.75)"
+              maskStrokeColor="hsl(var(--border))"
+              nodeColor={(node) =>
+                node.selected
+                  ? "hsl(var(--primary))"
+                  : "hsl(var(--muted-foreground))"
+              }
+              nodeStrokeColor="hsl(var(--border))"
+            />
+            <CanvasControls
+              readOnly={readOnly}
+              locked={canvasLocked}
+              onToggleLock={() => setCanvasLocked((value) => !value)}
+            />
+            <Background gap={16} size={1} color="hsl(var(--border))" />
           </ReactFlow>
         </ReactFlowProvider>
       </div>
-    </div>
+    </Card>
   );
 }

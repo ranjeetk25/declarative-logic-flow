@@ -18,6 +18,7 @@ import {
   buildDateOffsetPreset,
   detectDateOffsetPreset,
 } from "./studioState";
+import { Alert, AlertDescription, AlertTitle } from "./ui/alert";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { cn } from "./ui/cn";
@@ -583,14 +584,16 @@ export function PredicateEditor({
             {factDef.allowedValues.map((opt) => {
               const active = items.includes(opt.value);
               return (
-                <button
+                <Button
+                  variant="ghost"
+                  size="sm"
                   key={opt.value}
                   type="button"
                   disabled={readOnly}
                   aria-pressed={active}
                   onClick={() => toggleItem(opt.value)}
                   className={cn(
-                    "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors",
+                    "h-auto p-0 inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors",
                     active
                       ? "border-primary bg-primary text-primary-foreground"
                       : "border-border bg-background text-foreground hover:bg-accent",
@@ -600,7 +603,7 @@ export function PredicateEditor({
                   {opt.deprecated && (
                     <span className="text-[10px] opacity-75">(dep)</span>
                   )}
-                </button>
+                </Button>
               );
             })}
           </div>
@@ -608,37 +611,41 @@ export function PredicateEditor({
 
         <div className="flex flex-wrap items-center gap-1">
           {allowNotSet && (
-            <button
+            <Button
+              variant="ghost"
+              size="sm"
               type="button"
               disabled={readOnly}
               aria-pressed={hasNotSet}
               onClick={() => toggleItem(NOT_SET_SENTINEL)}
               className={cn(
-                "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors",
+                "h-auto p-0 inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors",
                 hasNotSet
-                  ? "border-amber-500 bg-amber-500/20 text-amber-800 dark:text-amber-200"
+                  ? "border-border bg-accent text-accent-foreground"
                   : "border-dashed border-border text-muted-foreground hover:bg-accent",
               )}
             >
               {NOT_SET_SENTINEL}
-            </button>
+            </Button>
           )}
           {items.map((item) => (
             <Badge
               key={scalarKey(item)}
-              variant={item === NOT_SET_SENTINEL ? "warning" : "secondary"}
+              variant={item === NOT_SET_SENTINEL ? "outline" : "secondary"}
               className="gap-1 pr-1 text-[11px]"
             >
               <span>{String(item)}</span>
               {!readOnly && (
-                <button
+                <Button
+                  variant="ghost"
+                  size="sm"
                   type="button"
                   aria-label={`Remove ${String(item)}`}
                   onClick={() => toggleItem(item)}
-                  className="ml-0.5 rounded px-1 text-xs hover:bg-black/10"
+                  className="h-auto p-0 ml-0.5 rounded px-1 text-xs hover:bg-background/50"
                 >
                   ×
-                </button>
+                </Button>
               )}
             </Badge>
           ))}
@@ -810,7 +817,9 @@ export function PredicateEditor({
               />
             )}
 
-            <button
+            <Button
+              variant="ghost"
+              size="sm"
               type="button"
               disabled={readOnly}
               aria-pressed={isNotSet}
@@ -821,14 +830,14 @@ export function PredicateEditor({
                 })
               }
               className={cn(
-                "rounded-full border px-2 py-0.5 text-[11px] font-medium",
+                "h-auto p-0 rounded-full border px-2 py-0.5 text-[11px] font-medium",
                 isNotSet
-                  ? "border-amber-500 bg-amber-500/20 text-amber-800 dark:text-amber-200"
+                  ? "border-border bg-accent text-accent-foreground"
                   : "border-dashed border-border text-muted-foreground hover:bg-accent",
               )}
             >
               {NOT_SET_SENTINEL}
-            </button>
+            </Button>
 
             {renderMissingPolicy(value.missingPolicy, (missingPolicy) =>
               onChange({ ...value, missingPolicy }),
@@ -969,7 +978,9 @@ export function PredicateEditor({
                 Date Presets:
               </span>
               {DATE_OFFSET_PRESETS.map((preset) => (
-                <button
+                <Button
+                  variant="ghost"
+                  size="sm"
                   key={preset.id}
                   type="button"
                   disabled={readOnly}
@@ -985,14 +996,14 @@ export function PredicateEditor({
                     )
                   }
                   className={cn(
-                    "rounded border px-2 py-0.5 text-[11px] font-medium transition-colors",
+                    "h-auto p-0 rounded border px-2 py-0.5 text-[11px] font-medium transition-colors",
                     activePreset === preset.id
                       ? "border-primary bg-primary text-primary-foreground"
                       : "border-border bg-background hover:bg-accent",
                   )}
                 >
                   {preset.label}
-                </button>
+                </Button>
               ))}
             </div>
 
@@ -1226,7 +1237,7 @@ export function PredicateEditor({
       </div>
 
       {factDef?.deprecated && (
-        <Badge variant="warning" className="text-[10px]">
+        <Badge variant="secondary" className="text-[10px]">
           Deprecated Fact
         </Badge>
       )}
@@ -1396,12 +1407,13 @@ export function ConditionBuilder({
         </div>
 
         {atDepthLimit && (
-          <div className="flex items-center gap-1 text-[11px] text-amber-700 dark:text-amber-300">
-            <ShieldAlert className="h-3.5 w-3.5" />
-            <span>
+          <Alert variant="warning" role="note">
+            <ShieldAlert aria-hidden="true" />
+            <AlertTitle>Condition nesting limit reached</AlertTitle>
+            <AlertDescription>
               Maximum condition nesting depth ({MAX_CONDITION_DEPTH}) reached.
-            </span>
-          </div>
+            </AlertDescription>
+          </Alert>
         )}
 
         <div className="flex flex-col gap-2 border-l-2 border-border pl-3">
@@ -1432,12 +1444,12 @@ export function ConditionBuilder({
     return (
       <div
         className={cn(
-          "flex flex-col gap-2 rounded-lg border border-amber-500/40 bg-amber-500/5 p-2.5",
+          "flex flex-col gap-2 rounded-lg border border-border bg-muted/50 p-2.5",
           className,
         )}
       >
         <div className="flex items-center justify-between gap-2">
-          <Badge variant="warning" className="text-[11px]">
+          <Badge variant="secondary" className="text-[11px]">
             NOT (Negate)
           </Badge>
           {!readOnly && (

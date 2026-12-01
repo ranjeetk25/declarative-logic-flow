@@ -13,6 +13,8 @@ node dist/cli.js studio examples/deadline.flow.json --catalog examples/deadline.
 
 Open the loopback URL printed by Studio. Select **Select fee deadline** on the canvas to see each rule's conditions and computed output. **Save** downloads the edited JSON. The CLI ships the browser bundle and styles.
 
+Open **Appearance** to choose Light, Dark, or System and a Neutral, Blue, Green, or Violet shadcn/ui palette. Studio remembers both choices in your browser. Embedded React hosts can render one `<StudioToaster />` to show action confirmations alongside the Studio's inline validation and errors.
+
 ### Compute a deadline in the flow
 
 The example has a fixed MIT deadline followed by a days-from-application MIT deadline. The two row IDs identify their paths in the trace. Both return the business rule `MIT`.

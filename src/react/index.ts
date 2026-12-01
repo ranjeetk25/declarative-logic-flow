@@ -30,5 +30,6 @@ export {
   type SelectProps,
 } from "./ui/select";
 export { Separator, type SeparatorProps } from "./ui/separator";
+export { StudioToaster } from "./ui/sonner";
 export { Switch, type SwitchProps } from "./ui/switch";
 export { Textarea, type TextareaProps } from "./ui/textarea";
