@@ -295,6 +295,7 @@ export const SubflowStateNodeSchema = z.object({
     pinnedLogicHash: z.string().optional(),
   }),
   inputMap: z.record(z.string(), z.string()).optional(),
+  isolateInputs: z.boolean().optional(),
   outputRoutes: z.record(z.string(), z.string()),
   defaultTarget: z.string().optional(),
   stub: z

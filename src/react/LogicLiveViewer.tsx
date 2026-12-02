@@ -4,17 +4,28 @@ import {
   Clock3,
   Info,
   LoaderCircle,
+  RotateCcw,
+  Sparkles,
   TriangleAlert,
 } from "lucide-react";
 import * as React from "react";
+import { generateExampleSnapshot } from "../contract";
 import {
+  type FactSnapshot,
   createShareableLogicDocument,
+  extractCompositeFactManifest,
   extractFactManifest,
+  formatFactLabel,
+  humanizeIdentifier,
+  parseToEpochMs,
   redactExecutionTrace,
   redactStaticDiagnostics,
+  summarizeFlowContract,
+  toCalendarDateString,
 } from "../core";
-import type { FactCatalog } from "../core/catalog";
-import type { explainLogicDocument } from "../core/explain";
+import type { FactCatalog, FactDef } from "../core/catalog";
+import { isSensitiveFact } from "../core/catalog";
+import type { OutputFieldSummary, explainLogicDocument } from "../core/explain";
 import { hasFlowCapability } from "../core/ports";
 import type {
   EntitySearchResult,
@@ -31,11 +42,32 @@ import type {
   LogicDocument,
   StaticDiagnostic,
 } from "../core/types";
+import { DateTimeline } from "./DateTimeline";
 import { FlowCanvas } from "./FlowCanvas";
 import { FlowComposition } from "./FlowComposition";
 import { FlowPurpose } from "./FlowPurpose";
-import { encodeStudioHashUrl } from "./studioState";
-import { traceEntryStatus } from "./tracePresentation";
+import { UnifiedStepOutcomeTable } from "./PlaygroundDrawer";
+import {
+  encodeStudioHashUrl,
+  formatDeadlineCountdown,
+  formatShortCalendarDate,
+  getRealTodayClock,
+  isClockSimulated,
+  pluralize,
+  stripForbiddenKeys,
+} from "./studioState";
+import {
+  type FactValidationIssue,
+  extractUnifiedStepRows,
+  formatEvaluationErrorMessage,
+  formatFactDisplayValue,
+  isStrictValidNumberInput,
+  normalizeTimezoneForDisplay,
+  resolveSnapshotFactEntry,
+  traceEntryStatus,
+  validateFactInputs,
+  writeSnapshotFactValue,
+} from "./tracePresentation";
 import {
   Accordion,
   AccordionContent,
@@ -53,8 +85,15 @@ import {
   CardTitle,
 } from "./ui/card";
 import { cn } from "./ui/cn";
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "./ui/collapsible";
 import { Input } from "./ui/input";
 import { Label } from "./ui/label";
+import { Select } from "./ui/select";
+import { Switch } from "./ui/switch";
 import {
   Table,
   TableBody,
@@ -96,8 +135,21 @@ export interface LogicLiveViewerProps {
   searchEntities?: (query: string) => Promise<readonly EntitySearchResult[]>;
   receipts?: readonly ExecutionReceipt[];
   audit?: readonly FlowAuditEntry[];
+  /** Default view complexity mode. Defaults to false (Simple mode for ops/product users). */
+  defaultAdvancedMode?: boolean;
+  advancedMode?: boolean;
+  onAdvancedModeChange?: (advanced: boolean) => void;
   className?: string;
 }
+
+interface OutcomeDisplayEntry {
+  key: string;
+  label: string;
+  value: unknown;
+  legacyNote?: string;
+}
+
+const UNSET_SELECT_VALUE = "__unset__";
 
 const bindingLabels: Record<LiveFlowRecord["bindingStatus"], string> = {
   db_active: "Published version",
@@ -116,15 +168,12 @@ const resultStatuses = {
   error: { label: "Failed", variant: "destructive", Icon: CircleAlert },
 } as const;
 
-function labelForKey(key: string) {
-  const label = key
-    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
-    .replace(/[._-]+/g, " ")
-    .replace(/\bid\b/gi, "ID");
-  return label.charAt(0).toUpperCase() + label.slice(1);
+function labelForKey(key: string): string {
+  const clean = humanizeIdentifier(key);
+  return clean || key;
 }
 
-function entityKeys(document: LogicDocument, catalog: FactCatalog) {
+function entityKeys(document: LogicDocument, catalog: FactCatalog): string[] {
   const manifest = extractFactManifest(document, catalog);
   const sourceIds = new Set(
     manifest.dbFactIds.map((id) => catalog.facts[id]?.sourceId),
@@ -145,29 +194,87 @@ function entityKeys(document: LogicDocument, catalog: FactCatalog) {
   ];
 }
 
-function displayValue(
-  value: unknown,
-  catalog?: FactCatalog,
-  factId?: string,
+function toDateInputValue(value: unknown, timezone: string): string {
+  if (typeof value !== "string" && typeof value !== "number") return "";
+  const tz = normalizeTimezoneForDisplay(timezone);
+  const ms = parseToEpochMs(value, tz);
+  if (ms === null) return "";
+  return toCalendarDateString(ms, tz);
+}
+
+function dateInputValueToIso(dateStr: string, timezone: string): string | null {
+  const trimmed = dateStr.trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return null;
+  const tz = normalizeTimezoneForDisplay(timezone);
+  const ms = parseToEpochMs(`${trimmed}T12:00:00`, tz);
+  if (ms === null) return null;
+  return new Date(ms).toISOString();
+}
+
+function inferPrimaryOutcomeNoun(
+  outputs: readonly OutputFieldSummary[],
+  hasDateValues: boolean,
 ): string {
-  const match =
-    factId &&
-    catalog?.facts[factId]?.allowedValues?.find(
-      (option) => option.value === value,
+  if (outputs.length > 0 && outputs.every((o) => o.valueType === "date")) {
+    const mentionsDeadline = outputs.some(
+      (o) => /deadline/i.test(o.key) || /deadline/i.test(o.label),
     );
-  if (match) return match.label;
-  if (Array.isArray(value))
-    return value
-      .map((entry) => displayValue(entry, catalog, factId))
-      .join(", ");
-  if (value == null) return "—";
-  return typeof value === "object" ? JSON.stringify(value) : String(value);
+    return mentionsDeadline ? "deadline" : "date";
+  }
+  if (hasDateValues && outputs.length === 0) {
+    return "date";
+  }
+  return "output";
+}
+
+function parseSnapshotJsonInput(raw: string): {
+  snapshot?: { db: Record<string, unknown>; req: Record<string, unknown> };
+  error?: string;
+} {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      Array.isArray(parsed) ||
+      !("db" in parsed) ||
+      !("req" in parsed)
+    ) {
+      return { error: "Provide db and req objects." };
+    }
+    const candidate = parsed as { db: unknown; req: unknown };
+    if (
+      !candidate.db ||
+      typeof candidate.db !== "object" ||
+      Array.isArray(candidate.db) ||
+      !candidate.req ||
+      typeof candidate.req !== "object" ||
+      Array.isArray(candidate.req)
+    ) {
+      return { error: "Provide db and req objects." };
+    }
+    return {
+      snapshot: {
+        db: stripForbiddenKeys(candidate.db as Record<string, unknown>),
+        req: stripForbiddenKeys(candidate.req as Record<string, unknown>),
+      },
+    };
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : "Invalid JSON" };
+  }
 }
 
 function TraceFacts({
   facts,
   catalog,
-}: { facts: readonly LeafTrace[]; catalog: FactCatalog }) {
+  timezone,
+  advancedMode,
+}: {
+  facts: readonly LeafTrace[];
+  catalog: FactCatalog;
+  timezone: string;
+  advancedMode: boolean;
+}) {
   return (
     <div className="rounded-md border border-border">
       <Table className="table-fixed text-xs" aria-label="Evaluated inputs">
@@ -192,8 +299,13 @@ function TraceFacts({
                 className="h-auto whitespace-normal py-2 align-top text-foreground"
               >
                 <span className="block break-words">
-                  {catalog.facts[leaf.fact]?.label ?? labelForKey(leaf.fact)}
+                  {formatFactLabel(leaf.fact, catalog)}
                 </span>
+                {advancedMode && (
+                  <span className="block break-all font-mono text-[10px] font-normal text-muted-foreground">
+                    {leaf.fact}
+                  </span>
+                )}
                 <span className="text-muted-foreground">
                   {leaf.passed ? "Matched" : "Did not match"}
                 </span>
@@ -204,11 +316,32 @@ function TraceFacts({
                 )}
               </TableHead>
               <TableCell className="whitespace-normal break-words align-top">
-                {displayValue(leaf.actual, catalog, leaf.fact)}
+                {formatFactDisplayValue(
+                  leaf.actual,
+                  leaf.fact,
+                  catalog,
+                  timezone,
+                )}
               </TableCell>
               <TableCell className="whitespace-normal break-words align-top">
                 {Object.hasOwn(leaf, "expected")
-                  ? displayValue(leaf.expected, catalog, leaf.fact)
+                  ? Array.isArray(leaf.expected)
+                    ? leaf.expected
+                        .map((item) =>
+                          formatFactDisplayValue(
+                            item,
+                            leaf.fact,
+                            catalog,
+                            timezone,
+                          ),
+                        )
+                        .join(", ")
+                    : formatFactDisplayValue(
+                        leaf.expected,
+                        leaf.fact,
+                        catalog,
+                        timezone,
+                      )
                   : "—"}
               </TableCell>
             </TableRow>
@@ -221,7 +354,9 @@ function TraceFacts({
 
 function TraceStatus({
   entry,
-}: { entry: Parameters<typeof traceEntryStatus>[0] }) {
+}: {
+  entry: Parameters<typeof traceEntryStatus>[0];
+}) {
   return (
     <Badge
       variant={
@@ -239,11 +374,15 @@ function DecisionTrace({
   trace,
   catalog,
   nodes,
+  timezone,
+  advancedMode,
   showEvidence = true,
 }: {
   trace: ExecutionTrace;
   catalog: FactCatalog;
   nodes: NonNullable<LogicLiveDetail["explanation"]>["nodes"];
+  timezone: string;
+  advancedMode: boolean;
   showEvidence?: boolean;
 }) {
   return (
@@ -269,10 +408,15 @@ function DecisionTrace({
                   <p className="break-words font-medium">
                     {node?.label ?? labelForKey(step.stateId)}
                   </p>
+                  {advancedMode && (
+                    <span className="font-mono text-[11px] text-muted-foreground">
+                      {step.stateId}
+                    </span>
+                  )}
                   {step.usedStub && (
                     <Badge variant="warning" className="gap-1">
                       <TriangleAlert className="h-3 w-3" aria-hidden="true" />
-                      Used stub
+                      {advancedMode ? "Used stub" : "Simulated step"}
                     </Badge>
                   )}
                 </div>
@@ -290,15 +434,30 @@ function DecisionTrace({
                   <div key={entry.ruleId} className="grid min-w-0 gap-1">
                     <div className="flex flex-wrap items-center gap-2 break-words text-sm">
                       <span>{entry.label ?? labelForKey(entry.ruleId)}</span>
+                      {advancedMode && (
+                        <span className="font-mono text-[11px] text-muted-foreground">
+                          {entry.ruleId}
+                        </span>
+                      )}
                       <TraceStatus entry={entry} />
                     </div>
                     {entry.leafTraces.length > 0 && (
-                      <TraceFacts facts={entry.leafTraces} catalog={catalog} />
+                      <TraceFacts
+                        facts={entry.leafTraces}
+                        catalog={catalog}
+                        timezone={timezone}
+                        advancedMode={advancedMode}
+                      />
                     )}
                   </div>
                 ))}
                 {!step.ruleTraces?.length && step.leafTraces?.length ? (
-                  <TraceFacts facts={step.leafTraces} catalog={catalog} />
+                  <TraceFacts
+                    facts={step.leafTraces}
+                    catalog={catalog}
+                    timezone={timezone}
+                    advancedMode={advancedMode}
+                  />
                 ) : null}
                 {rows?.length ? (
                   <ul className="grid min-w-0 gap-1.5">
@@ -306,12 +465,19 @@ function DecisionTrace({
                       <li key={row.rowId} className="grid min-w-0 gap-1">
                         <div className="flex flex-wrap items-center gap-2 break-words">
                           <span>{row.label ?? labelForKey(row.rowId)}</span>
+                          {advancedMode && (
+                            <span className="font-mono text-[11px] text-muted-foreground">
+                              {row.rowId}
+                            </span>
+                          )}
                           <TraceStatus entry={row} />
                         </div>
                         {row.cellTraces.length > 0 && (
                           <TraceFacts
                             facts={row.cellTraces}
                             catalog={catalog}
+                            timezone={timezone}
+                            advancedMode={advancedMode}
                           />
                         )}
                       </li>
@@ -324,6 +490,8 @@ function DecisionTrace({
                       trace={step.subflowTrace}
                       catalog={catalog}
                       nodes={[]}
+                      timezone={timezone}
+                      advancedMode={advancedMode}
                       showEvidence={false}
                     />
                   </div>
@@ -333,7 +501,7 @@ function DecisionTrace({
           );
         })}
       </ol>
-      {showEvidence && (
+      {showEvidence && advancedMode && (
         <Accordion type="single" collapsible className="border-t border-border">
           <AccordionItem value="evidence" className="border-b-0">
             <AccordionTrigger className="py-2 text-xs text-muted-foreground">
@@ -376,9 +544,26 @@ export function LogicLiveViewer({
   searchEntities,
   receipts,
   audit,
+  defaultAdvancedMode = false,
+  advancedMode,
+  onAdvancedModeChange,
 }: LogicLiveViewerProps) {
   const [selectedId, setSelectedId] = React.useState(initialFlowId);
   const [query, setQuery] = React.useState("");
+  const [uncontrolledAdvanced, setUncontrolledAdvanced] =
+    React.useState(defaultAdvancedMode);
+  const isAdvanced = advancedMode ?? uncontrolledAdvanced;
+
+  const handleToggleAdvanced = React.useCallback(
+    (next: boolean) => {
+      if (advancedMode === undefined) {
+        setUncontrolledAdvanced(next);
+      }
+      onAdvancedModeChange?.(next);
+    },
+    [advancedMode, onAdvancedModeChange],
+  );
+
   const searchId = React.useId();
   const normalizedQuery = query.trim().toLowerCase();
   const filtered = flows.filter((item) =>
@@ -460,6 +645,8 @@ export function LogicLiveViewer({
               searchEntities={searchEntities}
               receipts={receipts}
               audit={audit}
+              advancedMode={isAdvanced}
+              onToggleAdvanced={handleToggleAdvanced}
             />
           </div>
         ) : (
@@ -476,22 +663,27 @@ function DataDictionary({
   catalog,
   query,
   onQueryChange,
+  advancedMode,
 }: {
   catalog: FactCatalog;
   query: string;
   onQueryChange: (query: string) => void;
+  advancedMode: boolean;
 }) {
   const normalizedQuery = query.trim().toLowerCase();
-  const facts = Object.values(catalog.facts).filter((fact) =>
-    `${fact.id} ${fact.label} ${fact.description ?? ""}`
+  const facts = Object.values(catalog.facts).filter((fact) => {
+    if (!advancedMode && fact.audience === "diagnostic") return false;
+    const plain = formatFactLabel(fact.id, catalog);
+    return `${fact.id} ${fact.label} ${plain} ${fact.description ?? ""}`
       .toLowerCase()
-      .includes(normalizedQuery),
-  );
+      .includes(normalizedQuery);
+  });
   return (
     <div className="grid gap-2 pt-2">
       <Input
         aria-label="Search data dictionary"
         type="search"
+        placeholder="Search dictionary…"
         className="h-8"
         value={query}
         onChange={(e) => onQueryChange(e.currentTarget.value)}
@@ -505,31 +697,298 @@ function DataDictionary({
             >
               <p className="flex flex-wrap items-baseline gap-x-2">
                 <strong className="text-sm font-medium text-foreground">
-                  {fact.label}
+                  {formatFactLabel(fact.id, catalog)}
                 </strong>
-                <code className="break-all">{fact.id}</code>
+                {advancedMode && (
+                  <code className="break-all font-mono text-[11px]">
+                    {fact.id}
+                  </code>
+                )}
+                {fact.audience === "legacy" && (
+                  <Badge variant="outline" className="text-[10px]">
+                    {fact.legacyNote ??
+                      "Old system value, not shown to students"}
+                  </Badge>
+                )}
               </p>
               {fact.description && <p>{fact.description}</p>}
-              <p>
-                Source:{" "}
-                {fact.sourceId
-                  ? catalog.sources[fact.sourceId]?.table
-                  : fact.namespace}{" "}
-                · Sensitivity: {fact.sensitivity ?? (fact.pii ? "pii" : "none")}
-              </p>
-              {fact.allowedValues && (
+              {advancedMode && (
                 <p>
-                  Values:{" "}
+                  Source:{" "}
+                  {fact.sourceId
+                    ? catalog.sources[fact.sourceId]?.table
+                    : fact.namespace}{" "}
+                  · Sensitivity:{" "}
+                  {fact.sensitivity ?? (fact.pii ? "pii" : "none")}
+                </p>
+              )}
+              {fact.allowedValues && fact.allowedValues.length > 0 && (
+                <p>
+                  Options:{" "}
                   {fact.allowedValues
-                    .map((option) => `${option.label} (${option.value})`)
+                    .map((option) =>
+                      advancedMode
+                        ? `${option.label} (${option.value})`
+                        : option.label,
+                    )
                     .join(", ")}
+                </p>
+              )}
+              {fact.example !== undefined && !isSensitiveFact(fact) && (
+                <p>
+                  Example:{" "}
+                  {Array.isArray(fact.example)
+                    ? fact.example.join(", ")
+                    : String(fact.example)}
                 </p>
               )}
             </li>
           ))}
         </ul>
       ) : (
-        <p className="text-sm text-muted-foreground">No matching facts.</p>
+        <p className="text-sm text-muted-foreground">No matching inputs.</p>
+      )}
+    </div>
+  );
+}
+
+function WhatIfFactField({
+  factId,
+  def,
+  catalog,
+  snapshot,
+  draft,
+  issue,
+  timezone,
+  advancedMode,
+  onSetValue,
+  onSetDraft,
+  onClearBadNativeDate,
+  onMarkBadNativeDate,
+}: {
+  factId: string;
+  def: FactDef | undefined;
+  catalog: FactCatalog;
+  snapshot: FactSnapshot;
+  draft: string | undefined;
+  issue: FactValidationIssue | undefined;
+  timezone: string;
+  advancedMode: boolean;
+  onSetValue: (factId: string, value: unknown) => void;
+  onSetDraft: (factId: string, raw: string | undefined) => void;
+  onClearBadNativeDate: (factId: string) => void;
+  onMarkBadNativeDate: (factId: string) => void;
+}) {
+  const inputId = React.useId();
+  const label = formatFactLabel(factId, catalog);
+  const entry = resolveSnapshotFactEntry(snapshot, factId);
+  const currentValue = entry.exists ? entry.value : undefined;
+  const valueType = def?.valueType ?? "string";
+
+  let control: React.ReactNode;
+
+  if (valueType === "boolean") {
+    const selectVal =
+      currentValue === true
+        ? "true"
+        : currentValue === false
+          ? "false"
+          : UNSET_SELECT_VALUE;
+    control = (
+      <Select
+        id={inputId}
+        aria-label={label}
+        value={selectVal}
+        onValueChange={(next) => {
+          onSetDraft(factId, undefined);
+          onClearBadNativeDate(factId);
+          if (next === "true") onSetValue(factId, true);
+          else if (next === "false") onSetValue(factId, false);
+          else onSetValue(factId, undefined);
+        }}
+        options={[
+          { value: UNSET_SELECT_VALUE, label: "Not set" },
+          { value: "true", label: "Yes" },
+          { value: "false", label: "No" },
+        ]}
+        className="w-full"
+        wrapperClassName="w-full"
+      />
+    );
+  } else if (
+    def?.allowedValues &&
+    def.allowedValues.length > 0 &&
+    valueType !== "string[]"
+  ) {
+    const selectVal =
+      typeof currentValue === "string" && currentValue !== ""
+        ? currentValue
+        : UNSET_SELECT_VALUE;
+    control = (
+      <Select
+        id={inputId}
+        aria-label={label}
+        value={selectVal}
+        searchable={def.allowedValues.length > 5}
+        onValueChange={(next) => {
+          onSetDraft(factId, undefined);
+          onClearBadNativeDate(factId);
+          onSetValue(factId, next === UNSET_SELECT_VALUE ? undefined : next);
+        }}
+        options={[
+          { value: UNSET_SELECT_VALUE, label: "Not set" },
+          ...def.allowedValues.map((opt) => ({
+            value: opt.value,
+            label: advancedMode ? `${opt.label} (${opt.value})` : opt.label,
+          })),
+        ]}
+        className="w-full"
+        wrapperClassName="w-full"
+      />
+    );
+  } else if (valueType === "date") {
+    const displayDate =
+      draft !== undefined
+        ? draft
+        : toDateInputValue(currentValue, def?.storedTimezone ?? timezone);
+    control = (
+      <Input
+        id={inputId}
+        type="date"
+        aria-invalid={issue ? true : undefined}
+        className={cn("h-8", issue && "border-destructive")}
+        value={displayDate}
+        onChange={(event) => {
+          const raw = event.currentTarget.value;
+          const badInput = event.currentTarget.validity?.badInput ?? false;
+          if (badInput) {
+            onMarkBadNativeDate(factId);
+            onSetDraft(factId, raw);
+            return;
+          }
+          onClearBadNativeDate(factId);
+          if (!raw.trim()) {
+            onSetDraft(factId, undefined);
+            onSetValue(factId, undefined);
+            return;
+          }
+          const iso = dateInputValueToIso(raw, def?.storedTimezone ?? timezone);
+          if (iso) {
+            onSetDraft(factId, undefined);
+            onSetValue(factId, iso);
+          } else {
+            onSetDraft(factId, raw);
+          }
+        }}
+      />
+    );
+  } else if (valueType === "number") {
+    const displayNum =
+      draft !== undefined
+        ? draft
+        : typeof currentValue === "number"
+          ? String(currentValue)
+          : typeof currentValue === "string"
+            ? currentValue
+            : "";
+    control = (
+      <Input
+        id={inputId}
+        type="text"
+        inputMode="decimal"
+        placeholder="Enter a number"
+        aria-invalid={issue ? true : undefined}
+        className={cn("h-8", issue && "border-destructive")}
+        value={displayNum}
+        onChange={(event) => {
+          const raw = event.currentTarget.value;
+          onClearBadNativeDate(factId);
+          if (!raw.trim()) {
+            onSetDraft(factId, undefined);
+            onSetValue(factId, undefined);
+            return;
+          }
+          if (isStrictValidNumberInput(raw)) {
+            onSetDraft(factId, undefined);
+            onSetValue(factId, Number(raw.trim()));
+          } else {
+            onSetDraft(factId, raw);
+          }
+        }}
+      />
+    );
+  } else if (valueType === "string[]") {
+    const displayArr =
+      draft !== undefined
+        ? draft
+        : Array.isArray(currentValue)
+          ? currentValue.map(String).join(", ")
+          : typeof currentValue === "string"
+            ? currentValue
+            : "";
+    control = (
+      <Input
+        id={inputId}
+        type="text"
+        placeholder="Comma-separated values"
+        aria-invalid={issue ? true : undefined}
+        className={cn("h-8", issue && "border-destructive")}
+        value={displayArr}
+        onChange={(event) => {
+          const raw = event.currentTarget.value;
+          onSetDraft(factId, undefined);
+          if (!raw.trim()) {
+            onSetValue(factId, undefined);
+            return;
+          }
+          const parts = raw
+            .split(",")
+            .map((part) => part.trim())
+            .filter(Boolean);
+          onSetValue(factId, parts.length > 0 ? parts : undefined);
+        }}
+      />
+    );
+  } else {
+    const displayStr =
+      draft !== undefined
+        ? draft
+        : currentValue === undefined || currentValue === null
+          ? ""
+          : String(currentValue);
+    control = (
+      <Input
+        id={inputId}
+        type="text"
+        placeholder="Enter value"
+        aria-invalid={issue ? true : undefined}
+        className={cn("h-8", issue && "border-destructive")}
+        value={displayStr}
+        onChange={(event) => {
+          const raw = event.currentTarget.value;
+          onSetDraft(factId, undefined);
+          onSetValue(factId, raw === "" ? undefined : raw);
+        }}
+      />
+    );
+  }
+
+  return (
+    <div className="grid min-w-0 content-start gap-1">
+      <Label
+        htmlFor={inputId}
+        className="break-words text-xs font-medium leading-snug"
+      >
+        <span>{label}</span>
+        {advancedMode && (
+          <span className="ml-1.5 font-mono text-[10px] font-normal text-muted-foreground">
+            {factId}
+          </span>
+        )}
+      </Label>
+      {control}
+      {issue && (
+        <p className="text-xs font-medium text-destructive">{issue.message}</p>
       )}
     </div>
   );
@@ -545,6 +1004,8 @@ function LiveFlow({
   searchEntities,
   receipts,
   audit,
+  advancedMode,
+  onToggleAdvanced,
 }: Pick<
   LogicLiveViewerProps,
   | "catalog"
@@ -555,7 +1016,12 @@ function LiveFlow({
   | "searchEntities"
   | "receipts"
   | "audit"
-> & { flow: LiveFlowRecord }) {
+> & {
+  flow: LiveFlowRecord;
+  advancedMode: boolean;
+  onToggleAdvanced: (next: boolean) => void;
+}) {
+  const advancedSwitchId = React.useId();
   const [display, setDisplay] = React.useState<LogicLiveDetail | null>(null);
   const [loadError, setLoadError] = React.useState<string | null>(null);
   const [refresh, setRefresh] = React.useState(0);
@@ -568,9 +1034,22 @@ function LiveFlow({
   );
   const requestGeneration = React.useRef(0);
   const [selectedState, setSelectedState] = React.useState<string | null>(null);
+
+  // What-If typed + JSON state
+  const [whatIfSnapshot, setWhatIfSnapshot] = React.useState<{
+    db: Record<string, unknown>;
+    req: Record<string, unknown>;
+  }>({ db: {}, req: {} });
   const [simulation, setSimulation] = React.useState('{"db":{},"req":{}}');
+  const [jsonError, setJsonError] = React.useState<string | null>(null);
+  const [rawDrafts, setRawDrafts] = React.useState<Record<string, string>>({});
+  const [badNativeDateFactIds, setBadNativeDateFactIds] = React.useState<
+    Set<string>
+  >(() => new Set());
+  const [whatIfFilter, setWhatIfFilter] = React.useState("");
   const [currentState, setCurrentState] = React.useState("");
   const [eventName, setEventName] = React.useState("");
+
   const [entityQuery, setEntityQuery] = React.useState("");
   const [entities, setEntities] = React.useState<
     readonly EntitySearchResult[] | null
@@ -621,6 +1100,316 @@ function LiveFlow({
   const isRunnable =
     live.bindingStatus === "db_active" ||
     live.bindingStatus === "builtin_default";
+
+  const verifiedResult =
+    result?.trace.logicHash === live.logicHash ? result : null;
+
+  const defaultClock = React.useMemo(
+    () => getRealTodayClock(document?.timezone ?? catalog.defaultTimezone),
+    [document?.timezone, catalog.defaultTimezone],
+  );
+  const activeClock = verifiedResult?.trace.clock ?? defaultClock;
+  const evalTimezone = normalizeTimezoneForDisplay(
+    activeClock.timezone || document?.timezone || catalog.defaultTimezone,
+  );
+  const clockSimulated = isClockSimulated(activeClock.nowIso, evalTimezone);
+  const simulatedShortDate = clockSimulated
+    ? (formatShortCalendarDate(activeClock.nowIso, evalTimezone) ??
+      activeClock.nowIso)
+    : null;
+
+  const contract = React.useMemo(
+    () =>
+      document
+        ? summarizeFlowContract(document, catalog, display?.subflows)
+        : null,
+    [document, catalog, display?.subflows],
+  );
+
+  const compositeManifest = React.useMemo(
+    () =>
+      document
+        ? extractCompositeFactManifest(
+            document,
+            catalog,
+            display?.subflows,
+            verifiedResult?.trace,
+          )
+        : null,
+    [document, catalog, display?.subflows, verifiedResult?.trace],
+  );
+
+  const whatIfFactIds = React.useMemo(
+    () =>
+      compositeManifest
+        ? [...compositeManifest.dbFactIds, ...compositeManifest.reqFactIds]
+        : [],
+    [compositeManifest],
+  );
+
+  const validationIssues = React.useMemo(
+    () =>
+      validateFactInputs({
+        snapshot: whatIfSnapshot,
+        factIds: whatIfFactIds,
+        catalog,
+        rawDrafts,
+        badNativeDateFactIds,
+        jsonErrorMessage: jsonError,
+      }),
+    [
+      whatIfSnapshot,
+      whatIfFactIds,
+      catalog,
+      rawDrafts,
+      badNativeDateFactIds,
+      jsonError,
+    ],
+  );
+  const issueByFactId = React.useMemo(() => {
+    const map = new Map<string, FactValidationIssue>();
+    for (const issue of validationIssues) {
+      map.set(issue.factId, issue);
+    }
+    return map;
+  }, [validationIssues]);
+  const hasInputErrors = validationIssues.length > 0;
+
+  const resetWhatIfInputs = React.useCallback(() => {
+    const empty = { db: {}, req: {} };
+    setWhatIfSnapshot(empty);
+    setSimulation('{"db":{},"req":{}}');
+    setJsonError(null);
+    setRawDrafts({});
+    setBadNativeDateFactIds(new Set());
+    setCurrentState("");
+    setEventName("");
+  }, []);
+
+  const loadExampleWhatIfInputs = React.useCallback(() => {
+    if (!document) return;
+    const example = generateExampleSnapshot(document, catalog, {
+      subflows: display?.subflows,
+      anchorClock: defaultClock,
+    });
+    const nextSnap = {
+      db: stripForbiddenKeys({ ...(example.snapshot.db ?? {}) }),
+      req: stripForbiddenKeys({ ...(example.snapshot.req ?? {}) }),
+    };
+    setWhatIfSnapshot(nextSnap);
+    setSimulation(JSON.stringify(nextSnap, null, 2));
+    setJsonError(null);
+    setRawDrafts({});
+    setBadNativeDateFactIds(new Set());
+  }, [document, catalog, display?.subflows, defaultClock]);
+
+  const handleSetTypedFactValue = React.useCallback(
+    (factId: string, value: unknown) => {
+      setWhatIfSnapshot((prev) => {
+        const updated = writeSnapshotFactValue(prev, factId, value);
+        const nextSnap = {
+          db: updated.db ?? {},
+          req: updated.req ?? {},
+        };
+        setSimulation(JSON.stringify(nextSnap, null, 2));
+        setJsonError(null);
+        return nextSnap;
+      });
+    },
+    [],
+  );
+
+  const handleSetDraft = React.useCallback(
+    (factId: string, raw: string | undefined) => {
+      setRawDrafts((prev) => {
+        const next = { ...prev };
+        if (raw === undefined) delete next[factId];
+        else next[factId] = raw;
+        return next;
+      });
+    },
+    [],
+  );
+
+  const handleMarkBadNativeDate = React.useCallback((factId: string) => {
+    setBadNativeDateFactIds((prev) => {
+      const next = new Set(prev);
+      next.add(factId);
+      return next;
+    });
+  }, []);
+
+  const handleClearBadNativeDate = React.useCallback((factId: string) => {
+    setBadNativeDateFactIds((prev) => {
+      if (!prev.has(factId)) return prev;
+      const next = new Set(prev);
+      next.delete(factId);
+      return next;
+    });
+  }, []);
+
+  const handleSimulationJsonChange = React.useCallback((text: string) => {
+    setSimulation(text);
+    const parsed = parseSnapshotJsonInput(text);
+    if (parsed.error || !parsed.snapshot) {
+      setJsonError(parsed.error ?? "Invalid JSON");
+      return;
+    }
+    setJsonError(null);
+    setWhatIfSnapshot(parsed.snapshot);
+    setRawDrafts({});
+    setBadNativeDateFactIds(new Set());
+  }, []);
+
+  const activeResultSnapshot = React.useMemo<FactSnapshot>(
+    () => (resultKind === "simulation" ? whatIfSnapshot : { db: {}, req: {} }),
+    [resultKind, whatIfSnapshot],
+  );
+
+  const stepRows = React.useMemo(
+    () =>
+      document && verifiedResult && !hasInputErrors
+        ? extractUnifiedStepRows({
+            doc: document,
+            catalog,
+            subflows: display?.subflows,
+            snapshot: activeResultSnapshot,
+            evaluationResult: verifiedResult,
+            clock: activeClock,
+            contractSummary: contract ?? undefined,
+          })
+        : [],
+    [
+      document,
+      verifiedResult,
+      hasInputErrors,
+      catalog,
+      display?.subflows,
+      activeResultSnapshot,
+      activeClock,
+      contract,
+    ],
+  );
+
+  const {
+    primaryOutcomeEntries,
+    legacyOutcomeEntries,
+    diagnosticOutcomeEntries,
+  } = React.useMemo(() => {
+    if (!verifiedResult) {
+      return {
+        primaryOutcomeEntries: [] as OutcomeDisplayEntry[],
+        legacyOutcomeEntries: [] as OutcomeDisplayEntry[],
+        diagnosticOutcomeEntries: [] as OutcomeDisplayEntry[],
+      };
+    }
+    const primary: OutcomeDisplayEntry[] = [];
+    const legacy: OutcomeDisplayEntry[] = [];
+    const diagnostic: OutcomeDisplayEntry[] = [];
+    const byKey = new Map<string, OutputFieldSummary>();
+    for (const out of contract?.outputs ?? []) {
+      byKey.set(out.key, out);
+    }
+
+    const handled = new Set<string>();
+    for (const out of contract?.primaryOutputs ?? []) {
+      if (Object.hasOwn(verifiedResult.outcome, out.key)) {
+        handled.add(out.key);
+        primary.push({
+          key: out.key,
+          label: out.label || formatFactLabel(out.key, catalog),
+          value: verifiedResult.outcome[out.key],
+        });
+      }
+    }
+    for (const out of contract?.legacyOutputs ?? []) {
+      if (Object.hasOwn(verifiedResult.outcome, out.key)) {
+        handled.add(out.key);
+        legacy.push({
+          key: out.key,
+          label: out.label || formatFactLabel(out.key, catalog),
+          value: verifiedResult.outcome[out.key],
+          legacyNote: out.legacyNote,
+        });
+      }
+    }
+    for (const out of contract?.diagnosticOutputs ?? []) {
+      if (Object.hasOwn(verifiedResult.outcome, out.key)) {
+        handled.add(out.key);
+        diagnostic.push({
+          key: out.key,
+          label: out.label || formatFactLabel(out.key, catalog),
+          value: verifiedResult.outcome[out.key],
+        });
+      }
+    }
+
+    for (const [key, value] of Object.entries(verifiedResult.outcome)) {
+      if (handled.has(key)) continue;
+      const meta = byKey.get(key);
+      if (
+        meta?.audience === "diagnostic" ||
+        catalog.facts[key]?.audience === "diagnostic" ||
+        key.startsWith("appliedRule.")
+      ) {
+        diagnostic.push({
+          key,
+          label: meta?.label || formatFactLabel(key, catalog),
+          value,
+        });
+        continue;
+      }
+      if (
+        meta?.audience === "legacy" ||
+        catalog.facts[key]?.audience === "legacy"
+      ) {
+        legacy.push({
+          key,
+          label: meta?.label || formatFactLabel(key, catalog),
+          value,
+          legacyNote: meta?.legacyNote ?? catalog.facts[key]?.legacyNote,
+        });
+        continue;
+      }
+      primary.push({
+        key,
+        label: meta?.label || formatFactLabel(key, catalog),
+        value,
+      });
+    }
+
+    return {
+      primaryOutcomeEntries: primary,
+      legacyOutcomeEntries: legacy,
+      diagnosticOutcomeEntries: diagnostic,
+    };
+  }, [verifiedResult, contract, catalog]);
+
+  const hasDateOutputs = React.useMemo(
+    () =>
+      (contract?.primaryOutputs.some((o) => o.valueType === "date") ?? false) ||
+      stepRows.some((r) => r.primaryIsDate || r.anchorLink !== null) ||
+      primaryOutcomeEntries.some(
+        (entry) => formatDeadlineCountdown(entry.value, activeClock) !== null,
+      ),
+    [contract, stepRows, primaryOutcomeEntries, activeClock],
+  );
+
+  const primaryNoun = inferPrimaryOutcomeNoun(
+    contract?.primaryOutputs ?? [],
+    hasDateOutputs,
+  );
+
+  const filteredWhatIfFactIds = React.useMemo(() => {
+    const q = whatIfFilter.trim().toLowerCase();
+    if (!q) return whatIfFactIds;
+    return whatIfFactIds.filter((id) => {
+      if (issueByFactId.has(id)) return true;
+      const label = formatFactLabel(id, catalog).toLowerCase();
+      return label.includes(q) || id.toLowerCase().includes(q);
+    });
+  }, [whatIfFilter, whatIfFactIds, catalog, issueByFactId]);
+
   const dryRun = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!document || !isRunnable || running) return;
@@ -656,10 +1445,10 @@ function LiveFlow({
       if (generation === requestGeneration.current) setRunning(false);
     }
   };
-  const verifiedResult =
-    result?.trace.logicHash === live.logicHash ? result : null;
+
   const decisionStatus =
     verifiedResult && resultStatuses[verifiedResult.status];
+
   const findCases = async () => {
     const query = entityQuery.trim();
     if (!searchEntities || !query || searching) return;
@@ -680,7 +1469,7 @@ function LiveFlow({
       <CardHeader className="grid min-w-0 gap-3 space-y-0 border-b border-border px-3 py-3 sm:px-4">
         <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-1.5">
           <div className="min-w-0 flex-1">
-            <h2 className="break-words text-base font-semibold leading-6">
+            <h2 className="break-words text-base font-semibold leading-6 [overflow-wrap:anywhere]">
               {live.name}
             </h2>
             {live.description && (
@@ -689,18 +1478,40 @@ function LiveFlow({
               </CardDescription>
             )}
           </div>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            disabled={running}
-            onClick={() => {
-              setRunError(null);
-              setRefresh((value) => value + 1);
-            }}
-          >
-            Refresh flow
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            {hasInputErrors && (
+              <Badge variant="destructive" className="h-8 gap-1 px-2.5 text-xs">
+                <CircleAlert className="h-3.5 w-3.5" aria-hidden="true" />
+                {pluralize(validationIssues.length, "invalid input")}
+              </Badge>
+            )}
+            <div className="flex h-8 items-center gap-2 rounded-md border border-border bg-muted/30 px-2.5">
+              <Switch
+                id={advancedSwitchId}
+                checked={advancedMode}
+                onCheckedChange={onToggleAdvanced}
+                aria-label="Advanced"
+              />
+              <Label
+                htmlFor={advancedSwitchId}
+                className="cursor-pointer select-none text-xs font-medium text-foreground"
+              >
+                Advanced
+              </Label>
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={running}
+              onClick={() => {
+                setRunError(null);
+                setRefresh((value) => value + 1);
+              }}
+            >
+              Refresh flow
+            </Button>
+          </div>
         </div>
         <dl className="grid min-w-0 grid-cols-2 gap-x-4 gap-y-2 text-xs xl:grid-cols-[minmax(5rem,auto)_minmax(9rem,auto)_minmax(0,1fr)_minmax(7rem,auto)]">
           <div className="min-w-0">
@@ -714,7 +1525,9 @@ function LiveFlow({
             </dd>
           </div>
           <div className="min-w-0">
-            <dt className="text-muted-foreground">Runtime</dt>
+            <dt className="text-muted-foreground">
+              {advancedMode ? "Runtime" : "Status"}
+            </dt>
             <dd className="grid justify-items-start gap-1 break-words">
               <Badge
                 variant={
@@ -734,7 +1547,9 @@ function LiveFlow({
             </dd>
           </div>
           <div className="min-w-0">
-            <dt className="text-muted-foreground">Runtime scopes</dt>
+            <dt className="text-muted-foreground">
+              {advancedMode ? "Runtime scopes" : "Scopes"}
+            </dt>
             <dd className="break-words font-medium">
               {live.runtimeScopes
                 .map((scope) => `${scope.label} (${scope.mode})`)
@@ -751,36 +1566,37 @@ function LiveFlow({
           </div>
         </dl>
       </CardHeader>
-      {(live.draftBehindActive || live.catalogSkew || live.hasActiveStubs) && (
-        <div className="border-b border-border px-3 py-3 sm:px-4">
-          <Alert variant="warning">
-            <TriangleAlert className="h-4 w-4" aria-hidden="true" />
-            <AlertTitle>Runtime warnings</AlertTitle>
-            <AlertDescription>
-              <ul className="space-y-1">
-                {live.hasActiveStubs && (
-                  <li>
-                    <strong>Active stubs.</strong> This flow has enabled subflow
-                    stubs.
-                  </li>
-                )}
-                {live.catalogSkew && (
-                  <li>
-                    <strong>Catalog drift.</strong> The flow and current fact
-                    catalog use different versions.
-                  </li>
-                )}
-                {live.draftBehindActive && (
-                  <li>
-                    <strong>Draft behind live.</strong> The draft is based on a
-                    different active version.
-                  </li>
-                )}
-              </ul>
-            </AlertDescription>
-          </Alert>
-        </div>
-      )}
+      {advancedMode &&
+        (live.draftBehindActive || live.catalogSkew || live.hasActiveStubs) && (
+          <div className="border-b border-border px-3 py-3 sm:px-4">
+            <Alert variant="warning">
+              <TriangleAlert className="h-4 w-4" aria-hidden="true" />
+              <AlertTitle>Runtime warnings</AlertTitle>
+              <AlertDescription>
+                <ul className="space-y-1">
+                  {live.hasActiveStubs && (
+                    <li>
+                      <strong>Active stubs.</strong> This flow has enabled
+                      subflow stubs.
+                    </li>
+                  )}
+                  {live.catalogSkew && (
+                    <li>
+                      <strong>Catalog drift.</strong> The flow and current fact
+                      catalog use different versions.
+                    </li>
+                  )}
+                  {live.draftBehindActive && (
+                    <li>
+                      <strong>Draft behind live.</strong> The draft is based on
+                      a different active version.
+                    </li>
+                  )}
+                </ul>
+              </AlertDescription>
+            </Alert>
+          </div>
+        )}
       {loadError && (
         <div className="px-3 py-3 sm:px-4">
           <Alert variant="destructive">
@@ -820,12 +1636,22 @@ function LiveFlow({
       )}
       {document && (
         <>
-          <div className="space-y-3 px-3 py-3 sm:px-4">
-            <FlowPurpose document={document} catalog={catalog} />
+          <div className="space-y-3 border-b border-border px-3 py-3 sm:px-4">
+            <FlowPurpose
+              document={document}
+              catalog={catalog}
+              subflows={display?.subflows}
+              advancedMode={advancedMode}
+            />
             <FlowComposition
               document={document}
               catalog={catalog}
               subflows={display?.subflows}
+              evaluationResult={hasInputErrors ? null : verifiedResult}
+              clock={activeClock}
+              hasInvalidInputs={hasInputErrors}
+              advancedMode={advancedMode}
+              onSelectState={(stateId) => setSelectedState(stateId)}
             />
           </div>
           {isRunnable && hasFlowCapability(capability, "debugger") && (
@@ -947,24 +1773,63 @@ function LiveFlow({
               </Alert>
             </div>
           )}
-          {verifiedResult && decisionStatus && (
+          {hasInputErrors && (
+            <div className="border-b border-border px-3 py-3 sm:px-4">
+              <Alert variant="destructive">
+                <CircleAlert className="h-4 w-4" aria-hidden="true" />
+                <AlertTitle>
+                  {pluralize(validationIssues.length, "invalid input")} — fix to
+                  calculate
+                </AlertTitle>
+                <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    Results hidden while input(s) have errors — fix or reset to
+                    recalculate.
+                  </span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-7 gap-1 text-xs"
+                    onClick={resetWhatIfInputs}
+                  >
+                    <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                    Reset inputs
+                  </Button>
+                </AlertDescription>
+              </Alert>
+            </div>
+          )}
+          {!hasInputErrors && verifiedResult && decisionStatus && (
             <section
               aria-label={
                 resultKind === "simulation"
                   ? "Simulation decision"
                   : "Dry-run decision"
               }
-              className="grid min-w-0 gap-2 border-b border-border px-3 py-3 sm:px-4"
+              className="grid min-w-0 gap-3 border-b border-border px-3 py-3 sm:px-4"
             >
-              <Card className="min-w-0 gap-0 p-0">
+              <Card className="min-w-0 gap-0 p-0 shadow-none">
                 <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0 px-3 pb-2 pt-3">
-                  <CardTitle className="text-sm">
-                    <h3>
-                      {resultKind === "simulation"
-                        ? "Simulated decision"
-                        : "Live dry-run decision"}
-                    </h3>
-                  </CardTitle>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <CardTitle className="text-sm">
+                      <h3>
+                        {resultKind === "simulation"
+                          ? "Simulated decision"
+                          : "Live dry-run decision"}
+                      </h3>
+                    </CardTitle>
+                    {primaryOutcomeEntries.length > 0 && (
+                      <Badge variant="secondary" className="text-xs">
+                        {pluralize(primaryOutcomeEntries.length, primaryNoun)}
+                      </Badge>
+                    )}
+                    {clockSimulated && simulatedShortDate && (
+                      <Badge variant="warning" className="text-xs">
+                        Simulated date: {simulatedShortDate}
+                      </Badge>
+                    )}
+                  </div>
                   <Badge variant={decisionStatus.variant} className="gap-1">
                     <decisionStatus.Icon
                       className="h-3 w-3"
@@ -973,55 +1838,225 @@ function LiveFlow({
                     {decisionStatus.label}
                   </Badge>
                 </CardHeader>
-                <CardContent className="grid gap-2 px-3 pb-3">
+                <CardContent className="grid gap-3 px-3 pb-3">
                   <output className="block break-words text-base font-semibold leading-6 empty:hidden">
                     {verifiedResult.exitPort
                       ? (document.interface.exitPorts[verifiedResult.exitPort]
                           ?.description ?? labelForKey(verifiedResult.exitPort))
                       : null}
+                    {advancedMode && verifiedResult.exitPort && (
+                      <span className="ml-2 font-mono text-xs font-normal text-muted-foreground">
+                        {verifiedResult.exitPort}
+                      </span>
+                    )}
                     {verifiedResult.effects.length > 0 && (
                       <span className="ml-2 text-xs font-normal text-muted-foreground">
-                        {verifiedResult.effects.length} planned{" "}
-                        {verifiedResult.effects.length === 1
-                          ? "effect"
-                          : "effects"}
+                        {pluralize(
+                          verifiedResult.effects.length,
+                          "planned effect",
+                        )}
                       </span>
                     )}
                   </output>
-                  <dl className="flex flex-wrap gap-x-4 gap-y-1 empty:hidden">
-                    {Object.entries(verifiedResult.outcome).map(
-                      ([key, value]) => (
-                        <div className="break-words" key={key}>
-                          <dt className="text-xs text-muted-foreground">
-                            {labelForKey(key)}
-                          </dt>
-                          <dd className="text-sm font-semibold">
-                            {displayValue(value)}
-                          </dd>
-                        </div>
-                      ),
-                    )}
-                  </dl>
+
+                  {primaryOutcomeEntries.length > 0 && (
+                    <dl className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                      {primaryOutcomeEntries.map((entry) => {
+                        const countdown = formatDeadlineCountdown(
+                          entry.value,
+                          activeClock,
+                        );
+                        return (
+                          <div
+                            key={entry.key}
+                            className="flex min-w-0 flex-col gap-1 rounded-md border border-border bg-background p-2.5"
+                          >
+                            <dt className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                              <span>{entry.label}</span>
+                              {advancedMode && (
+                                <span className="ml-1 font-mono text-[10px]">
+                                  ({entry.key})
+                                </span>
+                              )}
+                            </dt>
+                            <dd className="flex flex-wrap items-center gap-2 break-words text-sm font-semibold">
+                              {countdown ? (
+                                <>
+                                  <span
+                                    className={cn(
+                                      countdown.isOverdue && "text-destructive",
+                                    )}
+                                  >
+                                    {countdown.formattedDate}
+                                  </span>
+                                  <Badge
+                                    variant={
+                                      countdown.isOverdue
+                                        ? "destructive"
+                                        : countdown.isDueToday
+                                          ? "warning"
+                                          : "secondary"
+                                    }
+                                    className="px-1.5 py-0 text-[10px]"
+                                  >
+                                    {countdown.relativeLabel}
+                                  </Badge>
+                                </>
+                              ) : (
+                                <span>
+                                  {formatFactDisplayValue(
+                                    entry.value,
+                                    entry.key,
+                                    catalog,
+                                    evalTimezone,
+                                  )}
+                                </span>
+                              )}
+                            </dd>
+                          </div>
+                        );
+                      })}
+                    </dl>
+                  )}
+
+                  {legacyOutcomeEntries.length > 0 && (
+                    <Collapsible
+                      key={`legacy-${String(advancedMode)}`}
+                      defaultOpen={advancedMode}
+                      className="rounded-md border border-border bg-muted/20 p-2"
+                    >
+                      <CollapsibleTrigger asChild>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="h-auto w-full justify-between px-1 py-1 text-xs text-muted-foreground hover:text-foreground"
+                        >
+                          <span>
+                            Legacy system values ({legacyOutcomeEntries.length})
+                            — not shown to students
+                          </span>
+                        </Button>
+                      </CollapsibleTrigger>
+                      <CollapsibleContent className="mt-2 space-y-1.5">
+                        {legacyOutcomeEntries.map((item) => (
+                          <div
+                            key={item.key}
+                            className="flex flex-wrap items-center justify-between gap-2 rounded border border-border bg-background px-2.5 py-1.5 text-xs"
+                          >
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-medium">{item.label}</span>
+                              {advancedMode && (
+                                <span className="font-mono text-[10px] text-muted-foreground">
+                                  {item.key}
+                                </span>
+                              )}
+                              <Badge variant="outline" className="text-[10px]">
+                                {item.legacyNote ??
+                                  "Old system value, not shown to students"}
+                              </Badge>
+                            </div>
+                            <span className="font-medium">
+                              {formatFactDisplayValue(
+                                item.value,
+                                item.key,
+                                catalog,
+                                evalTimezone,
+                              )}
+                            </span>
+                          </div>
+                        ))}
+                      </CollapsibleContent>
+                    </Collapsible>
+                  )}
+
+                  {advancedMode && diagnosticOutcomeEntries.length > 0 && (
+                    <Collapsible className="rounded-md border border-border bg-muted/20 p-2">
+                      <CollapsibleTrigger asChild>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="h-auto w-full justify-between px-1 py-1 text-xs text-muted-foreground hover:text-foreground"
+                        >
+                          <span>
+                            Diagnostic outputs (
+                            {diagnosticOutcomeEntries.length})
+                          </span>
+                        </Button>
+                      </CollapsibleTrigger>
+                      <CollapsibleContent className="mt-2 space-y-1">
+                        {diagnosticOutcomeEntries.map((item) => (
+                          <div
+                            key={item.key}
+                            className="flex flex-wrap items-center justify-between gap-2 rounded border border-border bg-background px-2 py-1 font-mono text-[11px]"
+                          >
+                            <span className="break-all text-muted-foreground">
+                              {item.key}
+                            </span>
+                            <span>
+                              {formatFactDisplayValue(
+                                item.value,
+                                item.key,
+                                catalog,
+                                evalTimezone,
+                              )}
+                            </span>
+                          </div>
+                        ))}
+                      </CollapsibleContent>
+                    </Collapsible>
+                  )}
                 </CardContent>
               </Card>
+
               {verifiedResult.error && (
                 <Alert variant="destructive">
                   <CircleAlert className="h-4 w-4" aria-hidden="true" />
                   <AlertTitle>Evaluation failed</AlertTitle>
                   <AlertDescription className="break-words">
-                    {verifiedResult.error}
+                    {formatEvaluationErrorMessage(
+                      verifiedResult.error,
+                      advancedMode,
+                    )}
                   </AlertDescription>
                 </Alert>
               )}
+
+              {hasDateOutputs && (
+                <DateTimeline
+                  doc={document}
+                  catalog={catalog}
+                  subflows={display?.subflows}
+                  snapshot={activeResultSnapshot}
+                  evaluationResult={verifiedResult}
+                  clock={activeClock}
+                  hasInvalidInputs={hasInputErrors}
+                  advancedMode={advancedMode}
+                  onSelectStep={(stateId) => setSelectedState(stateId)}
+                />
+              )}
+
+              <UnifiedStepOutcomeTable
+                rows={stepRows}
+                catalog={catalog}
+                timezone={evalTimezone}
+                hasDateOutputs={hasDateOutputs}
+                advancedMode={advancedMode}
+                onSelectState={(stateId) => setSelectedState(stateId)}
+              />
+
               <div className="mt-1 border-t border-border pt-2">
                 <h4 className="text-sm font-semibold">Decision path</h4>
                 <DecisionTrace
                   trace={verifiedResult.trace}
                   catalog={catalog}
                   nodes={explanation?.nodes ?? []}
+                  timezone={evalTimezone}
+                  advancedMode={advancedMode}
                 />
               </div>
-              {verifiedResult.observability && (
+              {advancedMode && verifiedResult.observability && (
                 <Waterfall spans={verifiedResult.observability.spans} />
               )}
             </section>
@@ -1059,8 +2094,13 @@ function LiveFlow({
                 <div className="divide-y divide-border">
                   {explanation.nodes.map((node) => (
                     <div key={node.id} className="grid min-w-0 gap-1 py-2">
-                      <h4 className="break-words text-sm font-medium">
-                        {node.label}
+                      <h4 className="flex flex-wrap items-baseline gap-2 break-words text-sm font-medium">
+                        <span>{node.label}</span>
+                        {advancedMode && (
+                          <span className="font-mono text-[11px] font-normal text-muted-foreground">
+                            {node.id}
+                          </span>
+                        )}
                       </h4>
                       {node.description && (
                         <p className="break-words text-muted-foreground">
@@ -1075,6 +2115,11 @@ function LiveFlow({
                                 <strong className="font-medium text-foreground">
                                   {rule.label} ·{" "}
                                 </strong>
+                              )}
+                              {advancedMode && (
+                                <span className="mr-1.5 font-mono text-[11px]">
+                                  [{rule.id}]
+                                </span>
                               )}
                               {rule.when}
                               {rule.disabled && (
@@ -1104,104 +2149,204 @@ function LiveFlow({
             <AccordionItem value="simulation">
               <AccordionTrigger>What-if simulation</AccordionTrigger>
               <AccordionContent>
-                <p className="text-sm text-muted-foreground">
-                  Try hypothetical inputs without saved case data.
-                </p>
-                {onWhatIf && (
-                  <form
-                    className="grid gap-2 pt-2"
-                    onSubmit={(event) => {
-                      event.preventDefault();
-                      if (running) return;
-                      const generation = ++requestGeneration.current;
-                      setRunning(true);
-                      setResult(null);
-                      setRunError(null);
-                      void (async () => {
-                        try {
-                          const snapshot = JSON.parse(simulation);
-                          if (
-                            !snapshot ||
-                            !snapshot.db ||
-                            Array.isArray(snapshot.db) ||
-                            typeof snapshot.db !== "object" ||
-                            !snapshot.req ||
-                            Array.isArray(snapshot.req) ||
-                            typeof snapshot.req !== "object"
-                          )
-                            throw new Error("Provide db and req objects.");
-                          const next = await onWhatIf(live.flowId, {
-                            snapshot,
-                            currentState: currentState || undefined,
-                            event: eventName || undefined,
-                          });
-                          if (generation !== requestGeneration.current) return;
-                          if (next.trace.logicHash !== live.logicHash) {
-                            setRunError(
-                              "Live logic changed during simulation. Review the refreshed flow and run again.",
-                            );
-                            setRefresh((value) => value + 1);
-                            return;
+                <div className="grid gap-3 pt-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-sm text-muted-foreground">
+                      Try hypothetical inputs without saved case data.
+                    </p>
+                    {onWhatIf && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-7 gap-1 text-xs"
+                          onClick={loadExampleWhatIfInputs}
+                        >
+                          <Sparkles className="h-3 w-3" aria-hidden="true" />
+                          Load example values
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          className="h-7 gap-1 text-xs"
+                          onClick={resetWhatIfInputs}
+                        >
+                          <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                          Reset
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                  {onWhatIf && (
+                    <form
+                      className="grid gap-3"
+                      onSubmit={(event) => {
+                        event.preventDefault();
+                        if (running || hasInputErrors) return;
+                        const generation = ++requestGeneration.current;
+                        setRunning(true);
+                        setResult(null);
+                        setRunError(null);
+                        void (async () => {
+                          try {
+                            const next = await onWhatIf(live.flowId, {
+                              snapshot: whatIfSnapshot,
+                              currentState: currentState || undefined,
+                              event: eventName || undefined,
+                            });
+                            if (generation !== requestGeneration.current)
+                              return;
+                            if (next.trace.logicHash !== live.logicHash) {
+                              setRunError(
+                                "Live logic changed during simulation. Review the refreshed flow and run again.",
+                              );
+                              setRefresh((value) => value + 1);
+                              return;
+                            }
+                            setResultKind("simulation");
+                            setResult({
+                              ...next,
+                              trace: redactExecutionTrace(next.trace, catalog),
+                            });
+                          } catch (error) {
+                            if (generation === requestGeneration.current)
+                              setRunError(
+                                error instanceof Error
+                                  ? error.message
+                                  : String(error),
+                              );
+                          } finally {
+                            if (generation === requestGeneration.current)
+                              setRunning(false);
                           }
-                          setResultKind("simulation");
-                          setResult({
-                            ...next,
-                            trace: redactExecutionTrace(next.trace, catalog),
-                          });
-                        } catch (error) {
-                          if (generation === requestGeneration.current)
-                            setRunError(
-                              error instanceof Error
-                                ? error.message
-                                : String(error),
-                            );
-                        } finally {
-                          if (generation === requestGeneration.current)
-                            setRunning(false);
-                        }
-                      })();
-                    }}
-                  >
-                    <Label className="grid gap-1 text-xs font-medium">
-                      Snapshot (JSON)
-                      <Textarea
-                        className="font-mono"
-                        value={simulation}
-                        onChange={(e) => setSimulation(e.currentTarget.value)}
-                      />
-                    </Label>
-                    <Label
-                      htmlFor="live-current-state"
-                      className="grid gap-1 text-xs font-medium"
+                        })();
+                      }}
                     >
-                      Current state
-                      <Input
-                        id="live-current-state"
-                        value={currentState}
-                        onChange={(e) => setCurrentState(e.currentTarget.value)}
-                      />
-                    </Label>
-                    <Label
-                      htmlFor="live-event"
-                      className="grid gap-1 text-xs font-medium"
-                    >
-                      Event
-                      <Input
-                        id="live-event"
-                        value={eventName}
-                        onChange={(e) => setEventName(e.currentTarget.value)}
-                      />
-                    </Label>
-                    <Button
-                      type="submit"
-                      size="sm"
-                      className="justify-self-start"
-                      disabled={running}
-                    >
-                      Simulate
-                    </Button>
-                  </form>
-                )}
+                      {whatIfFactIds.length > 0 && (
+                        <div className="grid gap-2.5 rounded-md border border-border bg-muted/20 p-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-foreground">
+                              Inputs ({whatIfFactIds.length})
+                            </span>
+                            {whatIfFactIds.length > 6 && (
+                              <Input
+                                type="search"
+                                aria-label="Filter simulation inputs"
+                                placeholder="Filter inputs…"
+                                className="h-7 w-48 max-w-full bg-background text-xs"
+                                value={whatIfFilter}
+                                onChange={(e) =>
+                                  setWhatIfFilter(e.currentTarget.value)
+                                }
+                              />
+                            )}
+                          </div>
+                          {filteredWhatIfFactIds.length > 0 ? (
+                            <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+                              {filteredWhatIfFactIds.map((factId) => (
+                                <WhatIfFactField
+                                  key={factId}
+                                  factId={factId}
+                                  def={catalog.facts[factId]}
+                                  catalog={catalog}
+                                  snapshot={whatIfSnapshot}
+                                  draft={rawDrafts[factId]}
+                                  issue={issueByFactId.get(factId)}
+                                  timezone={evalTimezone}
+                                  advancedMode={advancedMode}
+                                  onSetValue={handleSetTypedFactValue}
+                                  onSetDraft={handleSetDraft}
+                                  onClearBadNativeDate={
+                                    handleClearBadNativeDate
+                                  }
+                                  onMarkBadNativeDate={handleMarkBadNativeDate}
+                                />
+                              ))}
+                            </div>
+                          ) : (
+                            <p className="text-xs text-muted-foreground">
+                              No matching inputs.
+                            </p>
+                          )}
+                        </div>
+                      )}
+
+                      {(advancedMode || whatIfFactIds.length === 0) && (
+                        <div className="grid gap-2 rounded-md border border-border p-2.5">
+                          <Label className="grid gap-1 text-xs font-medium">
+                            Snapshot (JSON)
+                            <Textarea
+                              className={cn(
+                                "font-mono text-xs",
+                                jsonError && "border-destructive",
+                              )}
+                              aria-invalid={jsonError ? true : undefined}
+                              value={simulation}
+                              onChange={(e) =>
+                                handleSimulationJsonChange(
+                                  e.currentTarget.value,
+                                )
+                              }
+                            />
+                          </Label>
+                          {jsonError && (
+                            <p className="text-xs font-medium text-destructive">
+                              {jsonError}
+                            </p>
+                          )}
+                          <div className="grid gap-2 sm:grid-cols-2">
+                            <Label
+                              htmlFor="live-current-state"
+                              className="grid gap-1 text-xs font-medium"
+                            >
+                              Current state
+                              <Input
+                                id="live-current-state"
+                                className="h-8"
+                                value={currentState}
+                                onChange={(e) =>
+                                  setCurrentState(e.currentTarget.value)
+                                }
+                              />
+                            </Label>
+                            <Label
+                              htmlFor="live-event"
+                              className="grid gap-1 text-xs font-medium"
+                            >
+                              Event
+                              <Input
+                                id="live-event"
+                                className="h-8"
+                                value={eventName}
+                                onChange={(e) =>
+                                  setEventName(e.currentTarget.value)
+                                }
+                              />
+                            </Label>
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Button
+                          type="submit"
+                          size="sm"
+                          disabled={running || hasInputErrors}
+                        >
+                          {running ? "Running…" : "Simulate"}
+                        </Button>
+                        {hasInputErrors && (
+                          <span className="text-xs font-medium text-destructive">
+                            Fix {pluralize(validationIssues.length, "input")}{" "}
+                            before simulating.
+                          </span>
+                        )}
+                      </div>
+                    </form>
+                  )}
+                </div>
               </AccordionContent>
             </AccordionItem>
             <AccordionItem value="diagram">
@@ -1209,6 +2354,8 @@ function LiveFlow({
               <AccordionContent>
                 <FlowCanvas
                   doc={document}
+                  catalog={catalog}
+                  subflows={display?.subflows}
                   selectedStateId={selectedState}
                   onSelectState={setSelectedState}
                   onChangeDocument={() => {}}
@@ -1216,7 +2363,8 @@ function LiveFlow({
                     display.diagnostics,
                     catalog,
                   )}
-                  evaluationResult={verifiedResult}
+                  evaluationResult={hasInputErrors ? null : verifiedResult}
+                  advancedMode={advancedMode}
                   readOnly
                 />
                 <div className="mt-2 grid justify-items-start gap-2">
@@ -1256,54 +2404,56 @@ function LiveFlow({
             </AccordionItem>
           </>
         )}
-        <AccordionItem value="runtime">
-          <AccordionTrigger>Runtime details</AccordionTrigger>
-          <AccordionContent>
-            <dl className="grid gap-2 pt-2 text-xs sm:grid-cols-2 lg:grid-cols-3">
-              <div>
-                <dt className="text-muted-foreground">Last activated by</dt>
-                <dd>{live.lastActivatedBy || "—"}</dd>
-              </div>
-              <div>
-                <dt className="text-muted-foreground">Last activated at</dt>
-                <dd>
-                  {live.lastActivatedAt ? (
-                    <time dateTime={live.lastActivatedAt}>
-                      {live.lastActivatedAt}
-                    </time>
-                  ) : (
-                    "—"
-                  )}
-                </dd>
-              </div>
-              <div className="min-w-0">
-                <dt className="text-muted-foreground">Runtime logic hash</dt>
-                <dd>
-                  {live.logicHash ? (
-                    <code className="break-all">{live.logicHash}</code>
-                  ) : (
-                    "—"
-                  )}
-                </dd>
-              </div>
-              <div>
-                <dt className="text-muted-foreground">Bindings</dt>
-                <dd className="break-words">
-                  {live.bindings.join(", ") || "—"}
-                </dd>
-              </div>
-              {live.shadowParitySummary && (
+        {advancedMode && (
+          <AccordionItem value="runtime">
+            <AccordionTrigger>Runtime details</AccordionTrigger>
+            <AccordionContent>
+              <dl className="grid gap-2 pt-2 text-xs sm:grid-cols-2 lg:grid-cols-3">
                 <div>
-                  <dt>Shadow parity</dt>
+                  <dt className="text-muted-foreground">Last activated by</dt>
+                  <dd>{live.lastActivatedBy || "—"}</dd>
+                </div>
+                <div>
+                  <dt className="text-muted-foreground">Last activated at</dt>
                   <dd>
-                    {live.shadowParitySummary.matchRatePct}% of{" "}
-                    {live.shadowParitySummary.comparedCount} comparisons
+                    {live.lastActivatedAt ? (
+                      <time dateTime={live.lastActivatedAt}>
+                        {live.lastActivatedAt}
+                      </time>
+                    ) : (
+                      "—"
+                    )}
                   </dd>
                 </div>
-              )}
-            </dl>
-          </AccordionContent>
-        </AccordionItem>
+                <div className="min-w-0">
+                  <dt className="text-muted-foreground">Runtime logic hash</dt>
+                  <dd>
+                    {live.logicHash ? (
+                      <code className="break-all">{live.logicHash}</code>
+                    ) : (
+                      "—"
+                    )}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-muted-foreground">Bindings</dt>
+                  <dd className="break-words">
+                    {live.bindings.join(", ") || "—"}
+                  </dd>
+                </div>
+                {live.shadowParitySummary && (
+                  <div>
+                    <dt>Shadow parity</dt>
+                    <dd>
+                      {live.shadowParitySummary.matchRatePct}% of{" "}
+                      {live.shadowParitySummary.comparedCount} comparisons
+                    </dd>
+                  </div>
+                )}
+              </dl>
+            </AccordionContent>
+          </AccordionItem>
+        )}
         <AccordionItem value="dictionary">
           <AccordionTrigger>Data dictionary</AccordionTrigger>
           <AccordionContent>
@@ -1311,6 +2461,7 @@ function LiveFlow({
               catalog={catalog}
               query={dictionaryQuery}
               onQueryChange={setDictionaryQuery}
+              advancedMode={advancedMode}
             />
           </AccordionContent>
         </AccordionItem>
@@ -1342,22 +2493,29 @@ function LiveFlow({
                       value={receipt.traceId}
                     >
                       <AccordionTrigger className="break-all">
-                        {receipt.executedAt} · {receipt.traceId} · v
-                        {receipt.version} · {receipt.exitPort}
+                        {advancedMode
+                          ? `${receipt.executedAt} · ${receipt.traceId} · v${receipt.version} · ${receipt.exitPort ?? "—"}`
+                          : `${receipt.executedAt} · v${receipt.version} · ${receipt.exitPort ? labelForKey(receipt.exitPort) : "—"}`}
                       </AccordionTrigger>
                       <AccordionContent>
-                        <p className="break-words text-xs text-muted-foreground">
-                          Logic hash: {receipt.logicHash} · Snapshot hash:{" "}
-                          {receipt.redactedSnapshotHash ?? "—"} ·{" "}
-                          {receipt.durationMs} ms · Shadow match:{" "}
-                          {String(receipt.shadowMatch ?? "—")}
-                        </p>
-                        <Waterfall spans={receipt.spans} />
+                        {advancedMode && (
+                          <>
+                            <p className="break-words text-xs text-muted-foreground">
+                              Logic hash: {receipt.logicHash} · Snapshot hash:{" "}
+                              {receipt.redactedSnapshotHash ?? "—"} ·{" "}
+                              {receipt.durationMs} ms · Shadow match:{" "}
+                              {String(receipt.shadowMatch ?? "—")}
+                            </p>
+                            <Waterfall spans={receipt.spans} />
+                          </>
+                        )}
                         {receipt.trace && (
                           <DecisionTrace
                             trace={redactExecutionTrace(receipt.trace, catalog)}
                             catalog={catalog}
                             nodes={explanation?.nodes ?? []}
+                            timezone={evalTimezone}
+                            advancedMode={advancedMode}
                           />
                         )}
                       </AccordionContent>

@@ -1,6 +1,10 @@
 export * from "./ConditionBuilder";
+export * from "./DateTimeline";
 export * from "./DiagnosticsSidebar";
 export * from "./FlowCanvas";
+export * from "./FlowComposition";
+export * from "./FlowPurpose";
+export * from "./LogicDocumentDiff";
 export * from "./LogicLiveViewer";
 export * from "./LogicStudio";
 export * from "./PlaygroundDrawer";
@@ -8,6 +12,7 @@ export * from "./RuleMatrixEditor";
 export * from "./StudioHeader";
 export * from "./VersionHistoryPanel";
 export * from "./studioState";
+export * from "./tracePresentation";
 export * from "./types";
 export { Badge, type BadgeProps, badgeVariants } from "./ui/badge";
 export { Button, type ButtonProps, buttonVariants } from "./ui/button";

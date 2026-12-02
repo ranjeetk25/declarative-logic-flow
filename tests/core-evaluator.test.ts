@@ -10,6 +10,7 @@ import {
   extractSubflowFromSelection,
   parseToEpochMs,
 } from "../src/core";
+import { parseLogicDocument } from "../src/schema";
 
 const testCatalog = defineFactCatalog({
   version: "1.0.0",
@@ -900,5 +901,123 @@ describe("core evaluator & derived expressions", () => {
       expect(Object.hasOwn(extractedNode.inputMap, "__proto__")).toBe(false);
       expect(Object.hasOwn(extractedNode.inputMap, "constructor")).toBe(false);
     }
+  });
+
+  test("subflow isolateInputs: true blocks implicit parent snapshot pass-through while default preserves it", () => {
+    const child = createLogicDocument({
+      id: "isolated_child",
+      name: "Isolated Child",
+      factCatalogVersion: testCatalog.version,
+      logic: {
+        initialState: "check",
+        variables: {
+          db: ["db.profile.tier"],
+          req: ["req.coupon"],
+          derived: ["derived.bonus"],
+        },
+        states: {
+          check: {
+            kind: "branch",
+            rules: [
+              {
+                id: "saw_parent_leak",
+                when: {
+                  op: "anyGroup",
+                  conditions: [
+                    { op: "isSet", fact: "db.profile.tier" },
+                    { op: "isSet", fact: "derived.bonus" },
+                  ],
+                },
+                target: "leaked",
+              },
+              {
+                id: "mapped_only",
+                when: { op: "eq", fact: "req.coupon", value: "MAPPED" },
+                target: "ok",
+              },
+            ],
+            defaultTarget: "missing",
+          },
+          leaked: {
+            kind: "terminal",
+            exitPort: "DONE",
+            output: { mode: "inherited_or_leaked" },
+          },
+          ok: {
+            kind: "terminal",
+            exitPort: "DONE",
+            output: { mode: "isolated_mapped_only" },
+          },
+          missing: {
+            kind: "terminal",
+            exitPort: "DONE",
+            output: { mode: "missing" },
+          },
+        },
+      },
+    });
+
+    const buildParent = (isolateInputs?: boolean) =>
+      parseLogicDocument(
+        createLogicDocument({
+          id: "isolation_parent",
+          name: "Isolation Parent",
+          factCatalogVersion: testCatalog.version,
+          logic: {
+            initialState: "compute_parent",
+            variables: {
+              db: ["db.profile.tier"],
+              req: ["req.sourceCoupon"],
+            },
+            states: {
+              compute_parent: {
+                kind: "compute",
+                assignments: [
+                  {
+                    id: "a1",
+                    key: "derived.bonus",
+                    expr: { kind: "const", value: 100 },
+                  },
+                ],
+                next: "invoke",
+              },
+              invoke: {
+                kind: "subflow",
+                flowRef: { flowId: "isolated_child" },
+                isolateInputs,
+                inputMap: {
+                  "req.coupon": "req.sourceCoupon",
+                },
+                outputRoutes: { DONE: "end" },
+              },
+              end: { kind: "terminal", exitPort: "DONE" },
+            },
+          },
+        }),
+      );
+
+    const snapshot = {
+      db: { "db.profile.tier": "vip" },
+      req: { "req.sourceCoupon": "MAPPED" },
+    };
+    const clock = { nowIso: "2026-12-01T10:00:00.000Z" };
+
+    // Default (omitted / false) implicitly passes parent db & derivedValues
+    const inheritedRes = evaluateFlow(
+      buildParent(undefined),
+      { snapshot, clock, subflows: { isolated_child: child } },
+      testCatalog,
+    );
+    expect(inheritedRes.status).toBe("completed");
+    expect(inheritedRes.outcome.mode).toBe("inherited_or_leaked");
+
+    // isolateInputs: true passes ONLY inputMap entries
+    const isolatedRes = evaluateFlow(
+      buildParent(true),
+      { snapshot, clock, subflows: { isolated_child: child } },
+      testCatalog,
+    );
+    expect(isolatedRes.status).toBe("completed");
+    expect(isolatedRes.outcome.mode).toBe("isolated_mapped_only");
   });
 });

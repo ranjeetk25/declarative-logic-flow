@@ -462,3 +462,35 @@ export function pinSubflowReference(
 export function formatSubflowKey(ref: SubflowRef): string {
   return `${ref.flowId}@${ref.version ?? "latest"}`;
 }
+
+/**
+ * Resolve a `SubflowRef` against a workspace map of child `LogicDocument`s.
+ * Checks versioned key (`flowId@version`), bare `flowId`, `flowId@latest`,
+ * and finally scans document `.id` values as a fallback.
+ */
+export function resolveSubflowDocument(
+  flowRef: SubflowRef,
+  subflows?: Readonly<Record<string, LogicDocument>>,
+): LogicDocument | undefined {
+  if (!subflows) return undefined;
+  if (flowRef.version !== undefined) {
+    const versionedKey = `${flowRef.flowId}@${flowRef.version}`;
+    if (
+      !isForbiddenObjectKey(versionedKey) &&
+      Object.hasOwn(subflows, versionedKey)
+    ) {
+      return subflows[versionedKey];
+    }
+  }
+  if (
+    !isForbiddenObjectKey(flowRef.flowId) &&
+    Object.hasOwn(subflows, flowRef.flowId)
+  ) {
+    return subflows[flowRef.flowId];
+  }
+  const latestKey = `${flowRef.flowId}@latest`;
+  if (!isForbiddenObjectKey(latestKey) && Object.hasOwn(subflows, latestKey)) {
+    return subflows[latestKey];
+  }
+  return Object.values(subflows).find((doc) => doc.id === flowRef.flowId);
+}

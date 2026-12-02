@@ -13,7 +13,7 @@ import {
 } from "./dates";
 import { Redacted } from "./observability";
 import { INVALID_REGEX_MESSAGE, compileSafeRegex } from "./safeRegex";
-import { formatSubflowKey } from "./subflow";
+import { formatSubflowKey, resolveSubflowDocument } from "./subflow";
 import {
   type ConditionNode,
   type ConditionPredicate,
@@ -1431,8 +1431,10 @@ function evaluateFlowInternal(
           }
 
           const refKey = formatSubflowKey(state.flowRef);
-          const childDoc =
-            input.subflows?.[refKey] ?? input.subflows?.[state.flowRef.flowId];
+          const childDoc = resolveSubflowDocument(
+            state.flowRef,
+            input.subflows,
+          );
 
           if (!childDoc) {
             steps.push({
@@ -1483,11 +1485,13 @@ function evaluateFlowInternal(
           }
 
           const childDb: Record<string, unknown> = {};
-          mergeOutput(childDb, input.snapshot.db);
           const childReq: Record<string, unknown> = {};
-          mergeOutput(childReq, input.snapshot.req);
           const childDerived: Record<string, unknown> = {};
-          mergeOutput(childDerived, derivedValues);
+          if (state.isolateInputs !== true) {
+            mergeOutput(childDb, input.snapshot.db);
+            mergeOutput(childReq, input.snapshot.req);
+            mergeOutput(childDerived, derivedValues);
+          }
 
           if (state.inputMap) {
             for (const [childKey, src] of Object.entries(state.inputMap)) {

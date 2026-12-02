@@ -12,6 +12,8 @@ import {
   type MissingPolicy,
   NOT_SET_SENTINEL,
   type ScalarPrimitive,
+  formatFactLabel,
+  humanizeIdentifier,
 } from "../core";
 import {
   DATE_OFFSET_PRESETS,
@@ -97,20 +99,66 @@ const OPERATOR_GROUPS: ReadonlyArray<{
 
 // Shared SELECT_CLASS imported from ./ui/select
 
+interface CatalogFactOption {
+  id: string;
+  label: string;
+  humanGroup: string;
+  techGroup: string;
+  def?: FactDef;
+}
+
+function resolveHumanFactGroup(id: string, def?: FactDef): string {
+  if (def?.group) return def.group;
+  const parts = id.split(".");
+  if (parts[0] === "db") {
+    return parts.length >= 3 && parts[1]
+      ? humanizeIdentifier(parts[1])
+      : "Saved profile & cohort data";
+  }
+  if (parts[0] === "req") {
+    return parts.length >= 3 && parts[1]
+      ? humanizeIdentifier(parts[1])
+      : "Scenario inputs";
+  }
+  if (parts[0] === "derived") {
+    return "Calculated values";
+  }
+  return "Inputs";
+}
+
 function getCatalogFactList(
   catalog: FactCatalog,
   derivedFacts?: readonly string[],
-): Array<{ id: string; label: string; def?: FactDef }> {
-  const list: Array<{ id: string; label: string; def?: FactDef }> = [];
+): CatalogFactOption[] {
+  const list: CatalogFactOption[] = [];
   for (const def of Object.values(catalog.facts)) {
-    list.push({ id: def.id, label: def.label, def });
+    const parts = def.id.split(".");
+    const techGroup =
+      parts.length >= 2 ? `${parts[0]}.${parts[1]}` : (parts[0] ?? "other");
+    list.push({
+      id: def.id,
+      label: formatFactLabel(def.id, catalog),
+      humanGroup: resolveHumanFactGroup(def.id, def),
+      techGroup,
+      def,
+    });
   }
   for (const derivedId of derivedFacts ?? []) {
     if (!Object.hasOwn(catalog.facts, derivedId)) {
-      list.push({ id: derivedId, label: derivedId });
+      const normalizedId = derivedId.startsWith("derived.")
+        ? derivedId
+        : `derived.${derivedId}`;
+      list.push({
+        id: derivedId,
+        label: formatFactLabel(normalizedId, catalog),
+        humanGroup: "Calculated values",
+        techGroup: "derived",
+      });
     }
   }
-  list.sort((a, b) => a.id.localeCompare(b.id));
+  list.sort(
+    (a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id),
+  );
   return list;
 }
 
@@ -456,6 +504,7 @@ export interface PredicateEditorProps {
   catalog: FactCatalog;
   fixedFact?: string;
   derivedFacts?: readonly string[];
+  advancedMode?: boolean;
   readOnly?: boolean;
   compact?: boolean;
   className?: string;
@@ -468,6 +517,7 @@ export function PredicateEditor({
   catalog,
   fixedFact,
   derivedFacts,
+  advancedMode = false,
   readOnly = false,
   compact = false,
   className,
@@ -689,7 +739,7 @@ export function PredicateEditor({
     return (
       <div className="flex items-center gap-1.5">
         <Label htmlFor={policyId} className="text-[11px] text-muted-foreground">
-          Missing
+          {advancedMode ? "Missing" : "If empty"}
         </Label>
         <Select
           id={policyId}
@@ -698,8 +748,14 @@ export function PredicateEditor({
           onChange={(e) => onPolicyChange(e.target.value as MissingPolicy)}
           className={SELECT_CLASS}
         >
-          <option value="failClosed">failClosed</option>
-          <option value="includeMissing">includeMissing</option>
+          <option value="failClosed">
+            {advancedMode ? "Do not match (failClosed)" : "Do not match"}
+          </option>
+          <option value="includeMissing">
+            {advancedMode
+              ? "Also match if empty (includeMissing)"
+              : "Also match if empty"}
+          </option>
         </Select>
       </div>
     );
@@ -1163,14 +1219,14 @@ export function PredicateEditor({
       {showFactSelector && (
         <div className="flex items-center gap-1">
           <Label htmlFor={factSelectId} className="sr-only">
-            Fact
+            Input
           </Label>
           <Select
             id={factSelectId}
             value={value.fact ?? ""}
             disabled={readOnly}
             searchable
-            searchPlaceholder="Search facts..."
+            searchPlaceholder="Search inputs..."
             onChange={(e) => handleFactChange(e.target.value)}
             className={cn(SELECT_CLASS, "max-w-[220px]")}
           >
@@ -1179,16 +1235,14 @@ export function PredicateEditor({
               value.op === "beforeDate" ||
               value.op === "afterDate" ||
               value.op === "dateBetween") && (
-              <option value="">(clock.now / any)</option>
+              <option value="">
+                {advancedMode ? "(clock.now / any)" : "(Current date / any)"}
+              </option>
             )}
             {(() => {
-              const groups = new Map<string, typeof factList>();
+              const groups = new Map<string, CatalogFactOption[]>();
               for (const f of factList) {
-                const parts = f.id.split(".");
-                const groupName =
-                  parts.length >= 2
-                    ? `${parts[0]}.${parts[1]}`
-                    : (parts[0] ?? "other");
+                const groupName = advancedMode ? f.techGroup : f.humanGroup;
                 const arr = groups.get(groupName) ?? [];
                 arr.push(f);
                 groups.set(groupName, arr);
@@ -1197,15 +1251,23 @@ export function PredicateEditor({
                 <optgroup key={groupName} label={groupName}>
                   {items.map((f) => (
                     <option key={f.id} value={f.id}>
-                      {f.label !== f.id ? `${f.label} (${f.id})` : f.id}
-                      {f.def?.deprecated ? " [deprecated]" : ""}
+                      {advancedMode
+                        ? f.label !== f.id
+                          ? `${f.label} (${f.id})`
+                          : f.id
+                        : f.label}
+                      {f.def?.deprecated ? " (deprecated)" : ""}
                     </option>
                   ))}
                 </optgroup>
               ));
             })()}
             {currentFactUnknown && value.fact && (
-              <option value={value.fact}>{value.fact} (unregistered)</option>
+              <option value={value.fact}>
+                {advancedMode
+                  ? `${formatFactLabel(value.fact, catalog)} (${value.fact} · unregistered)`
+                  : `${formatFactLabel(value.fact, catalog)} (unlisted)`}
+              </option>
             )}
           </Select>
         </div>
@@ -1238,7 +1300,7 @@ export function PredicateEditor({
 
       {factDef?.deprecated && (
         <Badge variant="secondary" className="text-[10px]">
-          Deprecated Fact
+          Deprecated input
         </Badge>
       )}
 
@@ -1256,6 +1318,7 @@ export interface ConditionBuilderProps {
   onChange: (next: ConditionNode) => void;
   catalog: FactCatalog;
   derivedFacts?: readonly string[];
+  advancedMode?: boolean;
   readOnly?: boolean;
   depth?: number;
   onRemove?: () => void;
@@ -1268,6 +1331,7 @@ export function ConditionBuilder({
   onChange,
   catalog,
   derivedFacts,
+  advancedMode = false,
   readOnly = false,
   depth = 1,
   onRemove,
@@ -1332,7 +1396,7 @@ export function ConditionBuilder({
               type="button"
               size="sm"
               variant={isAll ? "default" : "outline"}
-              className="h-6 px-2 text-[11px]"
+              className="h-7 px-2.5 text-[11px]"
               disabled={readOnly}
               onClick={() =>
                 onChange({ op: "all", conditions: value.conditions })
@@ -1344,7 +1408,7 @@ export function ConditionBuilder({
               type="button"
               size="sm"
               variant={!isAll ? "default" : "outline"}
-              className="h-6 px-2 text-[11px]"
+              className="h-7 px-2.5 text-[11px]"
               disabled={readOnly}
               onClick={() =>
                 onChange({ op: "anyGroup", conditions: value.conditions })
@@ -1353,7 +1417,8 @@ export function ConditionBuilder({
               ANY (OR)
             </Button>
             <Badge variant="outline" className="text-[10px]">
-              {value.conditions.length} items
+              {value.conditions.length}{" "}
+              {value.conditions.length === 1 ? "item" : "items"}
             </Badge>
           </div>
 
@@ -1363,7 +1428,7 @@ export function ConditionBuilder({
                 type="button"
                 size="sm"
                 variant="outline"
-                className="h-6 px-2 text-[11px]"
+                className="h-7 px-2 text-[11px]"
                 onClick={addCondition}
               >
                 <Plus className="mr-1 h-3 w-3" />
@@ -1373,7 +1438,7 @@ export function ConditionBuilder({
                 type="button"
                 size="sm"
                 variant="outline"
-                className="h-6 px-2 text-[11px]"
+                className="h-7 px-2 text-[11px]"
                 disabled={atDepthLimit}
                 onClick={addGroup}
               >
@@ -1384,7 +1449,7 @@ export function ConditionBuilder({
                 type="button"
                 size="sm"
                 variant="outline"
-                className="h-6 px-2 text-[11px]"
+                className="h-7 px-2 text-[11px]"
                 disabled={atDepthLimit}
                 onClick={() => onChange({ op: "not", condition: value })}
               >
@@ -1395,7 +1460,7 @@ export function ConditionBuilder({
                   type="button"
                   size="sm"
                   variant="ghost"
-                  className="h-6 px-1.5 text-destructive"
+                  className="h-7 px-1.5 text-destructive"
                   onClick={onRemove}
                   aria-label="Remove group"
                 >
@@ -1429,6 +1494,7 @@ export function ConditionBuilder({
                 onChange={(nextChild) => updateChild(idx, nextChild)}
                 catalog={catalog}
                 derivedFacts={derivedFacts}
+                advancedMode={advancedMode}
                 readOnly={readOnly}
                 depth={depth + 1}
                 onRemove={() => removeChild(idx)}
@@ -1458,7 +1524,7 @@ export function ConditionBuilder({
                 type="button"
                 size="sm"
                 variant="outline"
-                className="h-6 px-2 text-[11px]"
+                className="h-7 px-2 text-[11px]"
                 onClick={() => onChange(value.condition)}
               >
                 Unwrap
@@ -1468,7 +1534,7 @@ export function ConditionBuilder({
                   type="button"
                   size="sm"
                   variant="ghost"
-                  className="h-6 px-1.5 text-destructive"
+                  className="h-7 px-1.5 text-destructive"
                   onClick={onRemove}
                   aria-label="Remove NOT group"
                 >
@@ -1485,6 +1551,7 @@ export function ConditionBuilder({
           }
           catalog={catalog}
           derivedFacts={derivedFacts}
+          advancedMode={advancedMode}
           readOnly={readOnly}
           depth={depth + 1}
         />
@@ -1500,6 +1567,7 @@ export function ConditionBuilder({
           onChange={onChange}
           catalog={catalog}
           derivedFacts={derivedFacts}
+          advancedMode={advancedMode}
           readOnly={readOnly}
           className="min-w-0 flex-[1_1_14rem]"
         />
@@ -1511,7 +1579,7 @@ export function ConditionBuilder({
                   type="button"
                   size="sm"
                   variant="outline"
-                  className="h-6 px-1.5 text-[10px]"
+                  className="h-7 px-2 text-[10px]"
                   onClick={() => onChange({ op: "all", conditions: [value] })}
                 >
                   +ALL
@@ -1520,7 +1588,7 @@ export function ConditionBuilder({
                   type="button"
                   size="sm"
                   variant="outline"
-                  className="h-6 px-1.5 text-[10px]"
+                  className="h-7 px-2 text-[10px]"
                   onClick={() =>
                     onChange({ op: "anyGroup", conditions: [value] })
                   }
@@ -1531,7 +1599,7 @@ export function ConditionBuilder({
                   type="button"
                   size="sm"
                   variant="outline"
-                  className="h-6 px-1.5 text-[10px]"
+                  className="h-7 px-2 text-[10px]"
                   onClick={() => onChange({ op: "not", condition: value })}
                 >
                   NOT
@@ -1543,7 +1611,7 @@ export function ConditionBuilder({
                 type="button"
                 size="sm"
                 variant="ghost"
-                className="h-6 px-1.5 text-destructive"
+                className="h-7 px-1.5 text-destructive"
                 onClick={onRemove}
                 aria-label="Remove condition"
               >

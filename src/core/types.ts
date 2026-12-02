@@ -268,6 +268,12 @@ export interface SubflowStateNode {
   flowRef: SubflowRef;
   /** Map child input factId -> parent factId or literal value. */
   inputMap?: Readonly<Record<string, string>>;
+  /**
+   * When `true`, child receives ONLY facts explicitly mapped via `inputMap`
+   * (skipping implicit pass-through of parent `db`, `req`, and `derived`).
+   * Defaults to `false` (implicit pass-through).
+   */
+  isolateInputs?: boolean;
   /** Map child exitPort -> parent state id. */
   outputRoutes: Readonly<Record<string, string>>;
   defaultTarget?: string;

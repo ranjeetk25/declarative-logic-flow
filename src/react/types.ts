@@ -63,6 +63,10 @@ export interface LogicStudioProps {
   readOnly?: boolean;
   /** UI capability; host endpoints must enforce authorization independently. Defaults to legacy authoring behavior. */
   capability?: FlowCapability;
+  /** Default view complexity mode. Defaults to false (Simple mode for ops/product users). */
+  defaultAdvancedMode?: boolean;
+  advancedMode?: boolean;
+  onAdvancedModeChange?: (advanced: boolean) => void;
   className?: string;
 }
 

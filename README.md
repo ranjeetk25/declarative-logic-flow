@@ -146,7 +146,7 @@ See [Ground of Truth](docs/GROUND_OF_TRUTH_PRD.md) for the full contract.
 2. Composable boolean AST combinators (`all`, `anyGroup`, `not`) with depth bounds (`MAX_CONDITION_DEPTH = 8`).
 3. Pure derived score/value computation (`compute` with `weightedSum`, `clamp`, `coalesce`, `mapValue`, `dateDiff`).
 4. Stateful multi-step wizards (`step` returning `waiting_for_event` until `event` resumes).
-5. Modular composable subflows (`subflow` with `pinnedLogicHash`, input mapping, exit port routing, playground stubs, and cycle protection).
+5. Modular composable subflows (`subflow` with `pinnedLogicHash`, implicit parent→child snapshot pass-through or opt-in `isolateInputs: true` with explicit `inputMap` overrides, exit port routing, playground stubs, and cycle protection). By default (`isolateInputs` omitted or `false`), child subflows inherit the parent's `db`, `req`, and `derived` facts and layer `inputMap` overrides on top; set `isolateInputs: true` to pass only `inputMap`-mapped values.
 6. Signed date-based rules (`relativeOffset` e.g. `-5..-3` countdown, `0` same calendar day, `+3..+5` after slot, `>= 7` elapsed days; plus `onCalendarDate`, `beforeDate`, `afterDate`, `dateBetween`).
 
 ## Development (Bun 1.4+)

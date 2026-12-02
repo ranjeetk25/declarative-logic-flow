@@ -7,6 +7,7 @@
  */
 
 import type { DateOffsetPolicy } from "./dates";
+import type { ScalarPrimitive } from "./types";
 
 export const SAFE_JSON_PATH_REGEX =
   /^\$(\.[a-zA-Z_][a-zA-Z0-9_]{0,63}|\[[0-9]{1,4}\]){1,10}$/;
@@ -98,6 +99,10 @@ export interface FactSourceDef {
   orderByColumn?: string;
 }
 
+export type FactAudience = "primary" | "legacy" | "diagnostic";
+
+export const REDACTED_EXAMPLE_MASK = "[REDACTED]" as const;
+
 export interface FactDef {
   /** Namespaced id, e.g. `"db.qualifier.counsellingTier"` or `"req.hasPaidBookingFee"`. */
   id: string;
@@ -110,6 +115,12 @@ export interface FactDef {
   coercion?: "numericString";
   nullable?: boolean;
   allowedValues?: readonly FactEnumOption[];
+  /** Optional example value(s) used to seed Playground scenarios. Masked when sensitive. */
+  example?: ScalarPrimitive | readonly ScalarPrimitive[];
+  /** Primary student/user-facing value, legacy compatibility value, or internal diagnostic field. */
+  audience?: FactAudience;
+  /** Plain-language explanation shown when `audience === "legacy"`. */
+  legacyNote?: string;
   /** For `namespace === "db"`: source ID from `FactCatalog.sources`. */
   sourceId?: string;
   /** SQL column name (e.g., `"meta"`, `"status"`, `"qualifier_slot"`). */
@@ -135,12 +146,32 @@ export interface FactCatalog {
   facts: Readonly<Record<string, FactDef>>;
 }
 
-export function isSensitiveFact(fact?: FactDef): boolean {
+export function isSensitiveFact(
+  fact?: Pick<FactDef, "pii" | "sensitivity">,
+): boolean {
   return (
     fact?.pii === true ||
     fact?.sensitivity === "pii" ||
     fact?.sensitivity === "secret"
   );
+}
+
+/** Mask `example` on sensitive facts so PII/secrets never leak into UI or serialized catalogs. */
+export function redactFactDef(fact: FactDef): FactDef {
+  if (!isSensitiveFact(fact) || fact.example === undefined) return fact;
+  return { ...fact, example: REDACTED_EXAMPLE_MASK };
+}
+
+/** Return a copy of `catalog` with `example` masked on all sensitive facts. */
+export function redactFactCatalog(catalog: FactCatalog): FactCatalog {
+  let changed = false;
+  const facts: Record<string, FactDef> = {};
+  for (const [id, fact] of Object.entries(catalog.facts)) {
+    const redacted = redactFactDef(fact);
+    if (redacted !== fact) changed = true;
+    facts[id] = redacted;
+  }
+  return changed ? { ...catalog, facts } : catalog;
 }
 
 export interface FactDefInput extends Omit<FactDef, "id" | "jsonPath"> {
@@ -210,10 +241,19 @@ export function defineFactCatalog(input: FactCatalogInput): FactCatalog {
       fact.jsonPath !== undefined
         ? validateSafeJsonPath(fact.jsonPath)
         : undefined;
+    const maskedExample =
+      fact.example === undefined
+        ? undefined
+        : isSensitiveFact(fact)
+          ? REDACTED_EXAMPLE_MASK
+          : Array.isArray(fact.example)
+            ? [...fact.example]
+            : fact.example;
     facts[id] = {
       ...fact,
       id,
       jsonPath: validatedPath,
+      ...(maskedExample !== undefined ? { example: maskedExample } : {}),
     };
   }
 
@@ -231,4 +271,66 @@ export function factNamespaceOf(factId: string): FactNamespace | null {
   if (factId.startsWith("req.")) return "req";
   if (factId.startsWith("derived.")) return "derived";
   return null;
+}
+
+const KNOWN_NAMESPACE_PREFIX = /^(?:req|db|derived|settings)\./;
+
+/**
+ * Convert a raw camelCase, PascalCase, snake_case, kebab-case, or dotted
+ * identifier into clean sentence-case text (e.g. `"req.qualifierSlotEndDate"` ->
+ * `"Qualifier slot end date"`, `"counCfgFullFee"` -> `"Coun cfg full fee"`).
+ */
+export function humanizeIdentifier(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const stripped = trimmed.replace(KNOWN_NAMESPACE_PREFIX, "");
+  const spaced = stripped
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .replace(/([a-z])([A-Z])/g, "$1 $2")
+    .replace(/([a-zA-Z])([0-9]+)/g, "$1 $2")
+    .replace(/([0-9]+)([a-zA-Z])/g, "$1 $2")
+    .replace(/[._\-/]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!spaced) return trimmed;
+  const lower = spaced.toLowerCase();
+  return `${lower.charAt(0).toUpperCase()}${lower.slice(1)}`;
+}
+
+function isHumanReadableLabel(label: string, factId: string): boolean {
+  const trimmed = label.trim();
+  if (!trimmed) return false;
+  if (trimmed.includes(" ")) return true;
+  if (trimmed === factId) return false;
+  const rawShort = factId.replace(KNOWN_NAMESPACE_PREFIX, "");
+  if (
+    trimmed === rawShort &&
+    (/^[a-z]/.test(trimmed) ||
+      /[._\-]/.test(trimmed) ||
+      /[a-z][A-Z]|[A-Z]{2,}[a-z]|[a-zA-Z]\d|\d[a-zA-Z]/.test(trimmed))
+  ) {
+    return false;
+  }
+  if (!/^[A-Z]/.test(trimmed)) return false;
+  if (/[._]/.test(trimmed)) return false;
+  if (/[a-z][A-Z]|[A-Z]{2,}[a-z]/.test(trimmed)) return false;
+  if (/^[A-Z0-9]{5,}$/.test(trimmed)) return false;
+  return true;
+}
+
+/**
+ * Return a clean human-readable label for `factId`. Uses `catalog.facts[factId]?.label`
+ * when it is already a human phrase, or falls back to `humanizeIdentifier(...)` when
+ * missing or set to a raw camelCase/dotted identifier.
+ */
+export function formatFactLabel(factId: string, catalog?: FactCatalog): string {
+  const factDef =
+    catalog && Object.hasOwn(catalog.facts, factId)
+      ? catalog.facts[factId]
+      : undefined;
+  const rawLabel = factDef?.label?.trim();
+  if (rawLabel && isHumanReadableLabel(rawLabel, factId)) {
+    return rawLabel;
+  }
+  return humanizeIdentifier(rawLabel || factId);
 }
