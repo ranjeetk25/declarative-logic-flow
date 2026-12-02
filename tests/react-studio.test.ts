@@ -1723,45 +1723,45 @@ describe("Track C React Studio SSR rendering", () => {
           nullable: true,
           example: "2026-12-01",
         },
-        "req.legacyCohortDate": {
+        "req.legacyTargetDate": {
           namespace: "req",
-          label: "Legacy cohort Installment 1 date",
+          label: "Legacy target date",
           valueType: "date",
           nullable: true,
           audience: "legacy",
-          legacyNote: "Old system value, not shown to students",
+          legacyNote: "Old system value, not shown to end users",
           example: "2026-12-12",
         },
       },
     });
 
     const childDoc = createLogicDocument({
-      id: "inst1_deadline",
-      name: "Installment 1 payment deadline",
+      id: "child_schedule",
+      name: "Primary target date",
       factCatalogVersion: dateCatalog.version,
       timezone: "Asia/Kolkata",
       interface: {
         inputs: ["req.anchorDate"],
         exitPorts: {
-          resolved: { outputKeys: ["installment1PaymentDeadline"] },
+          resolved: { outputKeys: ["primaryTargetDate"] },
         },
       },
       logic: {
-        initialState: "decide_inst1",
+        initialState: "decide_primary",
         variables: { db: [], req: ["req.anchorDate"] },
         states: {
-          decide_inst1: {
+          decide_primary: {
             kind: "branch",
-            label: "Installment 1 deadline rules",
+            label: "Primary target rules",
             rules: [
               {
-                id: "inst1_plus_7",
+                id: "primary_plus_7",
                 label: "Slot date plus 7 days",
                 enabled: true,
                 when: { op: "isSet", fact: "req.anchorDate" },
                 target: "done",
                 outputExpressions: {
-                  installment1PaymentDeadline: {
+                  primaryTargetDate: {
                     kind: "dateAdd",
                     fact: "req.anchorDate",
                     days: { kind: "const", value: 7 },
@@ -1779,30 +1779,27 @@ describe("Track C React Studio SSR rendering", () => {
     });
 
     const masterDocWithPinDrift = createLogicDocument({
-      id: "master_deadlines_drift",
-      name: "All fee deadlines",
+      id: "master_schedule_drift",
+      name: "All schedule targets",
       factCatalogVersion: dateCatalog.version,
       timezone: "Asia/Kolkata",
       interface: {
-        inputs: ["req.anchorDate", "req.legacyCohortDate"],
+        inputs: ["req.anchorDate", "req.legacyTargetDate"],
         exitPorts: {
           resolved: {
-            outputKeys: [
-              "installment1PaymentDeadline",
-              "fixedInstallment1Deadline",
-            ],
+            outputKeys: ["primaryTargetDate", "req.legacyTargetDate"],
           },
         },
       },
       logic: {
-        initialState: "step_inst1",
-        variables: { db: [], req: ["req.anchorDate", "req.legacyCohortDate"] },
+        initialState: "step_primary",
+        variables: { db: [], req: ["req.anchorDate", "req.legacyTargetDate"] },
         states: {
-          step_inst1: {
+          step_primary: {
             kind: "subflow",
-            label: "Installment 1 payment deadline",
+            label: "Primary target date",
             flowRef: {
-              flowId: "inst1_deadline",
+              flowId: "child_schedule",
               version: "1",
               pinnedLogicHash: "sha256:stale_hash_mismatch",
             },
@@ -1813,9 +1810,9 @@ describe("Track C React Studio SSR rendering", () => {
             kind: "terminal",
             exitPort: "resolved",
             outputExpressions: {
-              fixedInstallment1Deadline: {
+              "req.legacyTargetDate": {
                 kind: "dateAdd",
-                fact: "req.legacyCohortDate",
+                fact: "req.legacyTargetDate",
                 days: { kind: "const", value: 0 },
                 endOfDay: true,
               },
@@ -1827,30 +1824,27 @@ describe("Track C React Studio SSR rendering", () => {
     });
 
     const masterDoc = createLogicDocument({
-      id: "master_deadlines",
-      name: "All fee deadlines",
+      id: "master_schedule",
+      name: "All schedule targets",
       factCatalogVersion: dateCatalog.version,
       timezone: "Asia/Kolkata",
       interface: {
-        inputs: ["req.anchorDate", "req.legacyCohortDate"],
+        inputs: ["req.anchorDate", "req.legacyTargetDate"],
         exitPorts: {
           resolved: {
-            outputKeys: [
-              "installment1PaymentDeadline",
-              "fixedInstallment1Deadline",
-            ],
+            outputKeys: ["primaryTargetDate", "req.legacyTargetDate"],
           },
         },
       },
       logic: {
-        initialState: "step_inst1",
-        variables: { db: [], req: ["req.anchorDate", "req.legacyCohortDate"] },
+        initialState: "step_primary",
+        variables: { db: [], req: ["req.anchorDate", "req.legacyTargetDate"] },
         states: {
-          step_inst1: {
+          step_primary: {
             kind: "subflow",
-            label: "Installment 1 payment deadline",
+            label: "Primary target date",
             flowRef: {
-              flowId: "inst1_deadline",
+              flowId: "child_schedule",
               version: "1",
               pinnedLogicHash: childDoc.contract.logicHash,
             },
@@ -1861,9 +1855,9 @@ describe("Track C React Studio SSR rendering", () => {
             kind: "terminal",
             exitPort: "resolved",
             outputExpressions: {
-              fixedInstallment1Deadline: {
+              "req.legacyTargetDate": {
                 kind: "dateAdd",
-                fact: "req.legacyCohortDate",
+                fact: "req.legacyTargetDate",
                 days: { kind: "const", value: 0 },
                 endOfDay: true,
               },
@@ -1874,12 +1868,12 @@ describe("Track C React Studio SSR rendering", () => {
       ui: { positions: {}, viewport: { x: 0, y: 0, zoom: 1 } },
     });
 
-    const subflows = { inst1_deadline: childDoc };
+    const subflows = { child_schedule: childDoc };
     const snapshot = {
       db: {},
       req: {
         "req.anchorDate": "2026-12-01",
-        "req.legacyCohortDate": "2026-12-12",
+        "req.legacyTargetDate": "2026-12-12",
       },
     };
     const simEval = evaluateFlow(
@@ -1921,10 +1915,10 @@ describe("Track C React Studio SSR rendering", () => {
       }),
     );
     expect(simPgHtml).toContain("from simulated 25 Nov");
-    expect(simPgHtml).toContain("Legacy system values");
+    expect(simPgHtml).toContain("Technical details");
     expect(simPgHtml).not.toContain("12 Dec");
 
-    // 3. Invalid input hides stale deadline results completely
+    // 3. Invalid input hides stale target date results completely
     const invalidPgHtml = renderToStaticMarkup(
       React.createElement(PlaygroundDrawer, {
         doc: masterDoc,
@@ -1934,7 +1928,7 @@ describe("Track C React Studio SSR rendering", () => {
           db: {},
           req: {
             "req.anchorDate": "not-a-date",
-            "req.legacyCohortDate": "2026-12-12",
+            "req.legacyTargetDate": "2026-12-12",
           },
         },
         clock: todayClock,
@@ -1986,7 +1980,7 @@ describe("Track C React Studio SSR rendering", () => {
         advancedMode: true,
       }),
     );
-    expect(compAdvHtml).toContain("Old system value, not shown to students");
+    expect(compAdvHtml).toContain("Old system value, not shown to end users");
     expect(compAdvHtml).toContain("Pin");
   });
 });

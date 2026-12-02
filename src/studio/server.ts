@@ -10,9 +10,12 @@ import {
   StudioConflictError,
   type StudioFile,
   type StudioFiles,
+  type StudioParityReport,
   parseStudioFlow,
   saveStudioFile,
 } from "./files";
+
+export type { StudioParityReport } from "./files";
 
 const page = `<!doctype html>
 <html lang="en">
@@ -25,19 +28,54 @@ const page = `<!doctype html>
 <script type="module" src="/studio.js"></script>
 </html>`;
 
+const STATIC_ASSET_EXT_RE =
+  /\.(?:js|mjs|cjs|css|map|json|ico|png|svg|woff2|woff|ttf|otf|webp|jpg|jpeg|gif|wasm)$/i;
+
+function renderStudioPage(files: StudioFiles, url: URL): string {
+  const flowId = (
+    url.searchParams.get("flowId") ?? url.searchParams.get("flow")
+  )?.trim();
+  const entry =
+    files.entries.find((item) => item.flow.id === flowId) ??
+    files.entries.find((item) => item.fileName === flowId) ??
+    files.entries[0];
+  if (!entry) return page;
+  const escapedName = entry.flow.name
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;");
+  return page.replace(
+    "<title>Logic Flow Studio</title>",
+    () => `<title>${escapedName} · Logic Flow Studio</title>`,
+  );
+}
+
 interface StudioTarget {
   key: number;
   fileName: string;
   revision?: string;
 }
 
-export type StudioPayload = { catalog: FactCatalog } & (
+export type StudioPayload = {
+  catalog: FactCatalog;
+  writable?: boolean;
+  parityReport?: StudioParityReport;
+} & (
   | { flow: LogicDocument; target?: StudioTarget }
   | { entries: (StudioTarget & { flow: LogicDocument })[] }
 );
 
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+  isHead = false,
+): void {
   res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
+  if (isHead) {
+    res.end();
+    return;
+  }
   res.end(JSON.stringify(body));
 }
 
@@ -124,16 +162,32 @@ export async function startStudioServer(options: {
   port: number;
   assets: URL;
   write: boolean;
+  parityReport?: StudioParityReport;
 }): Promise<{ url: string; close: () => Promise<void> }> {
-  const [js, css] = await Promise.all([
+  const effectiveParityReport =
+    options.parityReport ?? options.files.parityReport;
+  const [js, css, jsMap, cssMap] = await Promise.all([
     readFile(new URL("studio.js", options.assets)),
     readFile(new URL("studio.css", options.assets)),
+    readFile(new URL("studio.js.map", options.assets)).catch(() => undefined),
+    readFile(new URL("studio.css.map", options.assets)).catch(() => undefined),
   ]);
-  const assets = new Map([
-    ["/", { type: "text/html; charset=utf-8", body: page }],
+  const assets = new Map<string, { type: string; body: string | Buffer }>([
     ["/studio.js", { type: "text/javascript; charset=utf-8", body: js }],
     ["/studio.css", { type: "text/css; charset=utf-8", body: css }],
   ]);
+  if (jsMap !== undefined) {
+    assets.set("/studio.js.map", {
+      type: "application/json; charset=utf-8",
+      body: jsMap,
+    });
+  }
+  if (cssMap !== undefined) {
+    assets.set("/studio.css.map", {
+      type: "application/json; charset=utf-8",
+      body: cssMap,
+    });
+  }
   const pending = new Set<StudioFile>();
   const getTarget = (entry: StudioFile, key: number): StudioTarget => ({
     key,
@@ -153,12 +207,22 @@ export async function startStudioServer(options: {
       res.writeHead(403).end();
       return;
     }
+
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+    } catch {
+      res.writeHead(400).end();
+      return;
+    }
+    const pathname = parsedUrl.pathname;
+
     if (req.method === "PUT" && options.write) {
       if (req.headers.origin !== `http://${host}`) {
         res.writeHead(403).end();
         return;
       }
-      const match = /^\/flows\/(\d+)$/.exec(req.url ?? "");
+      const match = /^\/flows\/(\d+)$/.exec(pathname);
       const entry = match && options.files.entries[Number(match[1])];
       if (!entry) {
         res.writeHead(404).end();
@@ -167,38 +231,78 @@ export async function startStudioServer(options: {
       void saveRequest(req, res, entry, pending);
       return;
     }
-    if (req.method !== "GET") {
-      res.writeHead(405, { Allow: "GET" }).end();
+
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      res.writeHead(405, { Allow: "GET, HEAD" }).end();
       return;
     }
-    if (req.url === "/document.json") {
+    const isHead = req.method === "HEAD";
+
+    if (pathname === "/document.json") {
       const catalog = options.catalog;
       const files = options.files;
+      const parityField = effectiveParityReport
+        ? { parityReport: effectiveParityReport }
+        : {};
       const data: StudioPayload =
         files.kind === "single"
           ? {
               flow: files.entries[0].flow,
               catalog,
+              writable: Boolean(options.write),
+              ...parityField,
               ...(options.write
                 ? { target: getTarget(files.entries[0], 0) }
                 : {}),
             }
           : {
               catalog,
+              writable: Boolean(options.write),
+              ...parityField,
               entries: files.entries.map((entry, key) => ({
                 ...getTarget(entry, key),
                 flow: entry.flow,
               })),
             };
-      sendJson(res, 200, data);
+      sendJson(res, 200, data, isHead);
       return;
     }
-    const file = assets.get(req.url ?? "");
-    if (!file) {
+
+    if (pathname === "/parity.json") {
+      if (!effectiveParityReport) {
+        res.writeHead(404).end();
+        return;
+      }
+      sendJson(res, 200, effectiveParityReport, isHead);
+      return;
+    }
+
+    const file = assets.get(pathname);
+    if (file) {
+      res.writeHead(200, { "Content-Type": file.type });
+      if (isHead) {
+        res.end();
+      } else {
+        res.end(file.body);
+      }
+      return;
+    }
+
+    if (
+      pathname === "/flows" ||
+      pathname.startsWith("/flows/") ||
+      STATIC_ASSET_EXT_RE.test(pathname)
+    ) {
       res.writeHead(404).end();
       return;
     }
-    res.writeHead(200, { "Content-Type": file.type }).end(file.body);
+
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    if (isHead) {
+      res.end();
+    } else {
+      res.end(renderStudioPage(options.files, parsedUrl));
+    }
   });
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);

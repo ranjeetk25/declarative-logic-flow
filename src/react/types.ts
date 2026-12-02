@@ -17,6 +17,35 @@ import type {
 } from "../core/types";
 import type { QaAutomationPack } from "../qa/types";
 
+export type StudioLensView = "explain" | "policy" | "logic" | "trust";
+
+export interface StudioServiceRule {
+  flowId: string;
+  ruleId: string;
+  source?: string;
+  label?: string;
+}
+
+export interface StudioParityReport {
+  flowId?: string;
+  logicHash?: string;
+  suiteName?: string;
+  suites?: number;
+  totalAssertions: number;
+  passedAssertions?: number;
+  diffs: number;
+  ranAt?: string;
+  serviceRevision?: string;
+  timezone?: string | null;
+  catalogVersion?: string;
+  seededCases?: number;
+  propertyCases?: number;
+  runner?: string;
+  serviceRules?: StudioServiceRule[];
+  serviceRuleInventoryComplete?: boolean;
+  summary?: string;
+}
+
 /** Version-aware callbacks. The host supplies the authenticated actor. */
 export interface LogicStudioRelease {
   state: FlowReleaseState;
@@ -36,6 +65,8 @@ export interface LogicStudioRelease {
 export interface LogicStudioProps {
   /** Controlled or initial logic document. */
   value: LogicDocument;
+  /** Last saved version for identifying changes in a controlled draft. */
+  baselineDocument?: LogicDocument;
   onChange?: (next: LogicDocument) => void;
   /** Host project's FactCatalog (admissions, payments, lms, etc.). */
   catalog: FactCatalog;
@@ -67,6 +98,20 @@ export interface LogicStudioProps {
   defaultAdvancedMode?: boolean;
   advancedMode?: boolean;
   onAdvancedModeChange?: (advanced: boolean) => void;
+  /** Controlled or uncontrolled persona lens (`explain` | `policy` | `logic` | `trust`). */
+  lensView?: StudioLensView;
+  defaultLensView?: StudioLensView;
+  onLensViewChange?: (view: StudioLensView) => void;
+  /** Explicit authoring toggle (defaults to read-only `false`). */
+  editMode?: boolean;
+  defaultEditMode?: boolean;
+  onEditModeChange?: (edit: boolean) => void;
+  /** Whether the host environment supports persistence/editing. */
+  writable?: boolean;
+  /** Optional host-provided parity test summary for the Trust lens. */
+  parityReport?: StudioParityReport;
+  /** Optional callback notified after a subflow pin hash is updated. */
+  onRepinSubflow?: (stateId: string, newHash: string) => void;
   className?: string;
 }
 

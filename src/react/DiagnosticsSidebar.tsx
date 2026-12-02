@@ -13,6 +13,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import * as React from "react";
+import type { CoverageReport } from "../contract";
 import {
   type FactCatalog,
   type FactReaderRef,
@@ -27,6 +28,7 @@ import {
   formatFactLabel,
   humanizeIdentifier,
 } from "../core";
+import { reconcileCoverageReachability } from "./bulkSuiteWorker";
 import { pluralize } from "./studioState";
 import type { LogicStudioProps } from "./types";
 import { Alert, AlertDescription, AlertTitle } from "./ui/alert";
@@ -47,6 +49,8 @@ export interface DiagnosticsSidebarProps {
   doc: LogicDocument;
   catalog: FactCatalog;
   diagnostics?: readonly StaticDiagnostic[];
+  coverage?: CoverageReport | null;
+  onRunRuleCoverageScenarios?: () => void;
   onSelectState?: (stateId: string) => void;
   onApplyGapSuggestion?: (diagnostic: StaticDiagnostic) => void;
   readOnly?: boolean;
@@ -184,6 +188,8 @@ export function DiagnosticsSidebar({
   doc,
   catalog,
   diagnostics: providedDiagnostics,
+  coverage = null,
+  onRunRuleCoverageScenarios,
   onSelectState,
   onApplyGapSuggestion,
   readOnly = false,
@@ -242,6 +248,11 @@ export function DiagnosticsSidebar({
       unreachableCount: Math.max(0, totalStates - reached.size),
     };
   }, [doc.logic.initialState, doc.logic.states]);
+
+  const coverageReachability = React.useMemo(
+    () => (coverage ? reconcileCoverageReachability(doc, coverage) : null),
+    [doc, coverage],
+  );
 
   const whatWasChecked = React.useMemo<CheckItemStatus[]>(() => {
     const hasCode = (codes: readonly string[]) =>
@@ -790,6 +801,48 @@ export function DiagnosticsSidebar({
                   </li>
                 ))}
               </ul>
+              {coverageReachability &&
+                coverageReachability.unexercisedReachableStates.length > 0 && (
+                  <Alert variant="info" className="mt-2.5" role="note">
+                    <Info aria-hidden="true" />
+                    <AlertTitle className="text-xs">
+                      Sampled coverage vs static graph reachability
+                    </AlertTitle>
+                    <AlertDescription className="flex flex-col gap-2 text-xs">
+                      <span>
+                        {coverageReachability.graphReachableStates.length}/
+                        {reachability.totalStates} reachable in graph;{" "}
+                        {coverageReachability.unexercisedReachableStates.length}{" "}
+                        reachable{" "}
+                        {coverageReachability.unexercisedReachableStates
+                          .length === 1
+                          ? advancedMode
+                            ? "state"
+                            : "step"
+                          : advancedMode
+                            ? "states"
+                            : "steps"}{" "}
+                        had 0 hits in sampled inputs — needs matching scenario,
+                        not dead code.
+                      </span>
+                      {onRunRuleCoverageScenarios && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-7 w-fit px-2 text-[11px]"
+                          onClick={onRunRuleCoverageScenarios}
+                        >
+                          <Sparkles
+                            className="mr-1 h-3 w-3"
+                            aria-hidden="true"
+                          />
+                          Run rule-covering scenarios
+                        </Button>
+                      )}
+                    </AlertDescription>
+                  </Alert>
+                )}
             </div>
           </TabsContent>
 

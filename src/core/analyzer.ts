@@ -3024,3 +3024,42 @@ export function analyzeBranchStateRules(
 
   return diagnostics;
 }
+
+/**
+ * Detect distinct flow IDs that share the same normalized display name so
+ * Studio users can disambiguate flows without colliding in pickers.
+ */
+export function detectDuplicateFlowNames(
+  docs: readonly Pick<LogicDocument, "id" | "name">[],
+): StaticDiagnostic[] {
+  const byNormalizedName = new Map<
+    string,
+    { displayName: string; flowIds: string[] }
+  >();
+
+  for (const doc of docs) {
+    const collapsed = doc.name.trim().replace(/\s+/g, " ");
+    const normalized = collapsed.toLowerCase();
+    if (!normalized) continue;
+
+    let entry = byNormalizedName.get(normalized);
+    if (!entry) {
+      entry = { displayName: collapsed, flowIds: [] };
+      byNormalizedName.set(normalized, entry);
+    }
+    if (!entry.flowIds.includes(doc.id)) {
+      entry.flowIds.push(doc.id);
+    }
+  }
+
+  const diagnostics: StaticDiagnostic[] = [];
+  for (const { displayName, flowIds } of byNormalizedName.values()) {
+    if (flowIds.length < 2) continue;
+    diagnostics.push({
+      severity: "warn",
+      code: "DUPLICATE_FLOW_NAME",
+      message: `Multiple flows share the display name "${displayName}" (${flowIds.join(", ")}). Use distinct flow names so users can tell them apart.`,
+    });
+  }
+  return diagnostics;
+}

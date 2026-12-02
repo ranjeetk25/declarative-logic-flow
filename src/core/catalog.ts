@@ -293,7 +293,9 @@ export function humanizeIdentifier(raw: string): string {
     .replace(/\s+/g, " ")
     .trim();
   if (!spaced) return trimmed;
-  const lower = spaced.toLowerCase();
+  const lower = spaced
+    .toLowerCase()
+    .replace(/\b(?:emi|id|url|gst)\b/g, (word) => word.toUpperCase());
   return `${lower.charAt(0).toUpperCase()}${lower.slice(1)}`;
 }
 

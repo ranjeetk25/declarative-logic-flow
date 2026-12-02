@@ -83,7 +83,11 @@ logic-flow studio --dir flows/ --catalog fee-deadline.catalog.json --write
 
 Choose a top-level `.flow.json` file in the picker. All flows use the same catalog. **Save** writes back to the selected file with `--write` and downloads JSON by default. The Playground resolves child flows from the same workspace. Expand a rule to see its condition results and use **Use evaluation clock** to restore the timestamp and timezone from an earlier run.
 
+In an editable workspace, run a Test scenario to add the current inputs and expected results to the draft. Save the flow to keep the scenario across sessions. Policy supports grouping rules by step or outcome.
+
 ### Compare a flow with existing code
+
+Attach parity results with `studio --parity report.json` or the React `parityReport` prop. Include the tested flow ID and hash, service revision, flow timezone, fact catalog version, run timestamp, and runner. Set `meta.sourceRevision` to the current service revision for drift detection. After authorizing an approver, hosts can use `recordFlowApproval` from the core package to record the approver, timestamp, logic hash, timezone, and optional catalog version. Trust can download a printable sign-off summary.
 
 Use `compareParity` from `declarative-logic-flow/contract` with ordinary reference and candidate functions. Both receive the generated input and the same clock. Supply your own fast-check arbitrary or use `buildCatalogSnapshotArbitrary(flow, catalog)` to generate snapshots from the catalog and flow. `compareFlowParity` wraps engine evaluation and counts matched rules automatically.
 

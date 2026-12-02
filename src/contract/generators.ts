@@ -8,6 +8,7 @@ import {
   type FactCatalog,
   type FactDef,
   REDACTED_EXAMPLE_MASK,
+  factNamespaceOf,
   isSensitiveFact,
 } from "../core/catalog";
 import {
@@ -16,21 +17,26 @@ import {
   parseToEpochMs,
   toCalendarDateString,
 } from "../core/dates";
+import { evaluateCondition, evaluateFlow } from "../core/evaluator";
 import { logicDocumentBudgetError } from "../core/logicDocumentBudget";
 import {
   extractCompositeFactManifest,
   extractFactManifest,
 } from "../core/manifest";
+import { compileSafeRegex } from "../core/safeRegex";
 import { resolveSubflowDocument } from "../core/subflow";
 import {
   type ClockInput,
   type ConditionNode,
   type ConditionPredicate,
+  type ConformanceVector,
   type DateOffsetUnit,
   type DerivedExpr,
   type EvaluationInput,
+  type ExecutionTrace,
   type LogicDocument,
   NOT_SET_SENTINEL,
+  type ScalarPrimitive,
 } from "../core/types";
 import {
   BulkGenerationLimitError,
@@ -1693,4 +1699,1276 @@ export function generateExampleSnapshot(
     snapshot: splitFlatFactsToSnapshot(flat),
     clock: { nowIso, timezone },
   };
+}
+
+// ============================================================================
+// Rule-Targeted Scenario Synthesizer (0.2.5)
+// ============================================================================
+
+export interface SynthesizedScenario {
+  id: string;
+  title: string;
+  description: string;
+  targetStateId?: string;
+  targetRuleId?: string;
+  targetRuleIndex?: number;
+  vector: ConformanceVector;
+}
+
+const STAGGERED_DATE_DAY_OFFSETS = [-14, -9, -4, 3, 7, 12, 18, 25] as const;
+const MAX_DNF_CONJUNCTIONS = 24;
+
+interface SynthesisLiteral {
+  pred: ConditionPredicate;
+  negated: boolean;
+}
+
+interface ComputeDerivationInfo {
+  expr: DerivedExpr;
+}
+
+function decisionRowToCondition(
+  cells: Readonly<Record<string, ConditionPredicate>>,
+): ConditionNode {
+  const preds = Object.entries(cells).map(([colKey, pred]) =>
+    pred.op === "any" && !pred.fact
+      ? { op: "any" as const, fact: colKey }
+      : pred,
+  );
+  if (preds.length === 0) return { op: "any" };
+  if (preds.length === 1) return preds[0] ?? { op: "any" };
+  return { op: "all", conditions: preds };
+}
+
+function remapConditionFacts(
+  node: ConditionNode,
+  mapFact: (factId: string) => string,
+): ConditionNode {
+  if (node.op === "all" || node.op === "anyGroup") {
+    return {
+      op: node.op,
+      conditions: node.conditions.map((c) => remapConditionFacts(c, mapFact)),
+    };
+  }
+  if (node.op === "not") {
+    return {
+      op: "not",
+      condition: remapConditionFacts(node.condition, mapFact),
+    };
+  }
+  if (!node.fact) return node;
+  return { ...node, fact: mapFact(node.fact) };
+}
+
+function conditionToDnf(
+  node: ConditionNode,
+  negated = false,
+): SynthesisLiteral[][] {
+  if (node.op === "not") {
+    return conditionToDnf(node.condition, !negated);
+  }
+  if (node.op === "all" || node.op === "anyGroup") {
+    const isConjunction =
+      (node.op === "all" && !negated) || (node.op === "anyGroup" && negated);
+    if (node.conditions.length === 0) {
+      if (node.op === "all") return negated ? [] : [[]];
+      return negated ? [[]] : [];
+    }
+    if (isConjunction) {
+      let acc: SynthesisLiteral[][] = [[]];
+      for (const child of node.conditions) {
+        const childBranches = conditionToDnf(child, negated);
+        if (childBranches.length === 0) return [];
+        const next: SynthesisLiteral[][] = [];
+        for (const left of acc) {
+          for (const right of childBranches) {
+            next.push([...left, ...right]);
+            if (next.length >= MAX_DNF_CONJUNCTIONS) break;
+          }
+          if (next.length >= MAX_DNF_CONJUNCTIONS) break;
+        }
+        acc = next;
+      }
+      return acc;
+    }
+    const union: SynthesisLiteral[][] = [];
+    for (const child of node.conditions) {
+      for (const branch of conditionToDnf(child, negated)) {
+        union.push(branch);
+        if (union.length >= MAX_DNF_CONJUNCTIONS) return union;
+      }
+    }
+    return union;
+  }
+  if (node.op === "any") {
+    return negated ? [] : [[]];
+  }
+  return [[{ pred: node, negated }]];
+}
+
+function formatDateWitness(
+  epochMs: number,
+  factId: string,
+  catalog: FactCatalog,
+  fallbackTimezone: string,
+): unknown {
+  const factDef = Object.hasOwn(catalog.facts, factId)
+    ? catalog.facts[factId]
+    : undefined;
+  if (factDef?.offsetPolicy === "dayjs" || factDef?.offsetPolicy === "ignore") {
+    return epochMs;
+  }
+  return formatEpochForStoredTimezone(
+    epochMs,
+    factDef?.storedTimezone ?? catalog.defaultTimezone ?? fallbackTimezone,
+  );
+}
+
+function buildLiteralWitnesses(
+  lit: SynthesisLiteral,
+  factId: string,
+  catalog: FactCatalog,
+  nowMs: number,
+  timezone: string,
+  domainCandidates: readonly unknown[],
+): unknown[] {
+  const p = lit.pred;
+  const factDef = Object.hasOwn(catalog.facts, factId)
+    ? catalog.facts[factId]
+    : undefined;
+  const witnesses: unknown[] = [];
+
+  const nonSetValues = [OMITTED_FACT_SENTINEL, null, ""];
+  const presentFallback =
+    domainCandidates.find(
+      (v) =>
+        v !== OMITTED_FACT_SENTINEL &&
+        v !== null &&
+        v !== "" &&
+        v !== false &&
+        v !== 0,
+    ) ??
+    (factDef?.valueType === "boolean"
+      ? true
+      : factDef?.valueType === "number"
+        ? 1
+        : factDef?.valueType === "date"
+          ? formatDateWitness(nowMs - 4 * MS_PER_DAY, factId, catalog, timezone)
+          : factDef?.valueType === "string[]"
+            ? ["item"]
+            : "present");
+
+  switch (p.op) {
+    case "any":
+      break;
+    case "isSet":
+    case "isValid":
+      if (!lit.negated) {
+        if (factDef?.valueType === "date") {
+          witnesses.push(
+            formatDateWitness(
+              nowMs - 4 * MS_PER_DAY,
+              factId,
+              catalog,
+              timezone,
+            ),
+          );
+        }
+        witnesses.push(presentFallback, ...domainCandidates);
+      } else {
+        witnesses.push(...nonSetValues);
+      }
+      break;
+    case "isNotSet":
+      if (!lit.negated) {
+        witnesses.push(...nonSetValues);
+      } else {
+        witnesses.push(presentFallback, ...domainCandidates);
+      }
+      break;
+    case "truthy":
+      if (!lit.negated) {
+        witnesses.push(true, presentFallback, ...domainCandidates);
+      } else {
+        witnesses.push(false, OMITTED_FACT_SENTINEL, null, "", 0);
+      }
+      break;
+    case "falsy":
+      if (!lit.negated) {
+        witnesses.push(false, OMITTED_FACT_SENTINEL, null, "", 0);
+      } else {
+        witnesses.push(true, presentFallback, ...domainCandidates);
+      }
+      break;
+    case "isEmpty":
+      if (!lit.negated) {
+        witnesses.push([], "", null, OMITTED_FACT_SENTINEL);
+      } else {
+        witnesses.push(presentFallback, ["item"], "non_empty");
+      }
+      break;
+    case "isNotEmpty":
+      if (!lit.negated) {
+        witnesses.push(presentFallback, ["item"], "non_empty");
+      } else {
+        witnesses.push([], "", null, OMITTED_FACT_SENTINEL);
+      }
+      break;
+    case "eq":
+      if (!lit.negated) {
+        if (p.value === NOT_SET_SENTINEL) {
+          witnesses.push(...nonSetValues);
+        } else {
+          witnesses.push(p.value);
+        }
+      } else {
+        if (p.value === NOT_SET_SENTINEL) {
+          witnesses.push(presentFallback, ...domainCandidates);
+        } else {
+          witnesses.push(...domainCandidates);
+          if (typeof p.value === "boolean") witnesses.push(!p.value);
+          else if (typeof p.value === "number")
+            witnesses.push(p.value + 1, p.value - 1);
+          else if (typeof p.value === "string")
+            witnesses.push("__other_value__", OMITTED_FACT_SENTINEL);
+          else witnesses.push("other", OMITTED_FACT_SENTINEL);
+        }
+      }
+      break;
+    case "neq":
+      if (!lit.negated) {
+        if (p.value === NOT_SET_SENTINEL) {
+          witnesses.push(presentFallback, ...domainCandidates);
+        } else {
+          witnesses.push(...domainCandidates);
+          if (typeof p.value === "boolean") witnesses.push(!p.value);
+          else if (typeof p.value === "number")
+            witnesses.push(p.value + 1, p.value - 1);
+          else if (typeof p.value === "string")
+            witnesses.push("__other_value__", OMITTED_FACT_SENTINEL);
+          else witnesses.push("other", OMITTED_FACT_SENTINEL);
+        }
+      } else {
+        if (p.value === NOT_SET_SENTINEL) {
+          witnesses.push(...nonSetValues);
+        } else {
+          witnesses.push(p.value);
+        }
+      }
+      break;
+    case "in":
+      if (!lit.negated) {
+        for (const v of p.value) {
+          if (v === NOT_SET_SENTINEL) witnesses.push(...nonSetValues);
+          else witnesses.push(v);
+        }
+      } else {
+        witnesses.push(...domainCandidates, "__other_value__");
+        if (!p.value.includes(NOT_SET_SENTINEL)) {
+          witnesses.push(OMITTED_FACT_SENTINEL);
+        }
+      }
+      break;
+    case "notIn":
+      if (!lit.negated) {
+        witnesses.push(...domainCandidates, "__other_value__");
+        if (!p.value.includes(NOT_SET_SENTINEL)) {
+          witnesses.push(OMITTED_FACT_SENTINEL);
+        }
+      } else {
+        for (const v of p.value) {
+          if (v === NOT_SET_SENTINEL) witnesses.push(...nonSetValues);
+          else witnesses.push(v);
+        }
+      }
+      break;
+    case "gt":
+    case "gte":
+    case "lt":
+    case "lte":
+      witnesses.push(
+        p.value - 1,
+        p.value,
+        p.value + 1,
+        p.value - 10,
+        p.value + 10,
+      );
+      if (lit.negated) witnesses.push(OMITTED_FACT_SENTINEL);
+      break;
+    case "between":
+      witnesses.push(
+        p.min - 1,
+        p.min,
+        p.min + 1,
+        Math.round((p.min + p.max) / 2),
+        p.max - 1,
+        p.max,
+        p.max + 1,
+      );
+      if (lit.negated) witnesses.push(OMITTED_FACT_SENTINEL);
+      break;
+    case "contains":
+    case "notContains":
+    case "startsWith":
+    case "endsWith":
+    case "regex":
+      witnesses.push(
+        p.value,
+        `${p.value}_suffix`,
+        `prefix_${p.value}`,
+        `prefix_${p.value}_suffix`,
+        "__non_matching__",
+        "",
+      );
+      if (p.op === "regex") {
+        const compiled = compileSafeRegex(p.value, p.ignoreCase ? "i" : "");
+        if (compiled?.("sample-123")) {
+          witnesses.push("sample-123");
+        }
+      }
+      break;
+    case "containsAny":
+    case "containsAll": {
+      const items = p.value.filter(
+        (v): v is ScalarPrimitive => v !== NOT_SET_SENTINEL,
+      );
+      witnesses.push(items, ...items.map((x) => [x]), [], ["__other__"]);
+      break;
+    }
+    case "relativeOffset": {
+      const evalTz = p.timezone ?? timezone;
+      const offsets = new Set<number>([-10, -5, -1, 0, 1, 5, 10]);
+      if (p.min !== null) {
+        offsets.add(p.min - 1);
+        offsets.add(p.min);
+        offsets.add(p.min + 1);
+      }
+      if (p.max !== null) {
+        offsets.add(p.max - 1);
+        offsets.add(p.max);
+        offsets.add(p.max + 1);
+      }
+      if (p.min !== null && p.max !== null) {
+        offsets.add(Math.round((p.min + p.max) / 2));
+      }
+      for (const offset of offsets) {
+        const anchorMs = computeAnchorEpochForOffset(
+          nowMs,
+          offset,
+          p.unit,
+          evalTz,
+        );
+        witnesses.push(formatDateWitness(anchorMs, factId, catalog, timezone));
+      }
+      if (lit.negated) witnesses.push(OMITTED_FACT_SENTINEL);
+      break;
+    }
+    case "onCalendarDate":
+    case "beforeDate":
+    case "afterDate": {
+      const evalTz = p.timezone ?? timezone;
+      for (const delta of [-5, -1, 0, 1, 5]) {
+        const shifted = addCalendarDays(p.date, delta);
+        const ms = shifted
+          ? parseToEpochMs(`${shifted} 12:00:00`, evalTz)
+          : null;
+        if (ms !== null) {
+          witnesses.push(formatDateWitness(ms, factId, catalog, timezone));
+        }
+      }
+      if (lit.negated) witnesses.push(OMITTED_FACT_SENTINEL);
+      break;
+    }
+    case "dateBetween": {
+      const evalTz = p.timezone ?? timezone;
+      for (const base of [p.minDate, p.maxDate]) {
+        for (const delta of [-2, -1, 0, 1, 2]) {
+          const shifted = addCalendarDays(base, delta);
+          const ms = shifted
+            ? parseToEpochMs(`${shifted} 12:00:00`, evalTz)
+            : null;
+          if (ms !== null) {
+            witnesses.push(formatDateWitness(ms, factId, catalog, timezone));
+          }
+        }
+      }
+      if (lit.negated) witnesses.push(OMITTED_FACT_SENTINEL);
+      break;
+    }
+  }
+
+  return deduplicateValues([...witnesses, ...domainCandidates]);
+}
+
+function matchesAllLiteralsForFact(
+  factId: string,
+  candidateVal: unknown,
+  literals: readonly SynthesisLiteral[],
+  catalog: FactCatalog,
+  nowMs: number,
+  timezone: string,
+): boolean {
+  const flat: Record<string, unknown> = {};
+  if (candidateVal !== OMITTED_FACT_SENTINEL) {
+    flat[factId] = candidateVal;
+  }
+  const snapshot = splitFlatFactsToSnapshot(flat);
+  for (const lit of literals) {
+    const res = evaluateCondition(lit.pred, {
+      snapshot,
+      nowMs,
+      timezone,
+      catalog,
+    });
+    const expected = !lit.negated;
+    if (res.passed !== expected) return false;
+  }
+  return true;
+}
+
+function buildNeutralStaggeredBaseline(
+  doc: LogicDocument,
+  catalog: FactCatalog,
+  nowMs: number,
+  timezone: string,
+  subflows?: Readonly<Record<string, LogicDocument>>,
+): Record<string, unknown> {
+  const manifest = extractCompositeFactManifest(doc, catalog, subflows);
+  const scan = collectCompositeAstScan(doc, subflows);
+  const flat: Record<string, unknown> = {};
+  let dateIdx = 0;
+
+  for (const factId of manifest.allFactIds) {
+    if (isForbiddenObjectKey(factId) || factId.startsWith("derived.")) {
+      continue;
+    }
+    const factDef = Object.hasOwn(catalog.facts, factId)
+      ? catalog.facts[factId]
+      : undefined;
+
+    if (!factDef) continue;
+
+    switch (factDef.valueType) {
+      case "date": {
+        const dayOffset =
+          STAGGERED_DATE_DAY_OFFSETS[
+            dateIdx % STAGGERED_DATE_DAY_OFFSETS.length
+          ] ?? -7;
+        dateIdx++;
+        const anchorMs = nowMs + dayOffset * MS_PER_DAY;
+        flat[factId] = formatDateWitness(anchorMs, factId, catalog, timezone);
+        break;
+      }
+      case "boolean":
+        flat[factId] = false;
+        break;
+      case "number":
+        flat[factId] = 0;
+        break;
+      case "string[]":
+        flat[factId] = [];
+        break;
+      case "enum": {
+        const preferred =
+          factDef.allowedValues?.find((o) => !o.deprecated)?.value ??
+          factDef.allowedValues?.[0]?.value;
+        if (preferred !== undefined) {
+          flat[factId] = preferred;
+        } else {
+          const strs = extractStringLiteralsForFact(factId, scan).filter(
+            (s) => s.length > 0,
+          );
+          if (strs[0] !== undefined) flat[factId] = strs[0];
+        }
+        break;
+      }
+      case "string":
+        // Leave optional strings omitted in neutral baseline unless constrained
+        break;
+    }
+  }
+
+  return flat;
+}
+
+function collectDerivedExpressionsMap(
+  doc: LogicDocument,
+  subflows?: Readonly<Record<string, LogicDocument>>,
+  visited: Set<string> = new Set(),
+): Map<string, ComputeDerivationInfo> {
+  const map = new Map<string, ComputeDerivationInfo>();
+  const visitDoc = (current: LogicDocument) => {
+    if (visited.has(current.id)) return;
+    visited.add(current.id);
+    for (const state of Object.values(current.logic.states)) {
+      if (state.kind === "compute") {
+        for (const a of state.assignments) {
+          const key = a.key.startsWith("derived.") ? a.key : `derived.${a.key}`;
+          map.set(key, { expr: a.expr });
+        }
+      } else if (state.kind === "subflow") {
+        const child = resolveSubflowDocument(state.flowRef, subflows);
+        if (child) visitDoc(child);
+      }
+    }
+  };
+  visitDoc(doc);
+  return map;
+}
+
+function translateDerivedLiteralsToInputs(
+  literals: readonly SynthesisLiteral[],
+  derivedMap: ReadonlyMap<string, ComputeDerivationInfo>,
+): SynthesisLiteral[] {
+  const out: SynthesisLiteral[] = [];
+  for (const lit of literals) {
+    const factId = lit.pred.fact;
+    if (!factId || !factId.startsWith("derived.")) {
+      out.push(lit);
+      continue;
+    }
+    const info = derivedMap.get(factId);
+    if (!info) {
+      out.push(lit);
+      continue;
+    }
+    const expr = info.expr;
+    if (expr.kind === "fact") {
+      out.push({
+        pred: { ...lit.pred, fact: expr.fact },
+        negated: lit.negated,
+      });
+    } else if (expr.kind === "dateDiff") {
+      // derived = now - expr.fact in expr.unit -> translate numeric comparisons into relativeOffset
+      const p = lit.pred;
+      if (
+        p.op === "eq" ||
+        p.op === "gt" ||
+        p.op === "gte" ||
+        p.op === "lt" ||
+        p.op === "lte" ||
+        p.op === "between"
+      ) {
+        if (p.op === "eq" && typeof p.value === "number") {
+          out.push({
+            pred: {
+              op: "relativeOffset",
+              fact: expr.fact,
+              min: p.value,
+              max: p.value,
+              unit: expr.unit,
+              timezone: expr.timezone,
+            },
+            negated: lit.negated,
+          });
+        } else if (p.op === "gt") {
+          out.push({
+            pred: {
+              op: "relativeOffset",
+              fact: expr.fact,
+              min: p.value + 1,
+              max: null,
+              unit: expr.unit,
+              timezone: expr.timezone,
+            },
+            negated: lit.negated,
+          });
+        } else if (p.op === "gte") {
+          out.push({
+            pred: {
+              op: "relativeOffset",
+              fact: expr.fact,
+              min: p.value,
+              max: null,
+              unit: expr.unit,
+              timezone: expr.timezone,
+            },
+            negated: lit.negated,
+          });
+        } else if (p.op === "lt") {
+          out.push({
+            pred: {
+              op: "relativeOffset",
+              fact: expr.fact,
+              min: null,
+              max: p.value - 1,
+              unit: expr.unit,
+              timezone: expr.timezone,
+            },
+            negated: lit.negated,
+          });
+        } else if (p.op === "lte") {
+          out.push({
+            pred: {
+              op: "relativeOffset",
+              fact: expr.fact,
+              min: null,
+              max: p.value,
+              unit: expr.unit,
+              timezone: expr.timezone,
+            },
+            negated: lit.negated,
+          });
+        } else if (p.op === "between") {
+          out.push({
+            pred: {
+              op: "relativeOffset",
+              fact: expr.fact,
+              min: p.min,
+              max: p.max,
+              unit: expr.unit,
+              timezone: expr.timezone,
+            },
+            negated: lit.negated,
+          });
+        }
+      } else if (
+        p.op === "isValid" ||
+        p.op === "isSet" ||
+        p.op === "isNotSet"
+      ) {
+        out.push({
+          pred: { ...p, fact: expr.fact },
+          negated: lit.negated,
+        });
+      }
+    } else if (expr.kind === "mapValue") {
+      // Find matching keys in mapping
+      const matchingKeys: string[] = [];
+      for (const [k, mapped] of Object.entries(expr.mapping)) {
+        if (lit.pred.op === "eq" && mapped === lit.pred.value && !lit.negated) {
+          matchingKeys.push(k);
+        } else if (
+          lit.pred.op === "gt" &&
+          typeof mapped === "number" &&
+          mapped > lit.pred.value &&
+          !lit.negated
+        ) {
+          matchingKeys.push(k);
+        } else if (
+          lit.pred.op === "gte" &&
+          typeof mapped === "number" &&
+          mapped >= lit.pred.value &&
+          !lit.negated
+        ) {
+          matchingKeys.push(k);
+        }
+      }
+      if (matchingKeys.length > 0) {
+        out.push({
+          pred: { op: "in", fact: expr.fact, value: matchingKeys },
+          negated: false,
+        });
+      }
+    } else if (expr.kind === "coalesce") {
+      const firstFact = expr.inputs.find(
+        (i): i is Extract<DerivedExpr, { kind: "fact" }> => i.kind === "fact",
+      );
+      if (firstFact) {
+        out.push({
+          pred: { ...lit.pred, fact: firstFact.fact },
+          negated: lit.negated,
+        });
+      }
+    }
+  }
+  return out;
+}
+
+function traceMatchesTargetRule(
+  trace: ExecutionTrace,
+  targetSubflowId: string | undefined,
+  targetStateId: string,
+  targetRuleId: string,
+): boolean {
+  const walk = (current: ExecutionTrace, isRoot: boolean): boolean => {
+    const matchesThisFlow = isRoot
+      ? targetSubflowId === undefined
+      : current.flowId === targetSubflowId;
+    for (const step of current.steps) {
+      if (matchesThisFlow && step.stateId === targetStateId) {
+        if (step.matchedRuleId === targetRuleId) return true;
+        if (step.matchedRowIds?.includes(targetRuleId)) return true;
+        if (
+          step.rowTraces?.some((rt) => rt.rowId === targetRuleId && rt.matched)
+        ) {
+          return true;
+        }
+      }
+      if (step.subflowTrace && walk(step.subflowTrace, false)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  return walk(trace, true);
+}
+
+function collectTraceMatchedIds(trace: ExecutionTrace): {
+  matchedNodeIds: string[];
+  matchedRuleIds: string[];
+} {
+  const matchedNodeIds: string[] = [];
+  const matchedRuleIds: string[] = [];
+  const walk = (current: ExecutionTrace) => {
+    for (const step of current.steps) {
+      if (!matchedNodeIds.includes(step.stateId)) {
+        matchedNodeIds.push(step.stateId);
+      }
+      if (step.matchedRuleId) matchedRuleIds.push(step.matchedRuleId);
+      if (step.matchedRowIds) matchedRuleIds.push(...step.matchedRowIds);
+      if (step.subflowTrace) walk(step.subflowTrace);
+    }
+  };
+  walk(trace);
+  return { matchedNodeIds, matchedRuleIds };
+}
+
+interface EnumeratedRuleTarget {
+  subflowId?: string;
+  stateId: string;
+  stateKind: "branch" | "decisionTable" | "step";
+  ruleId: string;
+  ruleIndex: number;
+  ruleLabel: string;
+  targetCondition: ConditionNode;
+  priorConditions: ConditionNode[];
+  pathConditions: ConditionNode[];
+  event?: string;
+  currentState?: string;
+}
+
+function enumerateRuleTargetsForDoc(
+  doc: LogicDocument,
+  subflows: Readonly<Record<string, LogicDocument>> | undefined,
+  subflowId: string | undefined,
+  parentPathConditions: readonly ConditionNode[],
+  mapFactFn: (factId: string) => string,
+  callStack: Set<string>,
+  out: EnumeratedRuleTarget[],
+  fallbackTargets: Array<{
+    subflowId?: string;
+    stateId: string;
+    allRuleConditions: ConditionNode[];
+    pathConditions: ConditionNode[];
+  }>,
+  terminalPathsByExitPort?: Map<string, ConditionNode[]>,
+): void {
+  const states = doc.logic.states;
+  const visited = new Set<string>();
+  const queue: Array<{ stateId: string; path: ConditionNode[] }> = [];
+
+  if (doc.logic.initialState && Object.hasOwn(states, doc.logic.initialState)) {
+    queue.push({
+      stateId: doc.logic.initialState,
+      path: [...parentPathConditions],
+    });
+    visited.add(doc.logic.initialState);
+  }
+
+  const enqueue = (targetId: string | undefined, path: ConditionNode[]) => {
+    if (
+      !targetId ||
+      isForbiddenObjectKey(targetId) ||
+      !Object.hasOwn(states, targetId) ||
+      visited.has(targetId)
+    ) {
+      return;
+    }
+    visited.add(targetId);
+    queue.push({ stateId: targetId, path });
+  };
+
+  while (queue.length > 0) {
+    const item = queue.shift();
+    if (!item) break;
+    const state = states[item.stateId];
+    if (!state) continue;
+
+    switch (state.kind) {
+      case "branch": {
+        const priorEnabledConds: ConditionNode[] = [];
+        for (const [idx, rule] of state.rules.entries()) {
+          if (rule.enabled === false) continue;
+          const mappedWhen = remapConditionFacts(rule.when, mapFactFn);
+          out.push({
+            subflowId,
+            stateId: item.stateId,
+            stateKind: "branch",
+            ruleId: rule.id,
+            ruleIndex: idx,
+            ruleLabel: rule.label?.trim() || rule.id,
+            targetCondition: mappedWhen,
+            priorConditions: [...priorEnabledConds],
+            pathConditions: [...item.path],
+          });
+          const rulePath: ConditionNode[] = [
+            ...item.path,
+            ...priorEnabledConds.map((c) => ({
+              op: "not" as const,
+              condition: c,
+            })),
+            mappedWhen,
+          ];
+          enqueue(rule.target, rulePath);
+          priorEnabledConds.push(mappedWhen);
+        }
+        fallbackTargets.push({
+          subflowId,
+          stateId: item.stateId,
+          allRuleConditions: [...priorEnabledConds],
+          pathConditions: [...item.path],
+        });
+        enqueue(state.defaultTarget, [
+          ...item.path,
+          ...priorEnabledConds.map((c) => ({
+            op: "not" as const,
+            condition: c,
+          })),
+        ]);
+        break;
+      }
+      case "decisionTable": {
+        const orderedRows = state.rows
+          .map((row, idx) => ({ row, idx }))
+          .filter((entry) => entry.row.enabled !== false);
+        if (state.hitPolicy === "PRIORITY") {
+          orderedRows.sort(
+            (a, b) => (b.row.priority ?? 0) - (a.row.priority ?? 0),
+          );
+        }
+
+        const priorConds: ConditionNode[] = [];
+        for (const { row, idx } of orderedRows) {
+          const rowCond = remapConditionFacts(
+            decisionRowToCondition(row.cells),
+            mapFactFn,
+          );
+          const needsFalsifyPrior = state.hitPolicy !== "COLLECT";
+          out.push({
+            subflowId,
+            stateId: item.stateId,
+            stateKind: "decisionTable",
+            ruleId: row.id,
+            ruleIndex: idx,
+            ruleLabel: row.label?.trim() || row.id,
+            targetCondition: rowCond,
+            priorConditions: needsFalsifyPrior ? [...priorConds] : [],
+            pathConditions: [...item.path],
+          });
+          enqueue(row.target, [...item.path, rowCond]);
+          priorConds.push(rowCond);
+        }
+        if (state.defaultTarget) {
+          fallbackTargets.push({
+            subflowId,
+            stateId: item.stateId,
+            allRuleConditions: [...priorConds],
+            pathConditions: [...item.path],
+          });
+          enqueue(state.defaultTarget, [
+            ...item.path,
+            ...priorConds.map((c) => ({ op: "not" as const, condition: c })),
+          ]);
+        }
+        break;
+      }
+      case "compute":
+        enqueue(state.next, item.path);
+        break;
+      case "step": {
+        const priorByEvent = new Map<string, ConditionNode[]>();
+        for (const [idx, tr] of state.transitions.entries()) {
+          const mappedWhen = tr.when
+            ? remapConditionFacts(tr.when, mapFactFn)
+            : { op: "any" as const };
+          const priorForEvent = priorByEvent.get(tr.event) ?? [];
+          out.push({
+            subflowId,
+            stateId: item.stateId,
+            stateKind: "step",
+            ruleId: tr.id,
+            ruleIndex: idx,
+            ruleLabel: tr.label?.trim() || tr.event || tr.id,
+            targetCondition: mappedWhen,
+            priorConditions: [...priorForEvent],
+            pathConditions: [...item.path],
+            event: tr.event,
+            currentState: subflowId === undefined ? item.stateId : undefined,
+          });
+          priorForEvent.push(mappedWhen);
+          priorByEvent.set(tr.event, priorForEvent);
+          enqueue(tr.target, [...item.path, mappedWhen]);
+        }
+        break;
+      }
+      case "subflow": {
+        const childDoc = resolveSubflowDocument(state.flowRef, subflows);
+        const childExitPaths = new Map<string, ConditionNode[]>();
+        if (childDoc && !state.stub?.enabled && !callStack.has(childDoc.id)) {
+          const nextStack = new Set(callStack);
+          nextStack.add(childDoc.id);
+          const childMapper = (childFactId: string): string => {
+            if (
+              state.inputMap &&
+              !isForbiddenObjectKey(childFactId) &&
+              Object.hasOwn(state.inputMap, childFactId)
+            ) {
+              const mapped = state.inputMap[childFactId];
+              if (mapped && factNamespaceOf(mapped) !== null) {
+                return mapFactFn(mapped);
+              }
+            }
+            return mapFactFn(childFactId);
+          };
+          enumerateRuleTargetsForDoc(
+            childDoc,
+            subflows,
+            childDoc.id,
+            item.path,
+            childMapper,
+            nextStack,
+            out,
+            fallbackTargets,
+            childExitPaths,
+          );
+        }
+        for (const [port, tgt] of Object.entries(state.outputRoutes)) {
+          const portPaths = childExitPaths.get(port);
+          const nextPath =
+            portPaths && portPaths.length > 0
+              ? [
+                  ...item.path,
+                  { op: "anyGroup" as const, conditions: portPaths },
+                ]
+              : item.path;
+          enqueue(tgt, nextPath);
+        }
+        enqueue(state.defaultTarget, item.path);
+        break;
+      }
+      case "terminal":
+        if (terminalPathsByExitPort) {
+          const list = terminalPathsByExitPort.get(state.exitPort) ?? [];
+          list.push(
+            item.path.length === 0
+              ? { op: "any" }
+              : item.path.length === 1
+                ? (item.path[0] ?? { op: "any" })
+                : { op: "all", conditions: item.path },
+          );
+          terminalPathsByExitPort.set(state.exitPort, list);
+        }
+        break;
+    }
+  }
+}
+
+/**
+ * Synthesize rule-targeted `ConformanceVector` scenarios for every reachable rule
+ * in priority order (including composite subflows), plus an unmatched fallback
+ * vector when a default path exists. Every generated scenario is executed through
+ * `evaluateFlow` to verify rule matching and capture real expected outcomes.
+ */
+export function synthesizeRuleCoverageScenarios(
+  doc: LogicDocument,
+  catalog?: FactCatalog,
+  options?: {
+    nowIso?: string;
+    subflows?: Readonly<Record<string, LogicDocument>>;
+  },
+): SynthesizedScenario[] {
+  const effectiveCatalog: FactCatalog = catalog ?? {
+    version: "0",
+    defaultTimezone: doc.timezone ?? "UTC",
+    sources: {},
+    facts: {},
+  };
+  const nowIso = options?.nowIso ?? DEFAULT_ANCHOR_NOW_ISO;
+  const timezone = doc.timezone ?? effectiveCatalog.defaultTimezone ?? "UTC";
+  const nowMs =
+    parseToEpochMs(nowIso, timezone) ??
+    parseToEpochMs(DEFAULT_ANCHOR_NOW_ISO, "UTC") ??
+    Date.now();
+  const clock: ClockInput = { nowIso, timezone };
+
+  const baseline = buildNeutralStaggeredBaseline(
+    doc,
+    effectiveCatalog,
+    nowMs,
+    timezone,
+    options?.subflows,
+  );
+  const domains = buildCandidateDomains(doc, effectiveCatalog, {
+    anchorClock: clock,
+  });
+  const derivedMap = collectDerivedExpressionsMap(doc, options?.subflows);
+
+  const ruleTargets: EnumeratedRuleTarget[] = [];
+  const fallbackTargets: Array<{
+    subflowId?: string;
+    stateId: string;
+    allRuleConditions: ConditionNode[];
+    pathConditions: ConditionNode[];
+  }> = [];
+
+  enumerateRuleTargetsForDoc(
+    doc,
+    options?.subflows,
+    undefined,
+    [],
+    (id) => id,
+    new Set([doc.id]),
+    ruleTargets,
+    fallbackTargets,
+  );
+
+  const trySolveAndVerify = (
+    conjunctionCondition: ConditionNode,
+    verifyFn: (result: ReturnType<typeof evaluateFlow>) => boolean,
+    opts?: { currentState?: string; event?: string },
+  ): {
+    snapshot: { db: Record<string, unknown>; req: Record<string, unknown> };
+    result: ReturnType<typeof evaluateFlow>;
+  } | null => {
+    const dnfBranches = conditionToDnf(conjunctionCondition, false);
+
+    for (const rawBranch of dnfBranches) {
+      const literals = translateDerivedLiteralsToInputs(rawBranch, derivedMap);
+      const byFact = new Map<string, SynthesisLiteral[]>();
+      for (const lit of literals) {
+        const factId = lit.pred.fact;
+        if (!factId) continue;
+        const list = byFact.get(factId) ?? [];
+        list.push(lit);
+        byFact.set(factId, list);
+      }
+
+      const candidateLists = new Map<string, unknown[]>();
+      let impossible = false;
+
+      for (const [factId, factLits] of byFact.entries()) {
+        if (factId.startsWith("derived.")) continue;
+        const domain = domains[factId] ?? [];
+        const rawWitnesses: unknown[] = [];
+        for (const lit of factLits) {
+          rawWitnesses.push(
+            ...buildLiteralWitnesses(
+              lit,
+              factId,
+              effectiveCatalog,
+              nowMs,
+              timezone,
+              domain,
+            ),
+          );
+        }
+        const uniqueCandidates = deduplicateValues(rawWitnesses);
+        const passing = uniqueCandidates.filter((val) =>
+          matchesAllLiteralsForFact(
+            factId,
+            val,
+            factLits,
+            effectiveCatalog,
+            nowMs,
+            timezone,
+          ),
+        );
+        if (passing.length === 0) {
+          impossible = true;
+          break;
+        }
+        candidateLists.set(factId, passing);
+      }
+      if (impossible) continue;
+
+      const flatBase: Record<string, unknown> = { ...baseline };
+      for (const [factId, candidates] of candidateLists.entries()) {
+        flatBase[factId] = candidates[0];
+      }
+
+      const candidatesToTry: Array<Record<string, unknown>> = [flatBase];
+      // Also generate single-fact variations for secondary witnesses when first run doesn't verify
+      for (const [factId, candidates] of candidateLists.entries()) {
+        for (let i = 1; i < Math.min(candidates.length, 4); i++) {
+          candidatesToTry.push({ ...flatBase, [factId]: candidates[i] });
+        }
+      }
+
+      for (const candidateFlat of candidatesToTry) {
+        const snapshot = splitFlatFactsToSnapshot(candidateFlat);
+        const result = evaluateFlow(
+          doc,
+          {
+            snapshot,
+            clock,
+            currentState: opts?.currentState,
+            event: opts?.event,
+            subflows: options?.subflows,
+          },
+          effectiveCatalog,
+        );
+        if (
+          (result.status === "completed" ||
+            result.status === "waiting_for_event") &&
+          verifyFn(result)
+        ) {
+          return { snapshot, result };
+        }
+      }
+    }
+
+    return null;
+  };
+
+  const scenarios: SynthesizedScenario[] = [];
+  const usedIds = new Set<string>();
+  const makeUniqueId = (base: string): string => {
+    if (!usedIds.has(base)) {
+      usedIds.add(base);
+      return base;
+    }
+    let counter = 2;
+    while (usedIds.has(`${base}-${counter}`)) counter++;
+    const next = `${base}-${counter}`;
+    usedIds.add(next);
+    return next;
+  };
+
+  for (const target of ruleTargets) {
+    const combinedCondition: ConditionNode = {
+      op: "all",
+      conditions: [
+        ...target.pathConditions,
+        ...target.priorConditions.map((c) => ({
+          op: "not" as const,
+          condition: c,
+        })),
+        target.targetCondition,
+      ],
+    };
+
+    const solved = trySolveAndVerify(
+      combinedCondition,
+      (res) =>
+        traceMatchesTargetRule(
+          res.trace,
+          target.subflowId,
+          target.stateId,
+          target.ruleId,
+        ),
+      { currentState: target.currentState, event: target.event },
+    );
+
+    if (!solved) continue;
+
+    const { matchedNodeIds, matchedRuleIds } = collectTraceMatchedIds(
+      solved.result.trace,
+    );
+    const id = makeUniqueId(
+      target.subflowId
+        ? `synthesized-${target.subflowId}-${target.stateId}-${target.ruleId}`
+        : `synthesized-${target.stateId}-${target.ruleId}`,
+    );
+    const title = `Hits rule ${target.ruleIndex + 1}: ${target.ruleLabel}`;
+    const description = target.subflowId
+      ? `Synthesized scenario reaching rule ${target.ruleIndex + 1} (${target.ruleLabel}) in subflow ${target.subflowId}/${target.stateId}.`
+      : `Synthesized scenario reaching rule ${target.ruleIndex + 1} (${target.ruleLabel}) in ${target.stateId}.`;
+
+    scenarios.push({
+      id,
+      title,
+      description,
+      targetStateId: target.stateId,
+      targetRuleId: target.ruleId,
+      targetRuleIndex: target.ruleIndex,
+      vector: {
+        id,
+        description: title,
+        snapshot: solved.snapshot,
+        clock,
+        ...(target.currentState ? { currentState: target.currentState } : {}),
+        ...(target.event ? { event: target.event } : {}),
+        expected: {
+          status:
+            solved.result.status === "waiting_for_event"
+              ? "waiting_for_event"
+              : "completed",
+          finalState: solved.result.finalState,
+          exitPort: solved.result.exitPort,
+          outcome: solved.result.outcome,
+          matchedNodeIds,
+          matchedRuleIds,
+        },
+      },
+    });
+  }
+
+  // Synthesize an unmatched fallback scenario when a default path is reachable
+  for (const fb of fallbackTargets) {
+    const fallbackCondition: ConditionNode = {
+      op: "all",
+      conditions: [
+        ...fb.pathConditions,
+        ...fb.allRuleConditions.map((c) => ({
+          op: "not" as const,
+          condition: c,
+        })),
+      ],
+    };
+    const solved = trySolveAndVerify(fallbackCondition, (res) => {
+      const checkTrace = (trace: ExecutionTrace, isRoot: boolean): boolean => {
+        const isTargetFlow = isRoot
+          ? fb.subflowId === undefined
+          : trace.flowId === fb.subflowId;
+        for (const step of trace.steps) {
+          if (isTargetFlow && step.stateId === fb.stateId) {
+            return (
+              !step.matchedRuleId &&
+              (!step.matchedRowIds || step.matchedRowIds.length === 0)
+            );
+          }
+          if (step.subflowTrace && checkTrace(step.subflowTrace, false)) {
+            return true;
+          }
+        }
+        return false;
+      };
+      return checkTrace(res.trace, true);
+    });
+
+    if (solved) {
+      const { matchedNodeIds, matchedRuleIds } = collectTraceMatchedIds(
+        solved.result.trace,
+      );
+      const id = makeUniqueId("synthesized-fallback");
+      const title = "Fallback: Default outcome (unmatched)";
+      scenarios.push({
+        id,
+        title,
+        description: `Synthesized fallback scenario exercising the unmatched default path in ${fb.subflowId ? `${fb.subflowId}/${fb.stateId}` : fb.stateId}.`,
+        targetStateId: fb.stateId,
+        vector: {
+          id,
+          description: title,
+          snapshot: solved.snapshot,
+          clock,
+          expected: {
+            status:
+              solved.result.status === "waiting_for_event"
+                ? "waiting_for_event"
+                : "completed",
+            finalState: solved.result.finalState,
+            exitPort: solved.result.exitPort,
+            outcome: solved.result.outcome,
+            matchedNodeIds,
+            matchedRuleIds,
+          },
+        },
+      });
+      break;
+    }
+  }
+
+  return scenarios;
 }

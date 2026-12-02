@@ -10,14 +10,202 @@ import {
 } from "./catalog";
 import { extractCompositeFactManifest, extractFactManifest } from "./manifest";
 import { resolveSubflowDocument } from "./subflow";
-import type {
-  ConditionNode,
-  DerivedExpr,
-  LogicDocument,
-  LogicStateNode,
-  ScalarPrimitive,
-  StaticDiagnostic,
+import {
+  type ConditionNode,
+  type DerivedExpr,
+  type FlowOutputDef,
+  type LogicDocument,
+  type LogicStateNode,
+  NOT_SET_SENTINEL,
+  type ScalarPrimitive,
+  type StaticDiagnostic,
 } from "./types";
+
+export interface DescribeOptions {
+  style?: "technical" | "plain";
+  outputDefs?: Readonly<Record<string, FlowOutputDef>>;
+  assignmentStyle?: "result";
+  targetLabel?: string;
+}
+
+export interface DescribedExprResult {
+  text: string;
+  exact: boolean;
+  expressionSummary: string;
+}
+
+export function formatExitPortLabel(
+  portId: string,
+  doc: Pick<LogicDocument, "interface"> | null | undefined,
+  advancedMode = false,
+): string {
+  if (advancedMode) return portId;
+  const ports = doc?.interface.exitPorts;
+  const description =
+    ports && !isForbiddenObjectKey(portId) && Object.hasOwn(ports, portId)
+      ? ports[portId]?.description?.trim()
+      : undefined;
+  if (description) return description;
+  if (portId === "resolved") return "Rule matched";
+  if (portId === "none") return "No rule applies";
+  return humanizeIdentifier(portId);
+}
+
+export function formatStateLabel(
+  stateId: string,
+  doc: Pick<LogicDocument, "logic" | "interface"> | null | undefined,
+  advancedMode = false,
+): string {
+  const state =
+    doc &&
+    !isForbiddenObjectKey(stateId) &&
+    Object.hasOwn(doc.logic.states, stateId)
+      ? doc.logic.states[stateId]
+      : undefined;
+  const authored = state?.label?.trim();
+  if (authored) return authored;
+  if (advancedMode) return stateId;
+  if (state?.kind === "terminal")
+    return formatExitPortLabel(state.exitPort, doc);
+  if (state?.kind === "branch" && stateId === "pick")
+    return "Choose a matching rule";
+  if (state?.kind === "compute" && stateId === "calculate")
+    return "Prepare default values";
+  return humanizeIdentifier(stateId);
+}
+
+export interface RuleAssignmentSummary {
+  outputKey: string;
+  outputLabel: string;
+  valueText: string;
+  rawCode?: string;
+  isDerived: boolean;
+  exact: boolean;
+}
+
+export interface SemanticDiffChange {
+  kind:
+    | "metadata"
+    | "interface"
+    | "state_added"
+    | "state_removed"
+    | "state_changed"
+    | "rule_added"
+    | "rule_removed"
+    | "rule_reordered"
+    | "rule_when_changed"
+    | "rule_then_changed";
+  stateId?: string;
+  ruleId?: string;
+  summary: string;
+  before?: string;
+  after?: string;
+}
+
+const WEEKDAY_NAMES = [
+  "Sunday",
+  "Monday",
+  "Tuesday",
+  "Wednesday",
+  "Thursday",
+  "Friday",
+  "Saturday",
+] as const;
+
+/**
+ * Format an integer as an English ordinal string (handling 11th/12th/13th exceptions).
+ */
+export function formatOrdinal(n: number): string {
+  if (!Number.isFinite(n)) return String(n);
+  const truncated = Math.trunc(n);
+  const abs = Math.abs(truncated);
+  const mod100 = abs % 100;
+  if (mod100 >= 11 && mod100 <= 13) return `${truncated}th`;
+  const mod10 = abs % 10;
+  if (mod10 === 1) return `${truncated}st`;
+  if (mod10 === 2) return `${truncated}nd`;
+  if (mod10 === 3) return `${truncated}rd`;
+  return `${truncated}th`;
+}
+
+function resolveFactDef(
+  factId: string | undefined,
+  catalog?: FactCatalog,
+): FactDef | undefined {
+  if (!factId || !catalog || isForbiddenObjectKey(factId)) return undefined;
+  return Object.hasOwn(catalog.facts, factId)
+    ? catalog.facts[factId]
+    : undefined;
+}
+
+function resolvePlainSubject(
+  factId: string | undefined,
+  catalog?: FactCatalog,
+): string {
+  if (!factId) return "Today";
+  const fact = resolveFactDef(factId, catalog);
+  const rawLabel = fact?.label?.trim();
+  if (rawLabel && rawLabel !== factId) return rawLabel;
+  return formatFactLabel(factId, catalog);
+}
+
+/**
+ * Resolve an output value into a human-friendly display label (with optional raw code),
+ * honoring `doc.interface.outputDefs` first, then `catalog.facts`, then clean primitive formatting.
+ */
+export function formatOutputValueDisplay(
+  outputKey: string,
+  rawValue: unknown,
+  doc?: Pick<LogicDocument, "interface">,
+  catalog?: FactCatalog,
+): { label: string; rawCode?: string } {
+  const factDef = resolveFactDef(outputKey, catalog);
+  if (isSensitiveFact(factDef)) {
+    return { label: "***" };
+  }
+
+  const outputDefs = doc?.interface?.outputDefs;
+  const outputDef =
+    outputDefs &&
+    !isForbiddenObjectKey(outputKey) &&
+    Object.hasOwn(outputDefs, outputKey)
+      ? outputDefs[outputKey]
+      : undefined;
+
+  const outputMatch = outputDef?.allowedValues?.find(
+    (item) => item.value === rawValue,
+  );
+  if (outputMatch) {
+    return { label: outputMatch.label, rawCode: String(rawValue) };
+  }
+
+  const factMatch = factDef?.allowedValues?.find(
+    (item) => item.value === rawValue,
+  );
+  if (factMatch) {
+    return { label: factMatch.label, rawCode: String(rawValue) };
+  }
+
+  if (rawValue === undefined) return { label: "Not set" };
+  if (rawValue === null) return { label: "None", rawCode: "null" };
+  if (typeof rawValue === "boolean") {
+    return { label: rawValue ? "Yes" : "No", rawCode: String(rawValue) };
+  }
+  if (typeof rawValue === "number") {
+    return { label: String(rawValue) };
+  }
+  if (typeof rawValue === "string") {
+    return { label: rawValue };
+  }
+  if (Array.isArray(rawValue)) {
+    return {
+      label: rawValue
+        .map((v) => formatOutputValueDisplay(outputKey, v, doc, catalog).label)
+        .join(", "),
+    };
+  }
+  return { label: canonicalizeJson(rawValue) };
+}
 
 function display(value: ScalarPrimitive, fact?: FactDef): string {
   if (isSensitiveFact(fact)) return "***";
@@ -25,17 +213,130 @@ function display(value: ScalarPrimitive, fact?: FactDef): string {
   return option?.label ?? JSON.stringify(value);
 }
 
-export function describeConditionNode(
+function displayPlain(value: ScalarPrimitive, fact?: FactDef): string {
+  if (isSensitiveFact(fact)) return "***";
+  if (value === NOT_SET_SENTINEL) return "Not set";
+  const option = fact?.allowedValues?.find((entry) => entry.value === value);
+  if (option?.label) return option.label;
+  if (typeof value === "boolean") return value ? "Yes" : "No";
+  if (value === null) return "None";
+  if (typeof value === "string") return value === "" ? "(empty)" : value;
+  return String(value);
+}
+
+function describeConditionNodePlain(
   node: ConditionNode,
   catalog?: FactCatalog,
+  options?: DescribeOptions,
 ): string {
   if (node.op === "all" || node.op === "anyGroup") {
     if (!node.conditions.length) return node.op === "all" ? "Always" : "Never";
     const joiner = node.op === "all" ? " and " : " or ";
-    return `(${node.conditions.map((child) => describeConditionNode(child, catalog)).join(joiner)})`;
+    const parts = node.conditions.map((child) =>
+      describeConditionNodePlain(child, catalog, options),
+    );
+    return parts.length === 1
+      ? (parts[0] ?? "Always")
+      : `(${parts.join(joiner)})`;
+  }
+  if (node.op === "not") {
+    return `Not (${describeConditionNodePlain(node.condition, catalog, options)})`;
+  }
+  const fact = resolveFactDef(node.fact, catalog);
+  const subject = resolvePlainSubject(node.fact, catalog);
+  switch (node.op) {
+    case "any":
+      return "Always";
+    case "isSet":
+    case "isValid":
+      return `${subject} is set`;
+    case "isNotSet":
+      return `${subject} is not set`;
+    case "truthy":
+      return fact?.valueType === "boolean"
+        ? `${subject} is Yes`
+        : `${subject} is provided`;
+    case "falsy":
+      return fact?.valueType === "boolean"
+        ? `${subject} is No`
+        : `${subject} is not set`;
+    case "isEmpty":
+      return `${subject} is empty`;
+    case "isNotEmpty":
+      return `${subject} is not empty`;
+    case "between":
+      return `${subject} is ${node.minInclusive === false ? "greater than" : "at least"} ${displayPlain(node.min, fact)} and ${node.maxInclusive === false ? "less than" : "at most"} ${displayPlain(node.max, fact)}`;
+    case "relativeOffset": {
+      const unit = node.unit === "calendarDays" ? "calendar days" : node.unit;
+      const boundary = (offset: number) =>
+        offset === 0
+          ? `at ${subject}`
+          : `${Math.abs(offset)} ${unit} ${offset < 0 ? "before" : "after"} ${subject}`;
+      const lower = node.min === null ? "" : `from ${boundary(node.min)}`;
+      const upper = node.max === null ? "" : `through ${boundary(node.max)}`;
+      const zone = node.timezone ?? catalog?.defaultTimezone;
+      return `Current time is ${[lower, upper].filter(Boolean).join(" ") || `within any offset of ${subject}`}${zone ? ` (${zone})` : ""}`;
+    }
+    case "onCalendarDate":
+    case "beforeDate":
+    case "afterDate": {
+      const operators = {
+        onCalendarDate: "on",
+        beforeDate: "before",
+        afterDate: "after",
+      };
+      return `${subject} is ${operators[node.op]} ${displayPlain(node.date, fact)}${node.timezone ? ` (${node.timezone})` : ""}`;
+    }
+    case "dateBetween":
+      return `${subject} is between ${displayPlain(node.minDate, fact)} and ${displayPlain(node.maxDate, fact)} (inclusive)${node.timezone ? ` in ${node.timezone}` : ""}`;
+    default: {
+      const operators = {
+        eq: "is",
+        neq: "is not",
+        in: "is one of:",
+        notIn: "is none of:",
+        gt: "is greater than",
+        gte: "is at least",
+        lt: "is less than",
+        lte: "is at most",
+        contains: "contains",
+        notContains: "does not contain",
+        containsAny: "contains any of",
+        containsAll: "contains all of",
+        startsWith: "starts with",
+        endsWith: "ends with",
+        regex: "matches pattern",
+      };
+      const value =
+        typeof node.value === "object" && node.value !== null
+          ? node.value.map((item) => displayPlain(item, fact)).join(", ")
+          : displayPlain(node.value, fact);
+      const missing =
+        "missingPolicy" in node && node.missingPolicy === "includeMissing"
+          ? " or is missing"
+          : "";
+      const ignoreCase =
+        "ignoreCase" in node && node.ignoreCase ? " (case-insensitive)" : "";
+      return `${subject} ${operators[node.op]} ${value}${ignoreCase}${missing}`;
+    }
+  }
+}
+
+export function describeConditionNode(
+  node: ConditionNode,
+  catalog?: FactCatalog,
+  options?: DescribeOptions,
+): string {
+  if (options?.style === "plain") {
+    return describeConditionNodePlain(node, catalog, options);
+  }
+  if (node.op === "all" || node.op === "anyGroup") {
+    if (!node.conditions.length) return node.op === "all" ? "Always" : "Never";
+    const joiner = node.op === "all" ? " and " : " or ";
+    return `(${node.conditions.map((child) => describeConditionNode(child, catalog, options)).join(joiner)})`;
   }
   if (node.op === "not")
-    return `Not (${describeConditionNode(node.condition, catalog)})`;
+    return `Not (${describeConditionNode(node.condition, catalog, options)})`;
   const fact = node.fact ? catalog?.facts[node.fact] : undefined;
   const subject = fact?.label ?? node.fact ?? "Today";
   switch (node.op) {
@@ -1044,4 +1345,1116 @@ export function summarizeFlowContract(
     subflows,
     new Set([doc.id]),
   );
+}
+
+// ============================================================================
+// Derived Expression Prose, Rule Action Isolation & Semantic Flow Diff
+// ============================================================================
+
+function exprNestingDepth(expr: DerivedExpr): number {
+  switch (expr.kind) {
+    case "const":
+    case "fact":
+    case "weightedSum":
+    case "mapValue":
+    case "dateDiff":
+    case "nextWeekday":
+    case "dateBoundary":
+      return 1;
+    case "clamp":
+      return 1 + exprNestingDepth(expr.expr);
+    case "dateAdd":
+      return 1 + exprNestingDepth(expr.days);
+    case "sum":
+    case "coalesce": {
+      let maxChild = 0;
+      for (const child of expr.inputs) {
+        const d = exprNestingDepth(child);
+        if (d > maxChild) maxChild = d;
+      }
+      return 1 + maxChild;
+    }
+  }
+}
+
+function formatExprFormula(expr: DerivedExpr): string {
+  switch (expr.kind) {
+    case "const":
+      return JSON.stringify(expr.value);
+    case "fact":
+      return expr.fact;
+    case "weightedSum":
+      return `weightedSum(${expr.terms.map((t) => `${t.weight}*${t.fact}`).join(", ")})`;
+    case "sum":
+      return `sum(${expr.inputs.map((i) => formatExprFormula(i)).join(", ")})`;
+    case "coalesce":
+      return `coalesce(${expr.inputs.map((i) => formatExprFormula(i)).join(", ")})`;
+    case "clamp":
+      return `clamp(${formatExprFormula(expr.expr)}, ${expr.min}, ${expr.max})`;
+    case "mapValue": {
+      const entries = Object.entries(expr.mapping)
+        .map(([k, v]) => `${k}:${JSON.stringify(v)}`)
+        .join(", ");
+      const fb =
+        expr.fallback !== undefined
+          ? `, fallback=${JSON.stringify(expr.fallback)}`
+          : "";
+      return `mapValue(${expr.fact}, {${entries}}${fb})`;
+    }
+    case "dateAdd": {
+      const sign = expr.direction === -1 ? "-" : "";
+      const eod = expr.endOfDay ? ", endOfDay" : "";
+      return `dateAdd(${expr.fact}, ${sign}${formatExprFormula(expr.days)}${eod})`;
+    }
+    case "nextWeekday": {
+      const occ = expr.occurrence ?? 1;
+      const excl = expr.inclusive === false ? ", exclusive" : "";
+      const eod = expr.endOfDay ? ", endOfDay" : "";
+      return `nextWeekday(${expr.fact}, weekday=${expr.weekday}, occ=${occ}${excl}${eod})`;
+    }
+    case "dateBoundary":
+      return `dateBoundary(${expr.fact}, ${expr.unit}, ${expr.boundary})`;
+    case "dateDiff":
+      return `dateDiff(${expr.fact}, ${expr.unit})`;
+  }
+}
+
+type LinearDayTerm =
+  | { kind: "const"; value: number }
+  | { kind: "fact"; fact: string; weight: number };
+
+function extractLinearDayTerms(
+  node: DerivedExpr,
+  multiplier: number,
+  depth = 0,
+): { ok: true; terms: LinearDayTerm[] } | { ok: false } {
+  if (depth > 4) return { ok: false };
+  switch (node.kind) {
+    case "const":
+      if (typeof node.value === "number" && Number.isFinite(node.value)) {
+        return {
+          ok: true,
+          terms: [{ kind: "const", value: node.value * multiplier }],
+        };
+      }
+      return { ok: false };
+    case "fact":
+      return {
+        ok: true,
+        terms: [{ kind: "fact", fact: node.fact, weight: multiplier }],
+      };
+    case "weightedSum":
+      return {
+        ok: true,
+        terms: node.terms.map((t) => ({
+          kind: "fact" as const,
+          fact: t.fact,
+          weight: t.weight * multiplier,
+        })),
+      };
+    case "sum": {
+      const combined: LinearDayTerm[] = [];
+      for (const child of node.inputs) {
+        const res = extractLinearDayTerms(child, multiplier, depth + 1);
+        if (!res.ok) return { ok: false };
+        combined.push(...res.terms);
+      }
+      return { ok: true, terms: combined };
+    }
+    default:
+      return { ok: false };
+  }
+}
+
+/**
+ * Convert any `DerivedExpr` AST node (across all 11 expression kinds) into
+ * human-readable plain language plus a lossless formula summary.
+ */
+export function describeDerivedExpr(
+  expr: DerivedExpr,
+  catalog?: FactCatalog,
+  options?: DescribeOptions,
+): DescribedExprResult {
+  const expressionSummary = formatExprFormula(expr);
+
+  switch (expr.kind) {
+    case "const": {
+      const text =
+        expr.value === null
+          ? "None"
+          : typeof expr.value === "boolean"
+            ? expr.value
+              ? "Yes"
+              : "No"
+            : String(expr.value);
+      return { text, exact: true, expressionSummary };
+    }
+    case "fact": {
+      return {
+        text: resolvePlainSubject(expr.fact, catalog),
+        exact: true,
+        expressionSummary,
+      };
+    }
+    case "dateAdd": {
+      const anchorLabel = resolvePlainSubject(expr.fact, catalog);
+      const dir = expr.direction ?? 1;
+      const endOfDaySuffix = expr.endOfDay ? " (end of day)" : "";
+      const linear = extractLinearDayTerms(expr.days, dir);
+
+      if (linear.ok) {
+        const factTerms = linear.terms.filter(
+          (t): t is Extract<LinearDayTerm, { kind: "fact" }> =>
+            t.kind === "fact" && t.weight !== 0,
+        );
+        const constSum = linear.terms
+          .filter(
+            (t): t is Extract<LinearDayTerm, { kind: "const" }> =>
+              t.kind === "const",
+          )
+          .reduce((acc, t) => acc + t.value, 0);
+
+        const parts: string[] = [];
+        for (const term of factTerms) {
+          const fLabel = resolvePlainSubject(term.fact, catalog);
+          const offsetLabel = /\bdays?\b/i.test(fLabel)
+            ? fLabel
+            : `${fLabel} days`;
+          const sign = term.weight > 0 ? "+" : "-";
+          const absWeight = Math.abs(term.weight);
+          parts.push(
+            absWeight === 1
+              ? `${sign} ${offsetLabel}`
+              : `${sign} ${absWeight} × ${offsetLabel}`,
+          );
+        }
+        if (constSum !== 0) {
+          const sign = constSum > 0 ? "+" : "-";
+          const absDays = Math.abs(constSum);
+          parts.push(`${sign} ${absDays} ${absDays === 1 ? "day" : "days"}`);
+        }
+
+        const deltaText = parts.length > 0 ? ` ${parts.join(" ")}` : "";
+        return {
+          text: `${anchorLabel}${deltaText}${endOfDaySuffix}`,
+          exact: true,
+          expressionSummary,
+        };
+      }
+
+      const innerDesc = describeDerivedExpr(expr.days, catalog, options);
+      const signText = dir === -1 ? "-" : "+";
+      return {
+        text: `${anchorLabel} ${signText} (${innerDesc.text}) days${endOfDaySuffix}`,
+        exact: false,
+        expressionSummary,
+      };
+    }
+    case "nextWeekday": {
+      const occ = expr.occurrence ?? 1;
+      const dayName = WEEKDAY_NAMES[expr.weekday] ?? "weekday";
+      const prep = expr.inclusive === false ? "after" : "on or after";
+      const endOfDaySuffix = expr.endOfDay ? " (end of day)" : "";
+      const anchorLabel = resolvePlainSubject(expr.fact, catalog);
+      return {
+        text: `${formatOrdinal(occ)} ${dayName} ${prep} ${anchorLabel}${endOfDaySuffix}`,
+        exact: true,
+        expressionSummary,
+      };
+    }
+    case "dateBoundary": {
+      const anchorLabel = resolvePlainSubject(expr.fact, catalog);
+      const edge = expr.boundary === "start" ? "Start" : "End";
+      return {
+        text: `${edge} of ${expr.unit} of ${anchorLabel}`,
+        exact: true,
+        expressionSummary,
+      };
+    }
+    case "dateDiff": {
+      const anchorLabel = resolvePlainSubject(expr.fact, catalog);
+      const unitText =
+        expr.unit === "calendarDays"
+          ? "Calendar days"
+          : expr.unit === "days"
+            ? "Days"
+            : "Hours";
+      return {
+        text: `${unitText} since ${anchorLabel}`,
+        exact: true,
+        expressionSummary,
+      };
+    }
+    case "coalesce": {
+      const childResults = expr.inputs.map((item) =>
+        describeDerivedExpr(item, catalog, options),
+      );
+      const text =
+        childResults.length > 0
+          ? `First available of: ${childResults.map((c) => c.text).join(", ")}`
+          : "None";
+      const exact =
+        childResults.every((c) => c.exact) && exprNestingDepth(expr) <= 2;
+      return { text, exact, expressionSummary };
+    }
+    case "sum": {
+      const childResults = expr.inputs.map((item) =>
+        describeDerivedExpr(item, catalog, options),
+      );
+      const text =
+        childResults.length > 0
+          ? childResults.map((c) => c.text).join(" + ")
+          : "0";
+      const exact =
+        childResults.every((c) => c.exact) && exprNestingDepth(expr) <= 2;
+      return { text, exact, expressionSummary };
+    }
+    case "weightedSum": {
+      if (expr.terms.length === 0) {
+        return { text: "0", exact: true, expressionSummary };
+      }
+      const formattedTerms: string[] = [];
+      for (const [idx, term] of expr.terms.entries()) {
+        const fLabel = resolvePlainSubject(term.fact, catalog);
+        const absW = Math.abs(term.weight);
+        const coeff = absW === 1 ? "" : `${absW} × `;
+        if (idx === 0) {
+          formattedTerms.push(`${term.weight < 0 ? "-" : ""}${coeff}${fLabel}`);
+        } else {
+          formattedTerms.push(
+            `${term.weight >= 0 ? "+" : "-"} ${coeff}${fLabel}`,
+          );
+        }
+      }
+      return {
+        text: formattedTerms.join(" "),
+        exact: true,
+        expressionSummary,
+      };
+    }
+    case "clamp": {
+      const inner = describeDerivedExpr(expr.expr, catalog, options);
+      return {
+        text: `Clamp ${inner.text} between ${expr.min} and ${expr.max}`,
+        exact: inner.exact && exprNestingDepth(expr) <= 2,
+        expressionSummary,
+      };
+    }
+    case "mapValue": {
+      const subject = resolvePlainSubject(expr.fact, catalog);
+      const entries = Object.entries(expr.mapping);
+      if (entries.length <= 4) {
+        const pairs = entries
+          .map(([k, v]) => `${k} -> ${v === null ? "None" : String(v)}`)
+          .join("; ");
+        const fb =
+          expr.fallback !== undefined
+            ? `; otherwise ${expr.fallback === null ? "None" : String(expr.fallback)}`
+            : "";
+        return {
+          text: `Map ${subject}: ${pairs}${fb}`,
+          exact: true,
+          expressionSummary,
+        };
+      }
+      return {
+        text: `Map ${subject} (${entries.length} mappings${expr.fallback !== undefined ? `, default ${String(expr.fallback)}` : ""})`,
+        exact: false,
+        expressionSummary,
+      };
+    }
+  }
+}
+
+/**
+ * Summarize ONLY the passed rule/row/transition's own `output` and `outputExpressions`
+ * (never reading target terminal outputs or sibling rules).
+ */
+export function describeRuleAssignments(
+  target: {
+    output?: Readonly<Record<string, unknown>>;
+    outputExpressions?: Readonly<Record<string, DerivedExpr>>;
+  },
+  doc?: Pick<LogicDocument, "interface">,
+  catalog?: FactCatalog,
+  options?: DescribeOptions,
+): RuleAssignmentSummary[] {
+  const effectiveOutputDefs: Record<string, FlowOutputDef> = {
+    ...(doc?.interface?.outputDefs ?? {}),
+    ...(options?.outputDefs ?? {}),
+  };
+  const mergedDoc: Pick<LogicDocument, "interface"> = {
+    interface: {
+      inputs: doc?.interface?.inputs ?? [],
+      exitPorts: doc?.interface?.exitPorts ?? {},
+      outputDefs: effectiveOutputDefs,
+    },
+  };
+
+  const keys: string[] = [];
+  const seen = new Set<string>();
+  for (const k of Object.keys(target.output ?? {})) {
+    if (!isForbiddenObjectKey(k) && !seen.has(k)) {
+      seen.add(k);
+      keys.push(k);
+    }
+  }
+  for (const k of Object.keys(target.outputExpressions ?? {})) {
+    if (!isForbiddenObjectKey(k) && !seen.has(k)) {
+      seen.add(k);
+      keys.push(k);
+    }
+  }
+
+  const summaries: RuleAssignmentSummary[] = [];
+  for (const key of keys) {
+    const outputDef = Object.hasOwn(effectiveOutputDefs, key)
+      ? effectiveOutputDefs[key]
+      : undefined;
+    const outputLabel =
+      outputDef?.label?.trim() || formatFactLabel(key, catalog);
+
+    const hasExpr = Boolean(
+      target.outputExpressions && Object.hasOwn(target.outputExpressions, key),
+    );
+    if (hasExpr) {
+      const expr = target.outputExpressions?.[key];
+      if (!expr) continue;
+      const described = describeDerivedExpr(expr, catalog, options);
+      summaries.push({
+        outputKey: key,
+        outputLabel,
+        valueText: described.text,
+        isDerived: true,
+        exact: described.exact,
+      });
+    } else {
+      const rawValue = target.output?.[key];
+      const formatted = formatOutputValueDisplay(
+        key,
+        rawValue,
+        mergedDoc,
+        catalog,
+      );
+      summaries.push({
+        outputKey: key,
+        outputLabel,
+        valueText: formatted.label,
+        ...(formatted.rawCode !== undefined
+          ? { rawCode: formatted.rawCode }
+          : {}),
+        isDerived: false,
+        exact: true,
+      });
+    }
+  }
+  return summaries;
+}
+
+/**
+ * Build a complete plain-language "Then ..." sentence for a single rule/row/transition,
+ * strictly isolated to its own `output`, `outputExpressions`, and `target` label.
+ */
+export function describeRuleThenSentence(
+  target: {
+    target?: string;
+    output?: Readonly<Record<string, unknown>>;
+    outputExpressions?: Readonly<Record<string, DerivedExpr>>;
+  },
+  doc?: Pick<LogicDocument, "interface" | "logic">,
+  catalog?: FactCatalog,
+  options?: DescribeOptions,
+): string {
+  const assignments = describeRuleAssignments(target, doc, catalog, options);
+  const targetState =
+    target.target &&
+    doc?.logic?.states &&
+    !isForbiddenObjectKey(target.target) &&
+    Object.hasOwn(doc.logic.states, target.target)
+      ? doc.logic.states[target.target]
+      : undefined;
+  const destLabel = target.target
+    ? options?.targetLabel ||
+      (options?.style === "plain"
+        ? formatStateLabel(target.target, doc)
+        : targetState?.label?.trim() || humanizeIdentifier(target.target))
+    : undefined;
+
+  if (assignments.length > 0) {
+    if (options?.assignmentStyle === "result") {
+      const results = assignments
+        .map((a) => `${a.outputLabel}: ${a.valueText}`)
+        .join(", ");
+      return destLabel ? `${results}. Next step: ${destLabel}` : results;
+    }
+    const setPhrase = `Set ${assignments.map((a) => `${a.outputLabel} to ${a.valueText}`).join(", ")}`;
+    return destLabel ? `${setPhrase}, then go to ${destLabel}` : setPhrase;
+  }
+  if (destLabel) {
+    return `Go to ${destLabel}`;
+  }
+  return "No output changes";
+}
+
+function formatMetaValue(val: unknown): string {
+  if (val === undefined) return "Not set";
+  if (typeof val === "string") return val;
+  return canonicalizeJson(val);
+}
+
+function decisionRowToConditionNode(
+  cells: Readonly<Record<string, ConditionNode>>,
+): ConditionNode {
+  const entries = Object.entries(cells);
+  if (entries.length === 0) return { op: "any" };
+  if (entries.length === 1) {
+    const first = entries[0]?.[1];
+    return first ?? { op: "any" };
+  }
+  return {
+    op: "all",
+    conditions: entries.map(([, cond]) => cond),
+  };
+}
+
+function describeStateActionSummary(
+  state: LogicStateNode,
+  doc: LogicDocument,
+  catalog?: FactCatalog,
+): string {
+  switch (state.kind) {
+    case "compute":
+      return state.assignments
+        .map(
+          (a) =>
+            `${formatFactLabel(a.key, catalog)} = ${describeDerivedExpr(a.expr, catalog, { style: "plain" }).text}`,
+        )
+        .join("; ");
+    case "subflow":
+      return `Run ${state.flowRef.flowId}${state.flowRef.version ? `@${state.flowRef.version}` : ""}; routes: ${Object.entries(
+        state.outputRoutes,
+      )
+        .map(([port, tgt]) => `${port} -> ${tgt}`)
+        .join(", ")}`;
+    case "terminal":
+      return `Exit ${state.exitPort}: ${describeRuleThenSentence(
+        {
+          output: state.output,
+          outputExpressions: state.outputExpressions,
+        },
+        doc,
+        catalog,
+        { style: "plain" },
+      )}`;
+    default:
+      return describeRuleThenSentence(
+        {
+          target: "defaultTarget" in state ? state.defaultTarget : undefined,
+          output: "defaultOutput" in state ? state.defaultOutput : undefined,
+          outputExpressions:
+            "defaultOutputExpressions" in state
+              ? state.defaultOutputExpressions
+              : undefined,
+        },
+        doc,
+        catalog,
+        { style: "plain" },
+      );
+  }
+}
+
+interface NormalizedRuleItem {
+  id: string;
+  label?: string;
+  enabled: boolean;
+  priority?: number;
+  whenText: string;
+  whenCanonical: string;
+  thenText: string;
+  thenCanonical: string;
+  metaCanonical: string;
+}
+
+function normalizeStateRules(
+  state: LogicStateNode,
+  doc: LogicDocument,
+  catalog?: FactCatalog,
+): NormalizedRuleItem[] {
+  switch (state.kind) {
+    case "branch":
+      return state.rules.map((rule) => {
+        const whenText = `${rule.enabled === false ? "[Disabled] " : ""}${describeConditionNode(rule.when, catalog, { style: "plain" })}`;
+        const thenText = describeRuleThenSentence(rule, doc, catalog, {
+          style: "plain",
+        });
+        return {
+          id: rule.id,
+          label: rule.label,
+          enabled: rule.enabled !== false,
+          whenText,
+          whenCanonical: canonicalizeJson({
+            enabled: rule.enabled !== false,
+            when: rule.when,
+          }),
+          thenText,
+          thenCanonical: canonicalizeJson({
+            target: rule.target,
+            output: rule.output ?? null,
+            outputExpressions: rule.outputExpressions ?? null,
+            effects: rule.effects ?? null,
+          }),
+          metaCanonical: canonicalizeJson({
+            label: rule.label ?? null,
+            meta: rule.meta ?? null,
+          }),
+        };
+      });
+    case "decisionTable":
+      return state.rows.map((row) => {
+        const whenNode = decisionRowToConditionNode(row.cells);
+        const whenText = `${row.enabled === false ? "[Disabled] " : ""}${describeConditionNode(whenNode, catalog, { style: "plain" })}`;
+        const thenText = describeRuleThenSentence(row, doc, catalog, {
+          style: "plain",
+        });
+        return {
+          id: row.id,
+          label: row.label,
+          enabled: row.enabled !== false,
+          priority: row.priority,
+          whenText,
+          whenCanonical: canonicalizeJson({
+            enabled: row.enabled !== false,
+            cells: row.cells,
+          }),
+          thenText,
+          thenCanonical: canonicalizeJson({
+            target: row.target ?? null,
+            output: row.output ?? null,
+            outputExpressions: row.outputExpressions ?? null,
+            effects: row.effects ?? null,
+          }),
+          metaCanonical: canonicalizeJson({
+            label: row.label ?? null,
+            meta: row.meta ?? null,
+          }),
+        };
+      });
+    case "step":
+      return state.transitions.map((tr) => {
+        const condText = tr.when
+          ? ` if ${describeConditionNode(tr.when, catalog, { style: "plain" })}`
+          : "";
+        const whenText = `On event "${tr.event}"${condText}`;
+        const thenText = describeRuleThenSentence(tr, doc, catalog, {
+          style: "plain",
+        });
+        return {
+          id: tr.id,
+          label: tr.label,
+          enabled: true,
+          whenText,
+          whenCanonical: canonicalizeJson({
+            event: tr.event,
+            when: tr.when ?? null,
+          }),
+          thenText,
+          thenCanonical: canonicalizeJson({
+            target: tr.target,
+            output: tr.output ?? null,
+            outputExpressions: tr.outputExpressions ?? null,
+            effects: tr.effects ?? null,
+          }),
+          metaCanonical: canonicalizeJson({
+            label: tr.label ?? null,
+            meta: tr.meta ?? null,
+          }),
+        };
+      });
+    default:
+      return [];
+  }
+}
+
+/**
+ * Compute a domain-agnostic semantic diff between two `LogicDocument` versions,
+ * describing metadata, interface, state, rule order, condition (`when`), and
+ * outcome (`then`) changes in plain human language.
+ */
+export function computeSemanticFlowDiff(
+  prevDoc: LogicDocument,
+  nextDoc: LogicDocument,
+  catalog?: FactCatalog,
+): SemanticDiffChange[] {
+  const changes: SemanticDiffChange[] = [];
+
+  // 1. Document-level metadata
+  const docPropKeys: Array<
+    keyof Pick<
+      LogicDocument,
+      "name" | "description" | "version" | "timezone" | "factCatalogVersion"
+    >
+  > = ["name", "description", "version", "timezone", "factCatalogVersion"];
+  for (const prop of docPropKeys) {
+    if (canonicalizeJson(prevDoc[prop]) !== canonicalizeJson(nextDoc[prop])) {
+      changes.push({
+        kind: "metadata",
+        summary: `Flow ${prop} updated`,
+        before: formatMetaValue(prevDoc[prop]),
+        after: formatMetaValue(nextDoc[prop]),
+      });
+    }
+  }
+
+  const prevMeta = prevDoc.meta ?? {};
+  const nextMeta = nextDoc.meta ?? {};
+  const metaKeys = new Set([
+    ...Object.keys(prevMeta),
+    ...Object.keys(nextMeta),
+  ]);
+  for (const key of [...metaKeys].sort()) {
+    if (isForbiddenObjectKey(key)) continue;
+    const pVal = Object.hasOwn(prevMeta, key) ? prevMeta[key] : undefined;
+    const nVal = Object.hasOwn(nextMeta, key) ? nextMeta[key] : undefined;
+    if (canonicalizeJson(pVal) !== canonicalizeJson(nVal)) {
+      changes.push({
+        kind: "metadata",
+        summary: `Flow metadata "${key}" updated`,
+        before: formatMetaValue(pVal),
+        after: formatMetaValue(nVal),
+      });
+    }
+  }
+
+  // 2. Interface inputs, exitPorts, outputDefs
+  const prevInputs = new Set(prevDoc.interface.inputs);
+  const nextInputs = new Set(nextDoc.interface.inputs);
+  const addedInputs = [...nextInputs].filter((i) => !prevInputs.has(i)).sort();
+  const removedInputs = [...prevInputs]
+    .filter((i) => !nextInputs.has(i))
+    .sort();
+  if (addedInputs.length > 0 || removedInputs.length > 0) {
+    changes.push({
+      kind: "interface",
+      summary: "Flow interface inputs updated",
+      ...(removedInputs.length > 0
+        ? {
+            before: `Removed: ${removedInputs.map((id) => formatFactLabel(id, catalog)).join(", ")}`,
+          }
+        : {}),
+      ...(addedInputs.length > 0
+        ? {
+            after: `Added: ${addedInputs.map((id) => formatFactLabel(id, catalog)).join(", ")}`,
+          }
+        : {}),
+    });
+  }
+
+  const prevPorts = prevDoc.interface.exitPorts;
+  const nextPorts = nextDoc.interface.exitPorts;
+  const allPortKeys = new Set([
+    ...Object.keys(prevPorts),
+    ...Object.keys(nextPorts),
+  ]);
+  for (const portKey of [...allPortKeys].sort()) {
+    if (isForbiddenObjectKey(portKey)) continue;
+    const pPort = Object.hasOwn(prevPorts, portKey)
+      ? prevPorts[portKey]
+      : undefined;
+    const nPort = Object.hasOwn(nextPorts, portKey)
+      ? nextPorts[portKey]
+      : undefined;
+    if (canonicalizeJson(pPort) !== canonicalizeJson(nPort)) {
+      changes.push({
+        kind: "interface",
+        summary: !pPort
+          ? `Exit port "${portKey}" added`
+          : !nPort
+            ? `Exit port "${portKey}" removed`
+            : `Exit port "${portKey}" updated`,
+        ...(pPort ? { before: canonicalizeJson(pPort) } : {}),
+        ...(nPort ? { after: canonicalizeJson(nPort) } : {}),
+      });
+    }
+  }
+
+  const prevOutputDefs = prevDoc.interface.outputDefs ?? {};
+  const nextOutputDefs = nextDoc.interface.outputDefs ?? {};
+  const allOutputDefKeys = new Set([
+    ...Object.keys(prevOutputDefs),
+    ...Object.keys(nextOutputDefs),
+  ]);
+  for (const key of [...allOutputDefKeys].sort()) {
+    if (isForbiddenObjectKey(key)) continue;
+    const pDef = Object.hasOwn(prevOutputDefs, key)
+      ? prevOutputDefs[key]
+      : undefined;
+    const nDef = Object.hasOwn(nextOutputDefs, key)
+      ? nextOutputDefs[key]
+      : undefined;
+    if (canonicalizeJson(pDef) !== canonicalizeJson(nDef)) {
+      changes.push({
+        kind: "interface",
+        summary: !pDef
+          ? `Output definition "${key}" added`
+          : !nDef
+            ? `Output definition "${key}" removed`
+            : `Output definition "${key}" updated`,
+        ...(pDef ? { before: canonicalizeJson(pDef) } : {}),
+        ...(nDef ? { after: canonicalizeJson(nDef) } : {}),
+      });
+    }
+  }
+
+  // 3. Initial state & states
+  if (prevDoc.logic.initialState !== nextDoc.logic.initialState) {
+    changes.push({
+      kind: "state_changed",
+      stateId: nextDoc.logic.initialState,
+      summary: "Initial entry state changed",
+      before: prevDoc.logic.initialState,
+      after: nextDoc.logic.initialState,
+    });
+  }
+
+  const prevStates = prevDoc.logic.states;
+  const nextStates = nextDoc.logic.states;
+  const prevStateIds = Object.keys(prevStates).filter(
+    (id) => !isForbiddenObjectKey(id),
+  );
+  const nextStateIds = Object.keys(nextStates).filter(
+    (id) => !isForbiddenObjectKey(id),
+  );
+  const prevStateSet = new Set(prevStateIds);
+  const nextStateSet = new Set(nextStateIds);
+
+  for (const id of prevStateIds) {
+    if (!nextStateSet.has(id)) {
+      const state = prevStates[id];
+      changes.push({
+        kind: "state_removed",
+        stateId: id,
+        summary: `Removed ${state?.kind ?? "state"} step "${state?.label ?? id}"`,
+        ...(state
+          ? { before: describeStateActionSummary(state, prevDoc, catalog) }
+          : {}),
+      });
+    }
+  }
+
+  for (const id of nextStateIds) {
+    if (!prevStateSet.has(id)) {
+      const state = nextStates[id];
+      changes.push({
+        kind: "state_added",
+        stateId: id,
+        summary: `Added ${state?.kind ?? "state"} step "${state?.label ?? id}"`,
+        ...(state
+          ? { after: describeStateActionSummary(state, nextDoc, catalog) }
+          : {}),
+      });
+    }
+  }
+
+  for (const stateId of nextStateIds) {
+    if (!prevStateSet.has(stateId)) continue;
+    const prevState = prevStates[stateId];
+    const nextState = nextStates[stateId];
+    if (!prevState || !nextState) continue;
+
+    const stateLabel =
+      nextState.label?.trim() ||
+      prevState.label?.trim() ||
+      humanizeIdentifier(stateId);
+
+    if (prevState.kind !== nextState.kind) {
+      changes.push({
+        kind: "state_changed",
+        stateId,
+        summary: `Step "${stateLabel}" changed kind`,
+        before: prevState.kind,
+        after: nextState.kind,
+      });
+      continue;
+    }
+
+    if (
+      canonicalizeJson({
+        label: prevState.label ?? null,
+        description: prevState.description ?? null,
+        meta: prevState.meta ?? null,
+      }) !==
+      canonicalizeJson({
+        label: nextState.label ?? null,
+        description: nextState.description ?? null,
+        meta: nextState.meta ?? null,
+      })
+    ) {
+      changes.push({
+        kind: "metadata",
+        stateId,
+        summary: `Step "${stateLabel}" label or metadata updated`,
+        before: prevState.label ?? stateId,
+        after: nextState.label ?? stateId,
+      });
+    }
+
+    if (prevState.kind === "compute" && nextState.kind === "compute") {
+      const prevMap = new Map(prevState.assignments.map((a) => [a.id, a]));
+      const nextMap = new Map(nextState.assignments.map((a) => [a.id, a]));
+      for (const a of prevState.assignments) {
+        if (!nextMap.has(a.id)) {
+          changes.push({
+            kind: "state_changed",
+            stateId,
+            summary: `Removed calculation "${formatFactLabel(a.key, catalog)}" in "${stateLabel}"`,
+            before: describeDerivedExpr(a.expr, catalog, { style: "plain" })
+              .text,
+          });
+        }
+      }
+      for (const a of nextState.assignments) {
+        const prevA = prevMap.get(a.id);
+        if (!prevA) {
+          changes.push({
+            kind: "state_changed",
+            stateId,
+            summary: `Added calculation "${formatFactLabel(a.key, catalog)}" in "${stateLabel}"`,
+            after: describeDerivedExpr(a.expr, catalog, { style: "plain" })
+              .text,
+          });
+        } else if (
+          canonicalizeJson({ key: prevA.key, expr: prevA.expr }) !==
+          canonicalizeJson({ key: a.key, expr: a.expr })
+        ) {
+          changes.push({
+            kind: "state_changed",
+            stateId,
+            summary: `Updated calculation "${formatFactLabel(a.key, catalog)}" in "${stateLabel}"`,
+            before: describeDerivedExpr(prevA.expr, catalog, { style: "plain" })
+              .text,
+            after: describeDerivedExpr(a.expr, catalog, { style: "plain" })
+              .text,
+          });
+        }
+      }
+      if (prevState.next !== nextState.next) {
+        changes.push({
+          kind: "state_changed",
+          stateId,
+          summary: `Updated next step from "${stateLabel}"`,
+          before: prevState.next,
+          after: nextState.next,
+        });
+      }
+      continue;
+    }
+
+    if (prevState.kind === "subflow" && nextState.kind === "subflow") {
+      if (
+        canonicalizeJson({
+          flowRef: prevState.flowRef,
+          inputMap: prevState.inputMap ?? null,
+          isolateInputs: prevState.isolateInputs ?? false,
+          outputRoutes: prevState.outputRoutes,
+          defaultTarget: prevState.defaultTarget ?? null,
+          stub: prevState.stub ?? null,
+        }) !==
+        canonicalizeJson({
+          flowRef: nextState.flowRef,
+          inputMap: nextState.inputMap ?? null,
+          isolateInputs: nextState.isolateInputs ?? false,
+          outputRoutes: nextState.outputRoutes,
+          defaultTarget: nextState.defaultTarget ?? null,
+          stub: nextState.stub ?? null,
+        })
+      ) {
+        changes.push({
+          kind: "state_changed",
+          stateId,
+          summary: `Subflow step "${stateLabel}" configuration updated`,
+          before: describeStateActionSummary(prevState, prevDoc, catalog),
+          after: describeStateActionSummary(nextState, nextDoc, catalog),
+        });
+      }
+      continue;
+    }
+
+    if (prevState.kind === "terminal" && nextState.kind === "terminal") {
+      if (
+        canonicalizeJson({
+          exitPort: prevState.exitPort,
+          output: prevState.output ?? null,
+          outputExpressions: prevState.outputExpressions ?? null,
+          effects: prevState.effects ?? null,
+        }) !==
+        canonicalizeJson({
+          exitPort: nextState.exitPort,
+          output: nextState.output ?? null,
+          outputExpressions: nextState.outputExpressions ?? null,
+          effects: nextState.effects ?? null,
+        })
+      ) {
+        changes.push({
+          kind: "state_changed",
+          stateId,
+          summary: `Terminal outcome "${stateLabel}" updated`,
+          before: describeStateActionSummary(prevState, prevDoc, catalog),
+          after: describeStateActionSummary(nextState, nextDoc, catalog),
+        });
+      }
+      continue;
+    }
+
+    // Rule-bearing states: branch, decisionTable, step
+    if (
+      prevState.kind === "decisionTable" &&
+      nextState.kind === "decisionTable"
+    ) {
+      if (
+        prevState.hitPolicy !== nextState.hitPolicy ||
+        canonicalizeJson(prevState.inputs) !==
+          canonicalizeJson(nextState.inputs)
+      ) {
+        changes.push({
+          kind: "state_changed",
+          stateId,
+          summary: `Decision table "${stateLabel}" hit policy or columns updated`,
+          before: `${prevState.hitPolicy} (${prevState.inputs.join(", ")})`,
+          after: `${nextState.hitPolicy} (${nextState.inputs.join(", ")})`,
+        });
+      }
+    }
+
+    const prevDefaultAction = canonicalizeJson({
+      defaultTarget:
+        "defaultTarget" in prevState ? (prevState.defaultTarget ?? null) : null,
+      defaultOutput:
+        "defaultOutput" in prevState ? (prevState.defaultOutput ?? null) : null,
+      defaultOutputExpressions:
+        "defaultOutputExpressions" in prevState
+          ? (prevState.defaultOutputExpressions ?? null)
+          : null,
+      defaultEffects:
+        "defaultEffects" in prevState
+          ? (prevState.defaultEffects ?? null)
+          : null,
+    });
+    const nextDefaultAction = canonicalizeJson({
+      defaultTarget:
+        "defaultTarget" in nextState ? (nextState.defaultTarget ?? null) : null,
+      defaultOutput:
+        "defaultOutput" in nextState ? (nextState.defaultOutput ?? null) : null,
+      defaultOutputExpressions:
+        "defaultOutputExpressions" in nextState
+          ? (nextState.defaultOutputExpressions ?? null)
+          : null,
+      defaultEffects:
+        "defaultEffects" in nextState
+          ? (nextState.defaultEffects ?? null)
+          : null,
+    });
+    if (prevDefaultAction !== nextDefaultAction) {
+      changes.push({
+        kind: "state_changed",
+        stateId,
+        summary: `Default fallback in "${stateLabel}" updated`,
+        before: describeStateActionSummary(prevState, prevDoc, catalog),
+        after: describeStateActionSummary(nextState, nextDoc, catalog),
+      });
+    }
+
+    const prevRules = normalizeStateRules(prevState, prevDoc, catalog);
+    const nextRules = normalizeStateRules(nextState, nextDoc, catalog);
+    const prevById = new Map(prevRules.map((r, idx) => [r.id, { r, idx }]));
+    const nextById = new Map(nextRules.map((r, idx) => [r.id, { r, idx }]));
+
+    for (const pr of prevRules) {
+      if (!nextById.has(pr.id)) {
+        changes.push({
+          kind: "rule_removed",
+          stateId,
+          ruleId: pr.id,
+          summary: `Removed rule "${pr.label ?? pr.id}" from "${stateLabel}"`,
+          before: `When ${pr.whenText} -> ${pr.thenText}`,
+        });
+      }
+    }
+
+    for (const nr of nextRules) {
+      if (!prevById.has(nr.id)) {
+        changes.push({
+          kind: "rule_added",
+          stateId,
+          ruleId: nr.id,
+          summary: `Added rule "${nr.label ?? nr.id}" in "${stateLabel}"`,
+          after: `When ${nr.whenText} -> ${nr.thenText}`,
+        });
+      }
+    }
+
+    const sharedPrevOrder = prevRules
+      .filter((r) => nextById.has(r.id))
+      .map((r) => r.id);
+    const sharedNextOrder = nextRules
+      .filter((r) => prevById.has(r.id))
+      .map((r) => r.id);
+    const prevSharedRank = new Map(sharedPrevOrder.map((id, i) => [id, i]));
+
+    for (const [nextRank, ruleId] of sharedNextOrder.entries()) {
+      const prevRank = prevSharedRank.get(ruleId);
+      const prevEntry = prevById.get(ruleId);
+      const nextEntry = nextById.get(ruleId);
+      if (!prevEntry || !nextEntry) continue;
+
+      const orderChanged = prevRank !== undefined && prevRank !== nextRank;
+      const priorityChanged = prevEntry.r.priority !== nextEntry.r.priority;
+
+      if (orderChanged || priorityChanged) {
+        const ruleName = nextEntry.r.label ?? ruleId;
+        changes.push({
+          kind: "rule_reordered",
+          stateId,
+          ruleId,
+          summary: `Reordered rule "${ruleName}" in "${stateLabel}"`,
+          before: `Position #${prevEntry.idx + 1}${prevEntry.r.priority !== undefined ? ` (priority ${prevEntry.r.priority})` : ""}`,
+          after: `Position #${nextEntry.idx + 1}${nextEntry.r.priority !== undefined ? ` (priority ${nextEntry.r.priority})` : ""}`,
+        });
+      }
+
+      if (prevEntry.r.whenCanonical !== nextEntry.r.whenCanonical) {
+        changes.push({
+          kind: "rule_when_changed",
+          stateId,
+          ruleId,
+          summary: `Updated condition for rule "${nextEntry.r.label ?? ruleId}" in "${stateLabel}"`,
+          before: prevEntry.r.whenText,
+          after: nextEntry.r.whenText,
+        });
+      }
+
+      if (prevEntry.r.thenCanonical !== nextEntry.r.thenCanonical) {
+        changes.push({
+          kind: "rule_then_changed",
+          stateId,
+          ruleId,
+          summary: `Updated outcome for rule "${nextEntry.r.label ?? ruleId}" in "${stateLabel}"`,
+          before: prevEntry.r.thenText,
+          after: nextEntry.r.thenText,
+        });
+      }
+
+      if (prevEntry.r.metaCanonical !== nextEntry.r.metaCanonical) {
+        changes.push({
+          kind: "metadata",
+          stateId,
+          ruleId,
+          summary: `Updated label or metadata for rule "${nextEntry.r.label ?? ruleId}" in "${stateLabel}"`,
+          before: prevEntry.r.label ?? ruleId,
+          after: nextEntry.r.label ?? ruleId,
+        });
+      }
+    }
+  }
+
+  return changes;
 }

@@ -21,11 +21,13 @@ import {
   type ParityCheckReport,
   generateBulkTestCases,
   generateExampleSnapshot,
-  runBulkSuite,
+  synthesizeRuleCoverageScenarios,
 } from "../contract";
 import {
   type ClockInput,
+  type ConformanceVector,
   type EvaluationResult,
+  type ExecutionTrace,
   type FactCatalog,
   type FactSnapshot,
   type LeafTrace,
@@ -34,6 +36,7 @@ import {
   type RowTrace,
   type RuleTrace,
   type StateTraceStep,
+  canonicalizeJson,
   evaluateFlow,
   extractCompositeFactManifest,
   factNamespaceOf,
@@ -43,7 +46,16 @@ import {
   summarizeFlowContract,
   toCalendarDateString,
 } from "../core";
+import { FactDescriptionHint } from "./ConditionBuilder";
 import { DateTimeline } from "./DateTimeline";
+import {
+  BulkSuiteAbortedError,
+  type BulkSuiteProgress,
+  reconcileCoverageReachability,
+  runBulkSuiteAsync,
+} from "./bulkSuiteWorker";
+import { formatOutputLabel, formatStateLabel } from "./displayLabels";
+import * as studioStateMod from "./studioState";
 import {
   type BulkStrategyOption,
   formatDeadlineCountdown,
@@ -64,6 +76,7 @@ import {
   formatEvaluationErrorMessage,
   formatFactDisplayValue,
   formatLeafOperatorPlain,
+  formatOutcomeDisplayValue,
   formatUsedBySummary,
   isStrictValidDateValue,
   isStrictValidNumberInput,
@@ -115,6 +128,92 @@ export function shiftIsoByDays(anchorIso: string, deltaDays: number): string {
   return new Date(baseMs + deltaDays * 86_400_000).toISOString();
 }
 
+function resolveEvalInputFingerprint(
+  snapshot: unknown,
+  clockNowIso: string | undefined,
+  logicHash: string,
+): string {
+  const fn = (
+    studioStateMod as {
+      computeEvaluationInputFingerprint?: (
+        snapshot: unknown,
+        clockNowIso: string | undefined,
+        logicHash: string,
+      ) => string;
+    }
+  ).computeEvaluationInputFingerprint;
+  if (typeof fn === "function") {
+    return fn(snapshot, clockNowIso, logicHash);
+  }
+  return canonicalizeJson({
+    snapshot,
+    clockNowIso: clockNowIso ?? null,
+    logicHash,
+  });
+}
+
+/**
+ * Compute a deterministic canonical fingerprint for Playground inputs, clock,
+ * flow logicHash, and advanced execution context to avoid false stale banners.
+ */
+export function computePlaygroundFingerprint(params: {
+  snapshot: FactSnapshot;
+  clockNowIso: string | undefined;
+  logicHash: string;
+  timezone?: string;
+  currentState?: string;
+  eventName?: string;
+  allowStubs?: boolean;
+}): string {
+  const cleanedSnapshot = {
+    db: stripForbiddenKeys(params.snapshot.db),
+    req: stripForbiddenKeys(params.snapshot.req),
+  };
+  const baseFp = resolveEvalInputFingerprint(
+    cleanedSnapshot,
+    params.clockNowIso,
+    params.logicHash,
+  );
+  return canonicalizeJson({
+    baseFp,
+    timezone: params.timezone ?? "UTC",
+    currentState: params.currentState ?? "",
+    eventName: params.eventName ?? "",
+    allowStubs: params.allowStubs !== false,
+  });
+}
+
+/**
+ * Compare expected scenario outcome entries against actual evaluation outcome
+ * using canonical deep equality.
+ */
+export function compareExpectedOutcome(
+  expectedOutcome: Readonly<Record<string, unknown>>,
+  actualOutcome: Readonly<Record<string, unknown>>,
+): {
+  passed: boolean;
+  entries: Record<
+    string,
+    { passed: boolean; expected: unknown; actual: unknown }
+  >;
+} {
+  const entries: Record<
+    string,
+    { passed: boolean; expected: unknown; actual: unknown }
+  > = {};
+  let allPassed = true;
+  for (const [key, expected] of Object.entries(expectedOutcome)) {
+    if (isForbiddenObjectKey(key)) continue;
+    const hasActual = Object.hasOwn(actualOutcome, key);
+    const actual = hasActual ? actualOutcome[key] : undefined;
+    const passed =
+      hasActual && canonicalizeJson(expected) === canonicalizeJson(actual);
+    if (!passed) allPassed = false;
+    entries[key] = { passed, expected, actual };
+  }
+  return { passed: allPassed, entries };
+}
+
 function isoToDateInputValue(iso: string, timezone: string): string {
   const tz = normalizeTimezoneForDisplay(timezone);
   const ms = parseToEpochMs(iso, tz);
@@ -129,6 +228,33 @@ function dateInputValueToIso(dateStr: string, timezone: string): string | null {
   const ms = parseToEpochMs(`${trimmed}T12:00:00`, tz);
   if (ms === null) return null;
   return new Date(ms).toISOString();
+}
+
+function scenarioClockPrompt(
+  scenarioClock: ClockInput | undefined,
+  activeClock: { nowIso: string; timezone: string },
+  defaultTimezone: string,
+) {
+  if (!scenarioClock) return null;
+  const timezone = normalizeTimezoneForDisplay(
+    scenarioClock.timezone ?? defaultTimezone,
+    "UTC",
+  );
+  const scenarioMs = parseToEpochMs(scenarioClock.nowIso, timezone);
+  if (scenarioMs === null) return null;
+  const activeMs = parseToEpochMs(activeClock.nowIso, activeClock.timezone);
+  if (
+    activeMs !== null &&
+    toCalendarDateString(scenarioMs, timezone) ===
+      toCalendarDateString(activeMs, activeClock.timezone)
+  ) {
+    return null;
+  }
+  return {
+    nowIso: scenarioClock.nowIso,
+    timezone,
+    label: formatShortCalendarDate(scenarioClock.nowIso, timezone) ?? "",
+  };
 }
 
 function discoverEntityKeys(catalog: FactCatalog): string[] {
@@ -399,11 +525,13 @@ function RuleCheckBreakdown({
   catalog,
   timezone,
   advancedMode,
+  explainFailures = false,
 }: {
   rules: readonly SkippedRuleDetail[];
   catalog: FactCatalog;
   timezone: string;
   advancedMode: boolean;
+  explainFailures?: boolean;
 }): React.JSX.Element {
   return (
     <div className="flex flex-col gap-1.5">
@@ -442,6 +570,9 @@ function RuleCheckBreakdown({
               {rule.status}
             </Badge>
           </div>
+          {explainFailures && rule.whenSummary && (
+            <p className="mt-1 text-muted-foreground">{rule.whenSummary}</p>
+          )}
           {rule.leaves.length > 0 && (
             <div className="mt-1.5 flex flex-col gap-1">
               {rule.leaves.map((leaf, idx) => (
@@ -469,6 +600,72 @@ export interface UnifiedStepOutcomeTableProps {
   advancedMode?: boolean;
   onSelectState?: (stateId: string) => void;
   onOpenSubflow?: (flowId: string, version?: string) => void;
+}
+
+function OutcomeRuleExplanation({
+  rows,
+  catalog,
+  timezone,
+  advancedMode = false,
+}: Pick<
+  UnifiedStepOutcomeTableProps,
+  "rows" | "catalog" | "timezone" | "advancedMode"
+>) {
+  const decisions = rows.flatMap((row) => {
+    const matched = row.allEvaluatedRules.filter((rule) => rule.selected);
+    const failed = row.skippedHigherPriorityRules.filter(
+      (rule) => rule.enabled && !rule.skipped && !rule.matched,
+    );
+    return matched.length || failed.length ? [{ row, matched, failed }] : [];
+  });
+  if (decisions.length === 0) return null;
+
+  return (
+    <Card className="shadow-none">
+      <CardHeader className="p-3 pb-2">
+        <CardTitle className="text-sm">Why this outcome</CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-3 p-3 pt-0">
+        {decisions.map(({ row, matched, failed }) => (
+          <div key={row.stepNumber} className="space-y-2 text-xs">
+            <h4 className="font-semibold">{row.stepLabel}</h4>
+            {matched.length > 0 ? (
+              <p>
+                {matched.length === 1 ? "Matched rule" : "Matched rules"}{" "}
+                <strong>{matched.map((rule) => rule.label).join(", ")}</strong>
+              </p>
+            ) : (
+              <p>No rule matched. {row.whySummary}</p>
+            )}
+            {failed.length > 0 && (
+              <div className="space-y-1">
+                <p className="text-muted-foreground">
+                  {matched.length > 0
+                    ? "Earlier rules that did not match"
+                    : "Rules that did not match"}
+                </p>
+                <RuleCheckBreakdown
+                  rules={failed.map((rule) => {
+                    const failedChecks = rule.leaves.filter(
+                      (leaf) => !leaf.passed,
+                    );
+                    return {
+                      ...rule,
+                      leaves: failedChecks.length ? failedChecks : rule.leaves,
+                    };
+                  })}
+                  catalog={catalog}
+                  timezone={timezone}
+                  advancedMode={advancedMode}
+                  explainFailures
+                />
+              </div>
+            )}
+          </div>
+        ))}
+      </CardContent>
+    </Card>
+  );
 }
 
 /**
@@ -709,6 +906,243 @@ export function UnifiedStepOutcomeTable({
   );
 }
 
+function usedStub(trace: ExecutionTrace): boolean {
+  return trace.steps.some(
+    (step) =>
+      step.usedStub || (step.subflowTrace && usedStub(step.subflowTrace)),
+  );
+}
+
+function ScenarioDraftForm({
+  doc,
+  catalog,
+  outputs,
+  snapshot,
+  result,
+  currentState,
+  event,
+  onSubmit,
+}: {
+  doc: LogicDocument;
+  catalog: FactCatalog;
+  outputs: readonly OutputFieldSummary[];
+  snapshot: FactSnapshot;
+  result: EvaluationResult;
+  currentState: string;
+  event: string;
+  onSubmit: (vector: ConformanceVector) => void;
+}) {
+  const id = React.useId();
+  const [error, setError] = React.useState<string | null>(null);
+  const [selectedValues, setSelectedValues] = React.useState<
+    Record<string, string>
+  >({});
+  const technicalKeys = new Set(
+    outputs
+      .filter((output) => output.audience !== "primary")
+      .map((output) => output.key),
+  );
+  const fields = Object.entries(stripForbiddenKeys(result.outcome)).map(
+    ([key, value], index) => {
+      const defs = doc.interface.outputDefs;
+      const def = defs && Object.hasOwn(defs, key) ? defs[key] : undefined;
+      const label = formatOutputLabel(key, doc, catalog);
+      const options =
+        def?.allowedValues ?? catalog.facts[key]?.allowedValues ?? [];
+      const selectedOption = options.findIndex((option) =>
+        Object.is(option.value, value),
+      );
+      const type =
+        selectedOption !== -1
+          ? "enum"
+          : typeof value === "object"
+            ? "json"
+            : typeof value;
+      return {
+        key,
+        value,
+        label,
+        options,
+        selectedOption,
+        type,
+        inputId: `${id}-output-${index}`,
+        technical: technicalKeys.has(key) || key.startsWith("appliedRule."),
+      };
+    },
+  );
+
+  function save(eventData: React.FormEvent<HTMLFormElement>) {
+    eventData.preventDefault();
+    if (result.status === "error") return;
+    const data = new FormData(eventData.currentTarget);
+    const description = String(data.get("scenario-name") ?? "").trim();
+    if (!description) {
+      setError("Enter a scenario name.");
+      return;
+    }
+    const outcome: Record<string, unknown> = {};
+    for (const field of fields) {
+      const input = String(data.get(field.inputId) ?? "");
+      const selectedValue = selectedValues[field.inputId];
+      try {
+        switch (field.type) {
+          case "enum": {
+            const option =
+              field.options[
+                selectedValue === undefined
+                  ? field.selectedOption
+                  : Number(selectedValue)
+              ];
+            if (!option) throw new Error();
+            outcome[field.key] = option.value;
+            break;
+          }
+          case "boolean":
+            outcome[field.key] =
+              selectedValue === undefined
+                ? field.value
+                : selectedValue === "true";
+            break;
+          case "number":
+            if (!input.trim() || !Number.isFinite(Number(input)))
+              throw new Error();
+            outcome[field.key] = Number(input);
+            break;
+          case "json":
+            outcome[field.key] = stripForbiddenKeys(JSON.parse(input));
+            break;
+          default:
+            outcome[field.key] = input;
+        }
+      } catch {
+        setError(`Enter a valid expected value for ${field.label}.`);
+        return;
+      }
+    }
+
+    const slug = description
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+    const baseId = `scenario-${slug || "custom"}`;
+    const existingIds = new Set(
+      doc.contract.conformanceVectors.map((vector) => vector.id),
+    );
+    let vectorId = baseId;
+    for (let count = 2; existingIds.has(vectorId); count += 1)
+      vectorId = `${baseId}-${count}`;
+    onSubmit({
+      id: vectorId,
+      description,
+      snapshot: stripForbiddenKeys(snapshot),
+      clock: result.trace.clock,
+      ...(currentState ? { currentState } : {}),
+      ...(event ? { event } : {}),
+      expected: {
+        status: result.status,
+        finalState: result.finalState,
+        exitPort: result.exitPort,
+        outcome,
+      },
+    });
+  }
+
+  function renderField(field: (typeof fields)[number]) {
+    return (
+      <div key={field.key} className="space-y-1">
+        <Label htmlFor={field.inputId}>{field.label}</Label>
+        {field.type === "enum" ? (
+          <Select
+            id={field.inputId}
+            value={
+              selectedValues[field.inputId] ?? String(field.selectedOption)
+            }
+            onValueChange={(value) =>
+              setSelectedValues((previous) => ({
+                ...previous,
+                [field.inputId]: value,
+              }))
+            }
+          >
+            {field.options.map((option, index) => (
+              <option key={canonicalizeJson(option.value)} value={index}>
+                {option.label}
+              </option>
+            ))}
+          </Select>
+        ) : field.type === "boolean" ? (
+          <Select
+            id={field.inputId}
+            value={selectedValues[field.inputId] ?? String(field.value)}
+            onValueChange={(value) =>
+              setSelectedValues((previous) => ({
+                ...previous,
+                [field.inputId]: value,
+              }))
+            }
+          >
+            <option value="true">Yes</option>
+            <option value="false">No</option>
+          </Select>
+        ) : field.type === "json" ? (
+          <Textarea
+            id={field.inputId}
+            name={field.inputId}
+            rows={2}
+            defaultValue={JSON.stringify(field.value)}
+            required
+          />
+        ) : (
+          <Input
+            id={field.inputId}
+            name={field.inputId}
+            type={field.type === "number" ? "number" : "text"}
+            step={field.type === "number" ? "any" : undefined}
+            required={field.type === "number"}
+            defaultValue={String(field.value)}
+          />
+        )}
+      </div>
+    );
+  }
+
+  const technicalFields = fields.filter((field) => field.technical);
+  return (
+    <form onSubmit={save} className="mt-2 space-y-3 rounded-md border p-3">
+      <div className="space-y-1">
+        <Label htmlFor={`${id}-name`}>Scenario name</Label>
+        <Input id={`${id}-name`} name="scenario-name" required />
+      </div>
+      <fieldset className="space-y-2">
+        <legend className="text-sm font-medium">Expected outcome</legend>
+        <p className="text-xs text-muted-foreground">
+          Current inputs and evaluation date are captured. Review the expected
+          values filled in from this run.
+        </p>
+        {fields.filter((field) => !field.technical).map(renderField)}
+        {technicalFields.length > 0 && (
+          <details>
+            <summary className="cursor-pointer text-xs font-medium">
+              Technical details
+            </summary>
+            <div className="mt-2 space-y-2">
+              {technicalFields.map(renderField)}
+            </div>
+          </details>
+        )}
+      </fieldset>
+      {error && (
+        <p className="text-xs text-destructive" role="alert">
+          {error}
+        </p>
+      )}
+      <Button type="submit" size="sm">
+        Add to draft
+      </Button>
+    </form>
+  );
+}
+
 interface RawSnapshotJsonEditorProps {
   title: string;
   data: Record<string, unknown>;
@@ -834,7 +1268,11 @@ export interface PlaygroundDrawerProps {
     hasInvalidInputs: boolean;
   }) => void;
   advancedMode?: boolean;
+  defaultTab?: "playground" | "coverage";
   onOpenSubflow?: (flowId: string, version?: string) => void;
+  activeScenarioKey?: string;
+  onSelectScenario?: (selection: string) => void;
+  onSaveScenario?: (vector: ConformanceVector) => void;
   className?: string;
 }
 
@@ -863,12 +1301,16 @@ export function PlaygroundDrawer({
   baselineLabel = "Baseline",
   onValidationChange,
   advancedMode = false,
+  defaultTab = "playground",
   onOpenSubflow,
+  activeScenarioKey,
+  onSelectScenario,
+  onSaveScenario,
   className,
 }: PlaygroundDrawerProps): React.JSX.Element {
   const uid = React.useId();
   const [activeTab, setActiveTab] = React.useState<"playground" | "coverage">(
-    "playground",
+    defaultTab,
   );
 
   const docDefaultTimezone = normalizeTimezoneForDisplay(
@@ -911,24 +1353,106 @@ export function PlaygroundDrawer({
     [controlledClock, onChangeClock],
   );
 
-  const [pendingScenarioClock, setPendingScenarioClock] = React.useState<{
-    nowIso: string;
-    timezone: string;
-    label: string;
-  } | null>(null);
-
-  const [currentState, setCurrentState] = React.useState<string>("");
+  const externalVector = activeScenarioKey?.startsWith("vector:")
+    ? doc.contract.conformanceVectors[Number(activeScenarioKey.slice(7))]
+    : undefined;
+  const [pendingScenarioClock, setPendingScenarioClock] = React.useState(() =>
+    scenarioClockPrompt(
+      externalVector?.clock,
+      resolvedClock,
+      docDefaultTimezone,
+    ),
+  );
+  const [currentState, setCurrentState] = React.useState(
+    externalVector?.currentState ?? "",
+  );
   React.useEffect(() => {
     if (currentState && !Object.hasOwn(doc.logic.states, currentState)) {
       setCurrentState("");
     }
   }, [currentState, doc.logic.states]);
 
-  const [eventName, setEventName] = React.useState<string>("");
+  const [eventName, setEventName] = React.useState(externalVector?.event ?? "");
   const [allowStubs, setAllowStubs] = React.useState(true);
-  const [scenario, setScenario] = React.useState("");
+  const [scenario, setScenario] = React.useState(activeScenarioKey ?? "");
   const [scenarioError, setScenarioError] = React.useState<string | null>(null);
-  const [runInputs, setRunInputs] = React.useState<string | null>(null);
+  const [authoringKey, setAuthoringKey] = React.useState<string | null>(null);
+
+  const previousHostSelection = React.useRef({
+    docId: doc.id,
+    key: activeScenarioKey,
+  });
+  React.useEffect(() => {
+    const previous = previousHostSelection.current;
+    const changedDoc = previous.docId !== doc.id;
+    if (!changedDoc && previous.key === activeScenarioKey) return;
+    previousHostSelection.current = { docId: doc.id, key: activeScenarioKey };
+    if (
+      activeScenarioKey === undefined ||
+      (!changedDoc && scenario === activeScenarioKey)
+    )
+      return;
+    setScenario(activeScenarioKey);
+    setCurrentState(externalVector?.currentState ?? "");
+    setEventName(externalVector?.event ?? "");
+    setPendingScenarioClock(
+      scenarioClockPrompt(
+        externalVector?.clock,
+        resolvedClock,
+        docDefaultTimezone,
+      ),
+    );
+  }, [
+    activeScenarioKey,
+    doc.id,
+    docDefaultTimezone,
+    externalVector,
+    resolvedClock,
+    scenario,
+  ]);
+
+  const currentFingerprint = React.useMemo(
+    () =>
+      computePlaygroundFingerprint({
+        snapshot,
+        clockNowIso: nowIso,
+        logicHash: doc.contract.logicHash,
+        timezone,
+        currentState,
+        eventName,
+        allowStubs,
+      }),
+    [
+      snapshot,
+      nowIso,
+      doc.contract.logicHash,
+      timezone,
+      currentState,
+      eventName,
+      allowStubs,
+    ],
+  );
+  const [lastEvaluatedFingerprint, setLastEvaluatedFingerprint] =
+    React.useState<string>(() => currentFingerprint);
+  const prevEvalResultRef = React.useRef<EvaluationResult | null>(
+    evaluationResult,
+  );
+  const docKey = `${doc.id}:${doc.contract.logicHash}`;
+  const scenarioAuthorKey = `${docKey}:${currentFingerprint}`;
+  const authoringScenario = authoringKey === scenarioAuthorKey;
+  const prevDocKeyRef = React.useRef<string>(docKey);
+
+  React.useEffect(() => {
+    const docChanged = prevDocKeyRef.current !== docKey;
+    const evalChanged =
+      evaluationResult !== prevEvalResultRef.current &&
+      evaluationResult !== null;
+    if (docChanged || evalChanged) {
+      prevDocKeyRef.current = docKey;
+      prevEvalResultRef.current = evaluationResult;
+      setLastEvaluatedFingerprint(currentFingerprint);
+    }
+  }, [docKey, evaluationResult, currentFingerprint]);
 
   // Local baseline snapshot if host didn't pass `baselineSnapshot`
   const [localBaselineSnapshot, setLocalBaselineSnapshot] =
@@ -1001,6 +1525,15 @@ export function PlaygroundDrawer({
 
   const [strategy, setStrategy] = React.useState<BulkStrategyOption>("hybrid");
   const [bulkError, setBulkError] = React.useState<string | null>(null);
+  const [bulkRunning, setBulkRunning] = React.useState(false);
+  const [bulkProgress, setBulkProgress] =
+    React.useState<BulkSuiteProgress | null>(null);
+  const bulkAbortRef = React.useRef<AbortController | null>(null);
+  React.useEffect(() => {
+    return () => {
+      bulkAbortRef.current?.abort();
+    };
+  }, []);
   const [parity, setParity] = React.useState<{
     logicHash: string;
     report?: ParityCheckReport;
@@ -1101,14 +1634,51 @@ export function PlaygroundDrawer({
     ? formatShortCalendarDate(nowIso, timezone)
     : null;
 
-  const inputSignature = JSON.stringify({
-    logicHash: doc.contract.logicHash,
-    snapshot,
-    activeClock,
-    currentState,
-    eventName,
-    allowStubs,
-  });
+  const synthesizedScenarios = React.useMemo(() => {
+    try {
+      return synthesizeRuleCoverageScenarios(doc, catalog, {
+        nowIso,
+        subflows,
+      });
+    } catch {
+      return [];
+    }
+  }, [doc, catalog, nowIso, subflows]);
+
+  const selectedVector = React.useMemo<ConformanceVector | null>(() => {
+    if (scenario.startsWith("vector:")) {
+      return doc.contract.conformanceVectors[Number(scenario.slice(7))] ?? null;
+    }
+    if (scenario.startsWith("synth:")) {
+      const synthId = scenario.slice(6);
+      return synthesizedScenarios.find((s) => s.id === synthId)?.vector ?? null;
+    }
+    return null;
+  }, [scenario, doc.contract.conformanceVectors, synthesizedScenarios]);
+
+  const isScenarioUnmodified = React.useMemo(() => {
+    if (!selectedVector) return false;
+    return (
+      canonicalizeJson(stripForbiddenKeys(snapshot.db)) ===
+        canonicalizeJson(stripForbiddenKeys(selectedVector.snapshot.db)) &&
+      canonicalizeJson(stripForbiddenKeys(snapshot.req)) ===
+        canonicalizeJson(stripForbiddenKeys(selectedVector.snapshot.req))
+    );
+  }, [selectedVector, snapshot]);
+
+  const scenarioComparison = React.useMemo(() => {
+    if (
+      !evaluationResult ||
+      !isScenarioUnmodified ||
+      !selectedVector?.expected?.outcome
+    ) {
+      return null;
+    }
+    return compareExpectedOutcome(
+      selectedVector.expected.outcome,
+      evaluationResult.outcome,
+    );
+  }, [evaluationResult, isScenarioUnmodified, selectedVector]);
 
   const pinFact = (factId: string) => {
     setPinnedFactIds((prev) => {
@@ -1124,17 +1694,63 @@ export function PlaygroundDrawer({
     setBadNativeDateFactIds(new Set());
   };
 
+  const evaluateHydratedSnapshot = (params: {
+    nextSnap: FactSnapshot;
+    nextCurrentState: string;
+    nextEventName: string;
+  }) => {
+    const hydratedFingerprint = computePlaygroundFingerprint({
+      snapshot: params.nextSnap,
+      clockNowIso: nowIso,
+      logicHash: doc.contract.logicHash,
+      timezone,
+      currentState: params.nextCurrentState,
+      eventName: params.nextEventName,
+      allowStubs,
+    });
+    const issues = validateFactInputs({
+      snapshot: params.nextSnap,
+      factIds: allFlowInputIds,
+      catalog,
+      rawDrafts: {},
+      badNativeDateFactIds: new Set(),
+      jsonErrorMessage: null,
+    });
+    if (issues.length === 0) {
+      const res = evaluateFlow(
+        doc,
+        {
+          snapshot: params.nextSnap,
+          clock: activeClock,
+          subflows,
+          currentState: params.nextCurrentState || undefined,
+          event: params.nextEventName.trim() || undefined,
+          allowStubs,
+        },
+        catalog,
+      );
+      prevEvalResultRef.current = res;
+      onEvaluationResult(res);
+      setLastEvaluatedFingerprint(hydratedFingerprint);
+    } else {
+      setLastEvaluatedFingerprint(hydratedFingerprint);
+    }
+  };
+
   const loadScenario = (value: string) => {
     setScenario(value);
     setScenarioError(null);
     if (!value) {
       setPendingScenarioClock(null);
+      onSelectScenario?.(value);
       return;
     }
     try {
       const vector = value.startsWith("vector:")
         ? doc.contract.conformanceVectors[Number(value.slice(7))]
-        : undefined;
+        : value.startsWith("synth:")
+          ? synthesizedScenarios.find((s) => s.id === value.slice(6))?.vector
+          : undefined;
       const generated =
         value === "generated"
           ? generateBulkTestCases(doc, catalog, {
@@ -1150,37 +1766,27 @@ export function PlaygroundDrawer({
       if (!selected) {
         throw new Error("No case could be generated for this contract.");
       }
+      if (value.startsWith("vector:")) onSelectScenario?.(value);
       const nextSnap: FactSnapshot = {
         db: stripForbiddenKeys(selected.snapshot.db),
         req: stripForbiddenKeys(selected.snapshot.req),
       };
+      const nextCurrentState = vector?.currentState ?? "";
+      const nextEventName = vector?.event ?? "";
       resetValidationDrafts();
       setLocalBaselineSnapshot(nextSnap);
       onChangeSnapshot(nextSnap);
-      setCurrentState(vector?.currentState ?? "");
-      setEventName(vector?.event ?? "");
+      setCurrentState(nextCurrentState);
+      setEventName(nextEventName);
+      evaluateHydratedSnapshot({
+        nextSnap,
+        nextCurrentState,
+        nextEventName,
+      });
 
-      // Keep clock at Today by default; offer 1-click "Use scenario date" if it differs
-      const scenTz = normalizeTimezoneForDisplay(
-        selected.clock.timezone ?? docDefaultTimezone,
-        "UTC",
+      setPendingScenarioClock(
+        scenarioClockPrompt(selected.clock, resolvedClock, docDefaultTimezone),
       );
-      const scenMs = parseToEpochMs(selected.clock.nowIso, scenTz);
-      const curMs = parseToEpochMs(nowIso, timezone);
-      if (
-        scenMs !== null &&
-        (curMs === null ||
-          toCalendarDateString(scenMs, scenTz) !==
-            toCalendarDateString(curMs, timezone))
-      ) {
-        setPendingScenarioClock({
-          nowIso: selected.clock.nowIso,
-          timezone: scenTz,
-          label: formatShortCalendarDate(selected.clock.nowIso, scenTz) ?? "",
-        });
-      } else {
-        setPendingScenarioClock(null);
-      }
     } catch (error) {
       setScenarioError(error instanceof Error ? error.message : String(error));
     }
@@ -1200,7 +1806,13 @@ export function PlaygroundDrawer({
       setLocalBaselineSnapshot(nextSnap);
       onChangeSnapshot(nextSnap);
       setScenario("");
+      onSelectScenario?.("");
       setPendingScenarioClock(null);
+      evaluateHydratedSnapshot({
+        nextSnap,
+        nextCurrentState: currentState,
+        nextEventName: eventName,
+      });
       toast.success("Example inputs loaded");
     } catch (err) {
       toast.error(
@@ -1225,23 +1837,55 @@ export function PlaygroundDrawer({
       },
       catalog,
     );
+    prevEvalResultRef.current = res;
     onEvaluationResult(res);
-    setRunInputs(inputSignature);
+    setLastEvaluatedFingerprint(currentFingerprint);
     setActiveTab("playground");
   };
 
-  const handleRunBulk = () => {
+  const handleRunBulk = async (includeSynthesizedRuleScenarios = false) => {
+    bulkAbortRef.current?.abort();
+    const controller = new AbortController();
+    bulkAbortRef.current = controller;
+    setBulkRunning(true);
+    setBulkError(null);
+    setBulkProgress({ completed: 0, total: 0, phase: "generating" });
+    setActiveTab("coverage");
+
     try {
-      setBulkError(null);
-      const res = runBulkSuite(doc, catalog, {
-        strategy,
-        anchorClock: activeClock,
-      });
-      onBulkResult(res);
-      setActiveTab("coverage");
+      const res = await runBulkSuiteAsync(
+        doc,
+        catalog,
+        {
+          strategy,
+          anchorClock: activeClock,
+        },
+        {
+          subflows,
+          includeSynthesizedRuleScenarios,
+          signal: controller.signal,
+          onProgress: (progress) => {
+            if (!controller.signal.aborted) {
+              setBulkProgress(progress);
+            }
+          },
+        },
+      );
+      if (!controller.signal.aborted) {
+        onBulkResult(res);
+      }
     } catch (err) {
-      setBulkError(err instanceof Error ? err.message : String(err));
-      setActiveTab("coverage");
+      if (
+        !(err instanceof BulkSuiteAbortedError) &&
+        !controller.signal.aborted
+      ) {
+        setBulkError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (bulkAbortRef.current === controller) {
+        bulkAbortRef.current = null;
+        setBulkRunning(false);
+      }
     }
   };
 
@@ -1257,12 +1901,18 @@ export function PlaygroundDrawer({
         coerced[k] = trimmed;
       }
       const loaded = await onLoadRealSnapshot(coerced);
-      resetValidationDrafts();
-      setLocalBaselineSnapshot({
+      const nextSnap: FactSnapshot = {
         db: stripForbiddenKeys(loaded.db),
         req: stripForbiddenKeys(loaded.req),
-      });
+      };
+      resetValidationDrafts();
+      setLocalBaselineSnapshot(nextSnap);
       onChangeSnapshot(loaded);
+      evaluateHydratedSnapshot({
+        nextSnap,
+        nextCurrentState: currentState,
+        nextEventName: eventName,
+      });
       toast.success("Snapshot loaded");
     } catch (err) {
       setSnapshotLoadError(err instanceof Error ? err.message : String(err));
@@ -1398,6 +2048,7 @@ export function PlaygroundDrawer({
             primaryOutputs: contract.primaryOutputs,
             beforeOutcome: baselineResult.outcome,
             afterOutcome: evaluationResult.outcome,
+            doc,
             catalog,
             timezone,
           })
@@ -1408,6 +2059,7 @@ export function PlaygroundDrawer({
       baselineStepRows,
       stepRows,
       contract.primaryOutputs,
+      doc,
       catalog,
       timezone,
     ],
@@ -1443,7 +2095,7 @@ export function PlaygroundDrawer({
         handled.add(out.key);
         primary.push({
           key: out.key,
-          label: out.label || formatFactLabel(out.key, catalog),
+          label: formatOutputLabel(out.key, doc, catalog, out.label),
           value: evaluationResult.outcome[out.key],
           meta: out,
         });
@@ -1454,7 +2106,7 @@ export function PlaygroundDrawer({
         handled.add(out.key);
         legacy.push({
           key: out.key,
-          label: out.label || formatFactLabel(out.key, catalog),
+          label: formatOutputLabel(out.key, doc, catalog, out.label),
           value: evaluationResult.outcome[out.key],
           legacyNote: out.legacyNote,
         });
@@ -1473,7 +2125,7 @@ export function PlaygroundDrawer({
       ) {
         legacy.push({
           key,
-          label: meta?.label || formatFactLabel(key, catalog),
+          label: formatOutputLabel(key, doc, catalog, meta?.label),
           value,
           legacyNote: meta?.legacyNote ?? catalog.facts[key]?.legacyNote,
         });
@@ -1481,14 +2133,14 @@ export function PlaygroundDrawer({
       }
       primary.push({
         key,
-        label: meta?.label || formatFactLabel(key, catalog),
+        label: formatOutputLabel(key, doc, catalog, meta?.label),
         value,
         meta,
       });
     }
 
     return { primaryOutcomeEntries: primary, legacyOutcomeEntries: legacy };
-  }, [evaluationResult, contract, catalog]);
+  }, [evaluationResult, contract, catalog, doc]);
 
   const hasDateOutputs = React.useMemo(
     () =>
@@ -1560,6 +2212,33 @@ export function PlaygroundDrawer({
   }, [visibleFactIds, catalog, manifest.readersByFact]);
 
   const coverage = bulkResult?.coverage ?? null;
+  const reachability = React.useMemo(
+    () => (coverage ? reconcileCoverageReachability(doc, coverage) : null),
+    [doc, coverage],
+  );
+  const staticallyUnreachableSet = React.useMemo(
+    () => new Set(reachability?.staticallyUnreachableStates ?? []),
+    [reachability],
+  );
+  const rowKeyToStateId = React.useMemo(() => {
+    const map = new Map<string, string>();
+    const counts = new Map<string, number>();
+    for (const state of Object.values(doc.logic.states)) {
+      if (state.kind !== "decisionTable") continue;
+      for (const row of state.rows) {
+        counts.set(row.id, (counts.get(row.id) ?? 0) + 1);
+      }
+    }
+    for (const [sid, state] of Object.entries(doc.logic.states)) {
+      if (state.kind !== "decisionTable") continue;
+      for (const row of state.rows) {
+        const key = (counts.get(row.id) ?? 0) > 1 ? `${sid}:${row.id}` : row.id;
+        map.set(key, sid);
+        map.set(`${sid}:${row.id}`, sid);
+      }
+    }
+    return map;
+  }, [doc.logic.states]);
   const maxStateHit = coverage
     ? Math.max(1, ...Object.values(coverage.stateHits))
     : 1;
@@ -1621,11 +2300,25 @@ export function PlaygroundDrawer({
                 size="sm"
                 variant="outline"
                 className="h-7 px-2.5 text-xs"
-                onClick={handleRunBulk}
+                disabled={bulkRunning}
+                onClick={() => void handleRunBulk(false)}
               >
                 <BarChart3 className="mr-1 h-3.5 w-3.5" />
-                Run Bulk Suite
+                {bulkRunning ? "Running Bulk Suite..." : "Run Bulk Suite"}
               </Button>
+              {bulkRunning && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  className="h-7 px-2 text-xs text-destructive"
+                  aria-label="Cancel bulk suite"
+                  title="Cancel bulk suite"
+                  onClick={() => bulkAbortRef.current?.abort()}
+                >
+                  Cancel
+                </Button>
+              )}
               {onVerifyApiParity && (
                 <Button
                   type="button"
@@ -1657,15 +2350,33 @@ export function PlaygroundDrawer({
                       onChange={(e) => loadScenario(e.target.value)}
                     >
                       <option value="">Custom inputs</option>
-                      {doc.contract.conformanceVectors.map((vector, index) => (
-                        <option
-                          key={`${vector.id}-${index}`}
-                          value={`vector:${index}`}
-                        >
-                          {vector.description || vector.id}
+                      {doc.contract.conformanceVectors.length > 0 && (
+                        <optgroup label="Saved scenarios">
+                          {doc.contract.conformanceVectors.map(
+                            (vector, index) => (
+                              <option
+                                key={`${vector.id}-${index}`}
+                                value={`vector:${index}`}
+                              >
+                                {vector.description || vector.id}
+                              </option>
+                            ),
+                          )}
+                        </optgroup>
+                      )}
+                      {synthesizedScenarios.length > 0 ? (
+                        <optgroup label="Auto-generated rule scenarios">
+                          {synthesizedScenarios.map((s) => (
+                            <option key={s.id} value={`synth:${s.id}`}>
+                              {s.title}
+                            </option>
+                          ))}
+                        </optgroup>
+                      ) : (
+                        <option value="generated">
+                          Generated contract case
                         </option>
-                      ))}
-                      <option value="generated">Generated contract case</option>
+                      )}
                     </Select>
                   </div>
 
@@ -1926,16 +2637,17 @@ export function PlaygroundDrawer({
                 </Alert>
               ) : (
                 <>
-                  {evaluationResult && runInputs !== inputSignature && (
-                    <Alert variant="warning">
-                      <CircleAlert aria-hidden="true" />
-                      <AlertTitle>Showing the last run</AlertTitle>
-                      <AlertDescription>
-                        Inputs or the evaluation date changed. Click{" "}
-                        <strong>Run Evaluation</strong> to refresh results.
-                      </AlertDescription>
-                    </Alert>
-                  )}
+                  {evaluationResult &&
+                    currentFingerprint !== lastEvaluatedFingerprint && (
+                      <Alert variant="warning">
+                        <CircleAlert aria-hidden="true" />
+                        <AlertTitle>Showing the last run</AlertTitle>
+                        <AlertDescription>
+                          Inputs or the evaluation date changed. Click{" "}
+                          <strong>Run Evaluation</strong> to refresh results.
+                        </AlertDescription>
+                      </Alert>
+                    )}
 
                   {evaluationResult ? (
                     <div className="flex flex-col gap-3 rounded-lg border border-border bg-muted/10 p-3">
@@ -1943,7 +2655,21 @@ export function PlaygroundDrawer({
                       <Card className="shadow-none">
                         <CardHeader className="p-3 pb-2">
                           <div className="flex flex-wrap items-center justify-between gap-2">
-                            <CardTitle className="text-sm">Outcome</CardTitle>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <CardTitle className="text-sm">Outcome</CardTitle>
+                              {scenarioComparison && (
+                                <Badge
+                                  variant={
+                                    scenarioComparison.passed
+                                      ? "success"
+                                      : "destructive"
+                                  }
+                                  className="text-xs"
+                                >
+                                  {scenarioComparison.passed ? "Pass" : "Fail"}
+                                </Badge>
+                              )}
+                            </div>
                             <div className="flex flex-wrap items-center gap-1.5">
                               {primaryOutcomeEntries.length > 0 && (
                                 <Badge variant="secondary" className="text-xs">
@@ -1969,20 +2695,48 @@ export function PlaygroundDrawer({
                                   entry.value,
                                   activeClock,
                                 );
+                                const expectedCheck =
+                                  scenarioComparison &&
+                                  Object.hasOwn(
+                                    scenarioComparison.entries,
+                                    entry.key,
+                                  )
+                                    ? scenarioComparison.entries[entry.key]
+                                    : undefined;
                                 return (
                                   <div
                                     key={entry.key}
                                     className="flex min-w-0 flex-col gap-1 rounded-md border border-border bg-background p-2.5"
                                   >
                                     <dt
-                                      className="text-xs text-muted-foreground"
-                                      title={entry.key}
+                                      className="flex flex-wrap items-center justify-between gap-1 text-xs text-muted-foreground"
+                                      title={
+                                        advancedMode
+                                          ? `${entry.label} (${entry.key})`
+                                          : entry.label
+                                      }
                                     >
-                                      {entry.label}
-                                      {advancedMode && (
-                                        <span className="ml-1 font-mono text-[10px]">
-                                          ({entry.key})
-                                        </span>
+                                      <span className="break-words [overflow-wrap:anywhere]">
+                                        {entry.label}
+                                        {advancedMode && (
+                                          <span className="ml-1 font-mono text-[10px]">
+                                            ({entry.key})
+                                          </span>
+                                        )}
+                                      </span>
+                                      {expectedCheck && (
+                                        <Badge
+                                          variant={
+                                            expectedCheck.passed
+                                              ? "success"
+                                              : "destructive"
+                                          }
+                                          className="px-1.5 py-0 text-[10px]"
+                                        >
+                                          {expectedCheck.passed
+                                            ? "Pass"
+                                            : "Fail"}
+                                        </Badge>
                                       )}
                                     </dt>
                                     <dd className="flex flex-wrap items-center gap-2 break-words text-sm font-semibold">
@@ -2011,15 +2765,28 @@ export function PlaygroundDrawer({
                                         </>
                                       ) : (
                                         <span>
-                                          {formatFactDisplayValue(
+                                          {formatOutcomeDisplayValue(
                                             entry.value,
                                             entry.key,
+                                            doc,
                                             catalog,
                                             timezone,
                                           )}
                                         </span>
                                       )}
                                     </dd>
+                                    {expectedCheck && !expectedCheck.passed && (
+                                      <div className="text-[11px] font-medium text-destructive">
+                                        Expected:{" "}
+                                        {formatOutcomeDisplayValue(
+                                          expectedCheck.expected,
+                                          entry.key,
+                                          doc,
+                                          catalog,
+                                          timezone,
+                                        )}
+                                      </div>
+                                    )}
                                   </div>
                                 );
                               })}
@@ -2029,6 +2796,55 @@ export function PlaygroundDrawer({
                               No output fields were returned.
                             </p>
                           )}
+
+                          {scenarioComparison &&
+                            (() => {
+                              const missingExpected = Object.entries(
+                                scenarioComparison.entries,
+                              ).filter(
+                                ([key, check]) =>
+                                  !check.passed &&
+                                  !primaryOutcomeEntries.some(
+                                    (e) => e.key === key,
+                                  ) &&
+                                  !legacyOutcomeEntries.some(
+                                    (e) => e.key === key,
+                                  ),
+                              );
+                              if (missingExpected.length === 0) return null;
+                              return (
+                                <div className="mt-2 space-y-1">
+                                  {missingExpected.map(([key, check]) => (
+                                    <div
+                                      key={key}
+                                      className="flex flex-wrap items-center justify-between gap-2 rounded border border-destructive/40 bg-destructive/5 px-2.5 py-1.5 text-xs"
+                                    >
+                                      <span className="font-medium">
+                                        {formatOutputLabel(key, doc, catalog)}
+                                      </span>
+                                      <div className="flex items-center gap-2">
+                                        <span className="text-destructive">
+                                          Expected:{" "}
+                                          {formatOutcomeDisplayValue(
+                                            check.expected,
+                                            key,
+                                            doc,
+                                            catalog,
+                                            timezone,
+                                          )}
+                                        </span>
+                                        <Badge
+                                          variant="destructive"
+                                          className="px-1.5 py-0 text-[10px]"
+                                        >
+                                          Fail
+                                        </Badge>
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                              );
+                            })()}
 
                           {/* Separated Legacy System Values */}
                           {legacyOutcomeEntries.length > 0 && (
@@ -2045,9 +2861,8 @@ export function PlaygroundDrawer({
                                   className="h-auto w-full justify-between px-1 py-1 text-xs [&[data-state=open]>svg]:rotate-180"
                                 >
                                   <span>
-                                    Legacy system values (
-                                    {legacyOutcomeEntries.length}) — not shown
-                                    to students
+                                    Technical details (
+                                    {legacyOutcomeEntries.length})
                                   </span>
                                   <ChevronDown aria-hidden="true" />
                                 </Button>
@@ -2067,18 +2882,20 @@ export function PlaygroundDrawer({
                                           {item.key}
                                         </span>
                                       )}
-                                      <Badge
-                                        variant="outline"
-                                        className="text-[10px]"
-                                      >
-                                        {item.legacyNote ??
-                                          "Old system value, not shown to students"}
-                                      </Badge>
+                                      {item.legacyNote && (
+                                        <Badge
+                                          variant="outline"
+                                          className="text-[10px]"
+                                        >
+                                          {item.legacyNote}
+                                        </Badge>
+                                      )}
                                     </div>
                                     <span className="font-medium">
-                                      {formatFactDisplayValue(
+                                      {formatOutcomeDisplayValue(
                                         item.value,
                                         item.key,
+                                        doc,
                                         catalog,
                                         timezone,
                                       )}
@@ -2161,6 +2978,53 @@ export function PlaygroundDrawer({
                         />
                       )}
 
+                      <OutcomeRuleExplanation
+                        rows={stepRows}
+                        catalog={catalog}
+                        timezone={resolvedClock.timezone}
+                        advancedMode={advancedMode}
+                      />
+
+                      {onSaveScenario &&
+                        evaluationResult.status !== "error" &&
+                        !usedStub(evaluationResult.trace) &&
+                        currentFingerprint === lastEvaluatedFingerprint && (
+                          <div>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              aria-expanded={authoringScenario}
+                              onClick={() =>
+                                setAuthoringKey(
+                                  authoringScenario ? null : scenarioAuthorKey,
+                                )
+                              }
+                            >
+                              Add scenario to draft
+                            </Button>
+                            {authoringScenario && (
+                              <ScenarioDraftForm
+                                key={currentFingerprint}
+                                doc={doc}
+                                catalog={catalog}
+                                outputs={contract.outputs}
+                                snapshot={snapshot}
+                                result={evaluationResult}
+                                currentState={currentState}
+                                event={eventName.trim()}
+                                onSubmit={(vector) => {
+                                  onSaveScenario(vector);
+                                  const selection = `vector:${doc.contract.conformanceVectors.length}`;
+                                  setScenario(selection);
+                                  onSelectScenario?.(selection);
+                                  setAuthoringKey(null);
+                                }}
+                              />
+                            )}
+                          </div>
+                        )}
+
                       {/* Unified Per-Step Outcome Table */}
                       <UnifiedStepOutcomeTable
                         rows={stepRows}
@@ -2185,13 +3049,26 @@ export function PlaygroundDrawer({
                                   : "destructive"
                             }
                           >
-                            {evaluationResult.status}
+                            {evaluationResult.status === "waiting_for_event"
+                              ? "Waiting for an event"
+                              : evaluationResult.status === "completed"
+                                ? "Completed"
+                                : "Error"}
                           </Badge>
                           <span>
                             Final state{" "}
-                            <strong title={evaluationResult.finalState}>
-                              {doc.logic.states[evaluationResult.finalState]
-                                ?.label ?? evaluationResult.finalState}
+                            <strong
+                              title={
+                                advancedMode
+                                  ? evaluationResult.finalState
+                                  : undefined
+                              }
+                            >
+                              {formatStateLabel(
+                                evaluationResult.finalState,
+                                doc,
+                                advancedMode,
+                              )}
                             </strong>
                           </span>
                           {advancedMode &&
@@ -2542,12 +3419,23 @@ export function PlaygroundDrawer({
                               >
                                 <div className="flex items-start justify-between gap-2">
                                   <div className="min-w-0">
-                                    <Label
-                                      htmlFor={inputElId}
-                                      className="text-xs font-medium"
-                                    >
-                                      {label}
-                                    </Label>
+                                    <div className="flex items-center gap-1">
+                                      <Label
+                                        htmlFor={inputElId}
+                                        title={
+                                          def?.description
+                                            ? `${label} — ${def.description}`
+                                            : label
+                                        }
+                                        className="break-words text-xs font-medium leading-snug [overflow-wrap:anywhere]"
+                                      >
+                                        {label}
+                                      </Label>
+                                      <FactDescriptionHint
+                                        factId={factId}
+                                        catalog={catalog}
+                                      />
+                                    </div>
                                     {advancedMode && (
                                       <div className="truncate font-mono text-[10px] text-muted-foreground">
                                         {factId}
@@ -2950,16 +3838,60 @@ export function PlaygroundDrawer({
                     <option value="dateBoundaries">dateBoundaries</option>
                   </Select>
                 </div>
-                <Button
-                  type="button"
-                  size="sm"
-                  className="h-8 px-3 text-xs"
-                  onClick={handleRunBulk}
-                >
-                  <BarChart3 className="mr-1 h-3.5 w-3.5" />
-                  Run Bulk Suite ({strategy})
-                </Button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="h-8 px-3 text-xs"
+                    disabled={bulkRunning}
+                    onClick={() => void handleRunBulk(false)}
+                  >
+                    <BarChart3 className="mr-1 h-3.5 w-3.5" />
+                    {bulkRunning
+                      ? "Running Bulk Suite..."
+                      : `Run Bulk Suite (${strategy})`}
+                  </Button>
+                  {bulkRunning && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-8 px-2.5 text-xs"
+                      aria-label="Cancel bulk suite"
+                      title="Cancel bulk suite"
+                      onClick={() => bulkAbortRef.current?.abort()}
+                    >
+                      Cancel
+                    </Button>
+                  )}
+                </div>
               </div>
+
+              {bulkRunning && (
+                <div className="space-y-1.5 rounded-md border border-border bg-muted/20 p-3">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-medium">
+                      Running {bulkProgress?.completed ?? 0} /{" "}
+                      {bulkProgress?.total || "…"} cases…
+                    </span>
+                    <span className="text-muted-foreground">
+                      {bulkProgress?.total
+                        ? `${Math.round(((bulkProgress.completed ?? 0) / bulkProgress.total) * 100)}%`
+                        : "Preparing…"}
+                    </span>
+                  </div>
+                  <progress
+                    aria-label="Bulk suite progress"
+                    max={bulkProgress?.total || 100}
+                    value={
+                      bulkProgress?.total
+                        ? (bulkProgress.completed ?? 0)
+                        : undefined
+                    }
+                    className="h-2 w-full overflow-hidden rounded-full bg-muted [&::-moz-progress-bar]:bg-primary [&::-webkit-progress-bar]:bg-muted [&::-webkit-progress-value]:bg-primary"
+                  />
+                </div>
+              )}
 
               {bulkError && (
                 <Alert variant="destructive">
@@ -2969,7 +3901,7 @@ export function PlaygroundDrawer({
                 </Alert>
               )}
 
-              {coverage ? (
+              {coverage && reachability ? (
                 <div className="flex flex-col gap-4">
                   <div className="flex flex-wrap items-center gap-2">
                     <Badge variant="default">
@@ -2977,17 +3909,30 @@ export function PlaygroundDrawer({
                     </Badge>
                     <Badge
                       variant={
-                        coverage.deadStates.length === 0 ? "outline" : "warning"
+                        reachability.staticallyUnreachableStates.length === 0
+                          ? "outline"
+                          : "destructive"
                       }
                     >
-                      Dead States: {coverage.deadStates.length}
+                      Unreachable in graph (DEAD):{" "}
+                      {reachability.staticallyUnreachableStates.length}
+                    </Badge>
+                    <Badge
+                      variant={
+                        reachability.unexercisedReachableStates.length === 0
+                          ? "outline"
+                          : "warning"
+                      }
+                    >
+                      Unexercised reachable steps:{" "}
+                      {reachability.unexercisedReachableStates.length}
                     </Badge>
                     <Badge
                       variant={
                         coverage.deadRows.length === 0 ? "outline" : "warning"
                       }
                     >
-                      Dead Rows: {coverage.deadRows.length}
+                      Unexercised rows: {coverage.deadRows.length}
                     </Badge>
                     {Object.entries(coverage.exitPortHits).map(
                       ([port, count]) => (
@@ -3002,6 +3947,43 @@ export function PlaygroundDrawer({
                     )}
                   </div>
 
+                  {reachability.unexercisedReachableStates.length > 0 && (
+                    <Alert variant="info">
+                      <CircleAlert aria-hidden="true" />
+                      <AlertTitle>
+                        Sampled inputs vs graph reachability
+                      </AlertTitle>
+                      <AlertDescription className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span>
+                          Diagnostics reports{" "}
+                          {reachability.graphReachableStates.length}/
+                          {Object.keys(doc.logic.states).length} reachable in
+                          graph, while sampled inputs left{" "}
+                          {reachability.unexercisedReachableStates.length}{" "}
+                          reachable{" "}
+                          {reachability.unexercisedReachableStates.length === 1
+                            ? "step"
+                            : "steps"}{" "}
+                          with 0 hits (needs matching scenario, not dead code).
+                        </span>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-7 px-2.5 text-xs"
+                          disabled={bulkRunning}
+                          onClick={() => void handleRunBulk(true)}
+                        >
+                          <Sparkles
+                            className="mr-1 h-3 w-3"
+                            aria-hidden="true"
+                          />
+                          Run rule-covering scenarios
+                        </Button>
+                      </AlertDescription>
+                    </Alert>
+                  )}
+
                   {/* State Hit Heatmap */}
                   <div className="grid gap-4 md:grid-cols-2">
                     <div className="flex flex-col gap-2 rounded-md border border-border p-3">
@@ -3011,36 +3993,53 @@ export function PlaygroundDrawer({
                       {Object.entries(coverage.stateHits).map(
                         ([stateId, hits]) => {
                           const pct = Math.round((hits / maxStateHit) * 100);
-                          const isDead = coverage.deadStates.includes(stateId);
+                          const isStaticallyDead =
+                            staticallyUnreachableSet.has(stateId);
+                          const isZeroHits = hits === 0;
+                          const stepDisplay =
+                            doc.logic.states[stateId]?.label?.trim() ||
+                            (advancedMode
+                              ? stateId
+                              : humanizeIdentifier(stateId));
                           return (
                             <div
                               key={stateId}
                               className="flex flex-col gap-0.5"
                             >
-                              <div className="flex items-center justify-between text-[11px]">
+                              <div className="flex flex-wrap items-center justify-between gap-1 text-[11px]">
                                 <Button
                                   variant="ghost"
                                   size="sm"
                                   type="button"
+                                  title={stateId}
                                   onClick={() => onSelectState?.(stateId)}
-                                  className="h-auto p-0 font-mono hover:underline"
+                                  className="h-auto p-0 text-left hover:underline"
                                 >
-                                  {stateId}
+                                  <span>{stepDisplay}</span>
+                                  {advancedMode && stepDisplay !== stateId && (
+                                    <span className="ml-1 font-mono text-[10px] text-muted-foreground">
+                                      ({stateId})
+                                    </span>
+                                  )}
                                 </Button>
                                 <span
                                   className={cn(
-                                    isDead &&
+                                    isZeroHits &&
                                       "font-semibold text-muted-foreground",
                                   )}
                                 >
-                                  {hits} hits {isDead ? "(DEAD)" : ""}
+                                  {isZeroHits
+                                    ? isStaticallyDead
+                                      ? "Unreachable in graph (DEAD)"
+                                      : "0 hits in sampled inputs (Graph-reachable — needs matching scenario)"
+                                    : `${hits} hits`}
                                 </span>
                               </div>
                               <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
                                 <div
                                   className={cn(
                                     "h-full transition-all",
-                                    isDead
+                                    isZeroHits
                                       ? "bg-muted-foreground"
                                       : "bg-primary",
                                   )}
@@ -3066,7 +4065,12 @@ export function PlaygroundDrawer({
                         Object.entries(coverage.rowHits).map(
                           ([rowKey, hits]) => {
                             const near = coverage.rowNearMisses[rowKey] ?? 0;
-                            const isDead = coverage.deadRows.includes(rowKey);
+                            const isZeroHits = hits === 0;
+                            const rowStateId = rowKeyToStateId.get(rowKey);
+                            const isStaticallyDead = Boolean(
+                              rowStateId &&
+                                staticallyUnreachableSet.has(rowStateId),
+                            );
                             const pct = Math.round((hits / maxRowHit) * 100);
                             return (
                               <div
@@ -3086,11 +4090,15 @@ export function PlaygroundDrawer({
                                     )}
                                     <span
                                       className={cn(
-                                        isDead &&
+                                        isZeroHits &&
                                           "font-semibold text-muted-foreground",
                                       )}
                                     >
-                                      {hits} hits {isDead ? "(DEAD)" : ""}
+                                      {isZeroHits
+                                        ? isStaticallyDead
+                                          ? "Unreachable in graph (DEAD)"
+                                          : "0 hits in sampled inputs"
+                                        : `${hits} hits`}
                                     </span>
                                   </div>
                                 </div>
@@ -3098,7 +4106,7 @@ export function PlaygroundDrawer({
                                   <div
                                     className={cn(
                                       "h-full transition-all",
-                                      isDead
+                                      isZeroHits
                                         ? "bg-muted-foreground"
                                         : "bg-primary",
                                     )}

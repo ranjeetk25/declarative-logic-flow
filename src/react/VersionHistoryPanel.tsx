@@ -1,7 +1,12 @@
 import { AlertTriangle, CircleAlert, Info } from "lucide-react";
 import * as React from "react";
 import { toast } from "sonner";
-import { diffLogicDocuments } from "../core";
+import {
+  type FactCatalog,
+  type SemanticDiffChange,
+  computeSemanticFlowDiff,
+  diffLogicDocuments,
+} from "../core";
 import { hasFlowCapability } from "../core/ports";
 import type {
   ActivateVersionOptions,
@@ -61,6 +66,7 @@ export interface VersionHistoryPanelProps {
   dependents: readonly { flowId: string; version: number; logicHash: string }[];
   /** Effective active document when there is no published active version. */
   activeDocument?: LogicDocument | null;
+  catalog?: FactCatalog;
   onLoadVersion: (version: number) => Promise<LogicDocument>;
   capability?: FlowCapability;
   onFork?: (version: number) => Promise<void>;
@@ -86,6 +92,7 @@ type VersionComparison = {
   from: number | null;
   to: number;
   diff: ReturnType<typeof diffLogicDocuments> | null;
+  semanticChanges?: readonly SemanticDiffChange[];
 };
 
 const auditLabels: Record<FlowAuditEntry["action"], string> = {
@@ -158,6 +165,7 @@ function VersionHistory({
   audit,
   dependents,
   activeDocument,
+  catalog,
   onLoadVersion,
   onActivate,
   onSetRuntimeMode,
@@ -238,6 +246,9 @@ function VersionHistory({
         from,
         to: version,
         diff: previous ? diffLogicDocuments(previous, next) : null,
+        semanticChanges: previous
+          ? computeSemanticFlowDiff(previous, next, catalog)
+          : undefined,
       });
       setActivation(prepareActivation);
     } catch (err) {
@@ -829,7 +840,10 @@ function VersionHistory({
             )}
             <CardContent className="px-4 pb-4">
               {comparison.diff ? (
-                <LogicDocumentDiff diff={comparison.diff} />
+                <LogicDocumentDiff
+                  diff={comparison.diff}
+                  semanticChanges={comparison.semanticChanges}
+                />
               ) : (
                 <p className="text-sm text-muted-foreground">
                   No active document to compare.

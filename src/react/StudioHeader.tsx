@@ -11,6 +11,7 @@ import {
   LayoutGrid,
   Link2,
   Lock,
+  Pencil,
   Redo2,
   Rocket,
   Save,
@@ -33,6 +34,7 @@ import {
   syncLogicDocument,
   updateDocumentMeta,
 } from "./studioState";
+import type { StudioLensView } from "./types";
 import { Alert, AlertDescription, AlertTitle } from "./ui/alert";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
@@ -65,6 +67,33 @@ const HEADER_TIMEZONES = [
   "Asia/Singapore",
 ] as const;
 
+const PERSONA_LENSES: ReadonlyArray<{
+  id: StudioLensView;
+  label: string;
+  title: string;
+}> = [
+  {
+    id: "explain",
+    label: "Explain",
+    title: "Plain-language outcome & why explanation",
+  },
+  {
+    id: "policy",
+    label: "Policy",
+    title: "Human-readable rules & scenario matrix",
+  },
+  {
+    id: "logic",
+    label: "Logic",
+    title: "Full flow workbench & rule editor",
+  },
+  {
+    id: "trust",
+    label: "Trust",
+    title: "Verification, governance & semantic diff",
+  },
+];
+
 export interface StudioHeaderProps {
   doc: LogicDocument;
   catalog: FactCatalog;
@@ -81,6 +110,11 @@ export interface StudioHeaderProps {
   onPublish?: (doc: LogicDocument) => Promise<void> | void;
   advancedMode?: boolean;
   onAdvancedModeChange?: (next: boolean) => void;
+  lensView?: StudioLensView;
+  onLensViewChange?: (view: StudioLensView) => void;
+  editMode?: boolean;
+  onEditModeChange?: (next: boolean) => void;
+  writable?: boolean;
   breadcrumbs?: ReadonlyArray<{
     id: string;
     label: string;
@@ -94,8 +128,8 @@ export interface StudioHeaderProps {
 
 /**
  * Studio top toolbar providing semantic `<h1>` title, breadcrumb navigation,
- * invalid-input alert badge, `Cmd+K` search trigger, Simple/Advanced mode switch,
- * undo/redo, share/export overflow menu, and save/publish actions.
+ * persona lens switcher, invalid-input alert badge, `Cmd+K` search trigger,
+ * Simple/Advanced mode switch, Edit toggle, undo/redo, share/export menu, and save/publish actions.
  */
 export function StudioHeader({
   doc,
@@ -113,6 +147,11 @@ export function StudioHeader({
   onPublish,
   advancedMode,
   onAdvancedModeChange,
+  lensView,
+  onLensViewChange,
+  editMode = false,
+  onEditModeChange,
+  writable = true,
   breadcrumbs,
   onBack,
   invalidInputCount = 0,
@@ -122,6 +161,10 @@ export function StudioHeader({
   const uid = React.useId();
   const [uncontrolledAdvanced, setUncontrolledAdvanced] = React.useState(false);
   const isAdvanced = advancedMode ?? uncontrolledAdvanced;
+  const activeLens: StudioLensView = lensView ?? "logic";
+  const isExplainLens = activeLens === "explain";
+  const isLogicLens = activeLens === "logic";
+  const canShowAuthoringChrome = isLogicLens && !readOnly;
 
   const [shareOpen, setShareOpen] = React.useState(false);
   const [shareUrl, setShareUrl] = React.useState<string>("");
@@ -275,6 +318,8 @@ export function StudioHeader({
               size="sm"
               className="h-8 gap-1 px-2.5 text-xs"
               onClick={backAction}
+              aria-label="Back to parent flow"
+              title="Back to parent flow"
             >
               <ArrowLeft aria-hidden="true" className="h-3.5 w-3.5" />
               Back
@@ -337,6 +382,8 @@ export function StudioHeader({
                 variant="ghost"
                 size="sm"
                 className="h-8 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+                aria-label="Flow info"
+                title="View flow details"
               >
                 <Info aria-hidden="true" className="h-3.5 w-3.5" />
                 Flow info
@@ -348,7 +395,7 @@ export function StudioHeader({
                 <DialogDescription>{doc.name}</DialogDescription>
               </DialogHeader>
               <div className="space-y-3 text-sm">
-                {!readOnly && (
+                {canShowAuthoringChrome && (
                   <>
                     <div className="space-y-1">
                       <Label htmlFor={`${uid}-flow-name-edit`}>Flow name</Label>
@@ -453,6 +500,36 @@ export function StudioHeader({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
+          {(onLensViewChange || lensView !== undefined) && (
+            <fieldset
+              aria-label="Persona view"
+              className="flex items-center rounded-md border border-border bg-muted/30 p-0.5"
+            >
+              {PERSONA_LENSES.map((item) => {
+                const selected = activeLens === item.id;
+                return (
+                  <Button
+                    key={item.id}
+                    type="button"
+                    size="sm"
+                    variant={selected ? "secondary" : "ghost"}
+                    className={cn(
+                      "h-7 px-2.5 text-xs",
+                      selected
+                        ? "bg-background font-semibold text-foreground shadow-sm"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                    aria-pressed={selected}
+                    title={item.title}
+                    onClick={() => onLensViewChange?.(item.id)}
+                  >
+                    {item.label}
+                  </Button>
+                );
+              })}
+            </fieldset>
+          )}
+
           {onOpenCommandPalette && (
             <Button
               type="button"
@@ -461,6 +538,7 @@ export function StudioHeader({
               className="h-8 gap-1.5 px-2.5 text-xs text-muted-foreground hover:text-foreground"
               onClick={onOpenCommandPalette}
               aria-label="Search flows, steps, rules, and inputs"
+              title="Search flows, steps, rules, and inputs (⌘K)"
             >
               <Search aria-hidden="true" className="h-3.5 w-3.5" />
               <span>Search</span>
@@ -473,22 +551,42 @@ export function StudioHeader({
             </Button>
           )}
 
-          <div className="flex h-8 items-center gap-2 rounded-md border border-border bg-muted/30 px-2.5">
-            <Switch
-              id={`${uid}-advanced-switch`}
-              checked={isAdvanced}
-              onCheckedChange={handleToggleAdvanced}
-              aria-label="Advanced"
-            />
-            <Label
-              htmlFor={`${uid}-advanced-switch`}
-              className="cursor-pointer select-none text-xs font-medium text-foreground"
-            >
-              Advanced
-            </Label>
-          </div>
+          {isLogicLens && writable && onEditModeChange && (
+            <div className="flex h-8 items-center gap-2 rounded-md border border-border bg-muted/30 px-2.5">
+              <Switch
+                id={`${uid}-edit-switch`}
+                checked={editMode}
+                onCheckedChange={onEditModeChange}
+                aria-label="Edit mode"
+              />
+              <Label
+                htmlFor={`${uid}-edit-switch`}
+                className="flex cursor-pointer select-none items-center gap-1 text-xs font-medium text-foreground"
+              >
+                <Pencil aria-hidden="true" className="h-3 w-3" />
+                Edit
+              </Label>
+            </div>
+          )}
 
-          {isAdvanced ? (
+          {!isExplainLens && (
+            <div className="flex h-8 items-center gap-2 rounded-md border border-border bg-muted/30 px-2.5">
+              <Switch
+                id={`${uid}-advanced-switch`}
+                checked={isAdvanced}
+                onCheckedChange={handleToggleAdvanced}
+                aria-label="Advanced"
+              />
+              <Label
+                htmlFor={`${uid}-advanced-switch`}
+                className="cursor-pointer select-none text-xs font-medium text-foreground"
+              >
+                Advanced
+              </Label>
+            </div>
+          )}
+
+          {isAdvanced && !isExplainLens ? (
             <div className="flex items-center gap-1 pr-0.5">
               <Globe
                 aria-hidden="true"
@@ -500,7 +598,7 @@ export function StudioHeader({
               <Select
                 id={`${uid}-header-tz`}
                 value={timezone}
-                disabled={readOnly}
+                disabled={!canShowAuthoringChrome}
                 searchable
                 searchPlaceholder="Search timezone..."
                 className="h-8"
@@ -531,7 +629,7 @@ export function StudioHeader({
             </Badge>
           )}
 
-          {!readOnly && (
+          {canShowAuthoringChrome && (
             <>
               <Button
                 type="button"
@@ -560,13 +658,14 @@ export function StudioHeader({
             </>
           )}
 
-          {onAutoLayout && !readOnly && isAdvanced && (
+          {onAutoLayout && canShowAuthoringChrome && isAdvanced && (
             <Button
               type="button"
               size="sm"
               variant="outline"
               className="h-8 px-2.5 text-xs"
               onClick={() => void onAutoLayout()}
+              title="Auto-layout graph"
             >
               <LayoutGrid aria-hidden="true" className="mr-1 h-3.5 w-3.5" />
               Auto-Layout
@@ -580,6 +679,7 @@ export function StudioHeader({
                 size="sm"
                 variant="outline"
                 className="h-8 gap-1 px-2.5 text-xs"
+                title="Share or export"
               >
                 Export
                 <ChevronDown
@@ -591,9 +691,11 @@ export function StudioHeader({
             <DropdownMenuContent align="end">
               <DropdownMenuItem onSelect={() => void handleGenerateShareUrl()}>
                 <Link2 aria-hidden="true" className="h-3.5 w-3.5" />
-                {isAdvanced ? "Share #pako" : "Copy shareable link"}
+                {isAdvanced && !isExplainLens
+                  ? "Share #pako"
+                  : "Copy shareable link"}
               </DropdownMenuItem>
-              {isAdvanced && (
+              {isAdvanced && !isExplainLens && (
                 <DropdownMenuItem onSelect={handleExportQa}>
                   <Download aria-hidden="true" className="h-3.5 w-3.5" />
                   Export QA Pack
@@ -602,27 +704,29 @@ export function StudioHeader({
             </DropdownMenuContent>
           </DropdownMenu>
 
-          {onSave && (
+          {onSave && canShowAuthoringChrome && (
             <Button
               type="button"
               size="sm"
               variant="secondary"
               className="h-8 px-3 text-xs"
-              disabled={readOnly || saving}
+              disabled={saving}
               onClick={() => void handleSave()}
+              title="Save flow document"
             >
               <Save aria-hidden="true" className="mr-1 h-3.5 w-3.5" />
               {saving ? "Saving..." : "Save"}
             </Button>
           )}
 
-          {onPublish && (
+          {onPublish && canShowAuthoringChrome && (
             <Button
               type="button"
               size="sm"
               className="h-8 px-3 text-xs"
-              disabled={readOnly || publishing || errorCount > 0}
+              disabled={publishing || errorCount > 0}
               onClick={() => void handlePublish()}
+              title="Publish flow document"
             >
               <Rocket aria-hidden="true" className="mr-1 h-3.5 w-3.5" />
               {publishing ? "Publishing..." : "Publish"}
@@ -692,7 +796,7 @@ export function StudioHeader({
             value={shareUrl}
             className="h-8 font-mono text-[11px]"
           />
-          {!readOnly && isAdvanced && (
+          {canShowAuthoringChrome && isAdvanced && (
             <div className="flex flex-wrap items-center gap-1.5">
               <Input
                 aria-label="Import #pako URL"

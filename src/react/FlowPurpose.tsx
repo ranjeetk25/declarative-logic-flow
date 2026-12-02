@@ -1,12 +1,14 @@
-import { ChevronDown } from "lucide-react";
+import { ChevronDown, RefreshCw } from "lucide-react";
 import * as React from "react";
 import {
   type FactCatalog,
   type LogicDocument,
   type LogicStateNode,
   type OutputFieldSummary,
+  computeLogicHash,
   formatFactLabel,
   humanizeIdentifier,
+  resolveSubflowDocument,
   summarizeFlowContract,
 } from "../core";
 import { pluralize } from "./studioState";
@@ -31,6 +33,9 @@ export interface FlowPurposeProps {
   catalog: FactCatalog;
   subflows?: LogicStudioProps["subflows"];
   advancedMode?: boolean;
+  readOnly?: boolean;
+  onRepinSubflow?: (stateId: string, newHash: string) => void;
+  onSelectState?: (stateId: string) => void;
 }
 
 function stateTargets(state: LogicStateNode): string[] {
@@ -86,6 +91,9 @@ export function FlowPurpose({
   catalog,
   subflows,
   advancedMode = false,
+  readOnly = true,
+  onRepinSubflow,
+  onSelectState,
 }: FlowPurposeProps): React.JSX.Element {
   const summary = React.useMemo(
     () => summarizeFlowContract(document, catalog, subflows),
@@ -140,10 +148,37 @@ export function FlowPurpose({
     [summary.steps],
   );
 
+  const driftedSubflows = React.useMemo(() => {
+    if (!subflows) return [];
+    const list: Array<{
+      stateId: string;
+      stepLabel: string;
+      childName: string;
+      pinnedHash: string;
+      currentHash: string;
+    }> = [];
+    for (const [stateId, state] of Object.entries(document.logic.states)) {
+      if (state.kind !== "subflow" || !state.flowRef.pinnedLogicHash) continue;
+      const child = resolveSubflowDocument(state.flowRef, subflows);
+      if (!child) continue;
+      const currentHash = computeLogicHash(child.logic);
+      if (currentHash !== state.flowRef.pinnedLogicHash) {
+        list.push({
+          stateId,
+          stepLabel: state.label?.trim() || humanizeIdentifier(stateId),
+          childName: child.name || state.flowRef.flowId,
+          pinnedHash: state.flowRef.pinnedLogicHash,
+          currentHash,
+        });
+      }
+    }
+    return list;
+  }, [document.logic.states, subflows]);
+
   const outputNoun = inferPrimaryOutputNoun(summary.primaryOutputs);
   const outputSummaryLabel =
     advancedMode && summary.legacyOutputs.length > 0
-      ? `${pluralize(summary.primaryOutputs.length, outputNoun)} + ${pluralize(summary.legacyOutputs.length, "legacy system value")} (not shown to students)`
+      ? `${pluralize(summary.primaryOutputs.length, outputNoun)} + ${pluralize(summary.legacyOutputs.length, "legacy system value")} (internal only)`
       : pluralize(summary.primaryOutputs.length, outputNoun);
 
   const previewCount = 4;
@@ -171,7 +206,74 @@ export function FlowPurpose({
             </Badge>
           )}
           <Badge variant="secondary">{outputSummaryLabel}</Badge>
+          {document.meta?.owner && (
+            <Badge variant="outline">Owner: {document.meta.owner}</Badge>
+          )}
+          {document.meta?.approvedBy && (
+            <Badge variant="outline">
+              Approved by: {document.meta.approvedBy}
+            </Badge>
+          )}
+          {document.meta?.source && (
+            <Badge variant="outline">Source: {document.meta.source}</Badge>
+          )}
         </div>
+
+        {advancedMode && driftedSubflows.length > 0 && (
+          <div className="space-y-2 rounded-md border border-amber-500/40 bg-amber-500/5 p-3 text-xs">
+            <div className="font-semibold text-foreground">
+              Pin Drift detected on {pluralize(driftedSubflows.length, "step")}
+            </div>
+            <p className="text-muted-foreground">
+              The referenced child flow has changed since this parent flow
+              pinned its logic version.
+            </p>
+            <ul className="space-y-1.5">
+              {driftedSubflows.map((item) => (
+                <li
+                  key={item.stateId}
+                  className="flex flex-wrap items-center justify-between gap-2"
+                >
+                  <span className="min-w-0">
+                    <span className="font-medium text-foreground">
+                      {item.stepLabel}
+                    </span>{" "}
+                    <span className="text-muted-foreground">
+                      ({item.childName})
+                    </span>
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {onSelectState && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        className="h-7 px-2 text-xs"
+                        onClick={() => onSelectState(item.stateId)}
+                      >
+                        Inspect step
+                      </Button>
+                    )}
+                    {!readOnly && onRepinSubflow && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-7 gap-1 px-2 text-xs"
+                        onClick={() =>
+                          onRepinSubflow(item.stateId, item.currentHash)
+                        }
+                      >
+                        <RefreshCw aria-hidden="true" className="h-3 w-3" />
+                        Re-pin to current child
+                      </Button>
+                    )}
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
 
         <dl className="grid gap-4 sm:grid-cols-3">
           <div className="min-w-0">
@@ -253,7 +355,7 @@ export function FlowPurpose({
                   <div className="space-y-1.5 rounded-md border border-border bg-muted/30 p-2 text-xs">
                     <div className="font-medium text-muted-foreground">
                       Legacy system values ({summary.legacyOutputs.length}) —
-                      not shown to students
+                      internal only
                     </div>
                     <ul className="space-y-1.5">
                       {summary.legacyOutputs.map((out) => (
@@ -267,7 +369,7 @@ export function FlowPurpose({
                           </span>
                           <Badge variant="warning" className="text-[10px]">
                             {out.legacyNote ??
-                              "Old system value, not shown to students"}
+                              "Legacy system value (internal only)"}
                           </Badge>
                         </li>
                       ))}
@@ -283,7 +385,7 @@ export function FlowPurpose({
                       >
                         <span className="truncate">
                           Legacy system values ({summary.legacyOutputs.length})
-                          — not shown to students
+                          — internal only
                         </span>
                         <ChevronDown
                           aria-hidden="true"
@@ -303,7 +405,7 @@ export function FlowPurpose({
                             </span>
                             <Badge variant="outline" className="text-[10px]">
                               {out.legacyNote ??
-                                "Old system value, not shown to students"}
+                                "Legacy system value (internal only)"}
                             </Badge>
                           </li>
                         ))}

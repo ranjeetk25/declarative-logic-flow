@@ -15,12 +15,20 @@ import {
   type LogicStateNode,
   type OutputFieldSummary,
   type RowTrace,
+  type RuleAssignmentSummary,
   type RuleTrace,
   type StateTraceStep,
+  type StepTransition,
   canonicalizeJson,
   describeConditionNode,
+  describeDerivedExpr,
+  describeRuleAssignments,
+  describeRuleThenSentence,
+  evaluateFlow,
   factNamespaceOf,
   formatFactLabel,
+  formatOrdinal,
+  formatOutputValueDisplay,
   humanizeIdentifier,
   isSensitiveFact,
   parseToEpochMs,
@@ -28,6 +36,7 @@ import {
   summarizeFlowContract,
   toCalendarDateString,
 } from "../core";
+import { formatOutputLabel, formatStateLabel } from "./displayLabels";
 import {
   type DeadlineCountdownInfo,
   formatDeadlineCountdown,
@@ -444,14 +453,10 @@ export function validateFactInputs(params: {
 export function cleanStepDisplayName(rawLabel: string): string {
   const trimmed = rawLabel.trim();
   if (!trimmed) return "Step";
-  const strippedPrefix = trimmed.replace(/^Fee deadline:\s*/i, "");
-  if (
-    /^[a-z][a-zA-Z0-9._-]+$/.test(strippedPrefix) &&
-    !strippedPrefix.includes(" ")
-  ) {
-    return humanizeIdentifier(strippedPrefix);
+  if (/^[a-z][a-zA-Z0-9._-]+$/.test(trimmed) && !trimmed.includes(" ")) {
+    return humanizeIdentifier(trimmed);
   }
-  return strippedPrefix;
+  return trimmed;
 }
 
 export function formatUsedBySummary(
@@ -541,6 +546,29 @@ export function formatFactDisplayValue(
   return JSON.stringify(value);
 }
 
+export function formatOutcomeDisplayValue(
+  value: unknown,
+  key: string,
+  doc: Pick<LogicDocument, "interface">,
+  catalog: FactCatalog,
+  timezone?: string,
+): string {
+  const definitions = doc.interface.outputDefs;
+  const authoredValues =
+    definitions && Object.hasOwn(definitions, key)
+      ? definitions[key]?.allowedValues
+      : undefined;
+  const factValues = catalog.facts[key]?.allowedValues;
+  if (
+    [authoredValues, factValues].some((values) =>
+      values?.some((option) => option.value === value),
+    )
+  ) {
+    return formatOutputValueDisplay(key, value, doc, catalog).label;
+  }
+  return formatFactDisplayValue(value, key, catalog, timezone);
+}
+
 export function formatLeafOperatorPlain(leaf: LeafTrace): string {
   switch (leaf.op) {
     case "isSet":
@@ -612,21 +640,6 @@ const WEEKDAY_LONG = [
   "Friday",
   "Saturday",
 ] as const;
-
-function formatOrdinal(n: number): string {
-  const mod100 = n % 100;
-  if (mod100 >= 11 && mod100 <= 13) return `${n}th`;
-  switch (n % 10) {
-    case 1:
-      return `${n}st`;
-    case 2:
-      return `${n}nd`;
-    case 3:
-      return `${n}rd`;
-    default:
-      return `${n}th`;
-  }
-}
 
 export interface DateAnchorLink {
   anchorFactId: string;
@@ -753,6 +766,11 @@ export function explainDerivedDateExpression(params: {
 }): DateAnchorLink | null {
   const { expr, snapshot, derivedValues, computeMap, catalog, timezone } =
     params;
+  const endOfDayLabel = " (end of day)";
+  const describeEndOfDay = (summary: string, endOfDay?: boolean) =>
+    endOfDay && !summary.endsWith(endOfDayLabel)
+      ? `${summary}${endOfDayLabel}`
+      : summary;
 
   const buildAnchorInfo = (factId: string) => {
     const entry = resolveSnapshotFactEntry(snapshot, factId, derivedValues);
@@ -797,10 +815,19 @@ export function explainDerivedDateExpression(params: {
       rawDays !== null ? rawDays * (expr.direction ?? 1) : null;
 
     if (nestedCompute && (signedDays === 0 || signedDays === null)) {
-      return explainDerivedDateExpression({
+      const nested = explainDerivedDateExpression({
         ...params,
         expr: nestedCompute,
       });
+      return (
+        nested && {
+          ...nested,
+          formulaSummary: describeEndOfDay(
+            nested.formulaSummary,
+            expr.endOfDay,
+          ),
+        }
+      );
     }
 
     const base = buildAnchorInfo(expr.fact);
@@ -811,7 +838,10 @@ export function explainDerivedDateExpression(params: {
         ...base,
         offsetDays: null,
         connectorLabel: "offset",
-        formulaSummary: `${base.anchorLabel}${dateSuffix}`,
+        formulaSummary: describeEndOfDay(
+          `${base.anchorLabel}${dateSuffix}`,
+          expr.endOfDay,
+        ),
       };
     }
 
@@ -820,7 +850,10 @@ export function explainDerivedDateExpression(params: {
         ...base,
         offsetDays: 0,
         connectorLabel: "same day",
-        formulaSummary: `${base.anchorLabel}${dateSuffix}`,
+        formulaSummary: describeEndOfDay(
+          `${base.anchorLabel}${dateSuffix}`,
+          expr.endOfDay,
+        ),
       };
     }
 
@@ -830,7 +863,10 @@ export function explainDerivedDateExpression(params: {
       ...base,
       offsetDays: signedDays,
       connectorLabel: `${signSymbol}${absDays}d`,
-      formulaSummary: `${base.anchorLabel}${dateSuffix} ${signSymbol} ${pluralize(absDays, "day")}`,
+      formulaSummary: describeEndOfDay(
+        `${base.anchorLabel}${dateSuffix} ${signSymbol} ${pluralize(absDays, "day")}`,
+        expr.endOfDay,
+      ),
     };
   }
 
@@ -846,7 +882,10 @@ export function explainDerivedDateExpression(params: {
       ...base,
       offsetDays: null,
       connectorLabel: connector,
-      formulaSummary: `${base.anchorLabel}${dateSuffix} → ${occ > 1 ? `${formatOrdinal(occ)} ${dayLong}` : `next ${dayLong}`}`,
+      formulaSummary: describeEndOfDay(
+        `${base.anchorLabel}${dateSuffix} → ${occ > 1 ? `${formatOrdinal(occ)} ${dayLong}` : `next ${dayLong}`}`,
+        expr.endOfDay,
+      ),
     };
   }
 
@@ -895,6 +934,10 @@ export interface SkippedRuleDetail {
   matched: boolean;
   selected: boolean;
   leaves: readonly LeafTrace[];
+  whenSummary?: string;
+  thenSummary?: string;
+  assignments?: readonly RuleAssignmentSummary[];
+  sourceAnchor?: string;
 }
 
 export interface RuleChipItem {
@@ -926,6 +969,8 @@ export interface UnifiedStepRow {
   formattedPrimaryValue: string;
   countdown: DeadlineCountdownInfo | null;
   whySummary: string;
+  thenSummary?: string;
+  becauseLine?: string;
   anchorLink: DateAnchorLink | null;
   allEvaluatedRules: readonly SkippedRuleDetail[];
   skippedHigherPriorityRules: readonly SkippedRuleDetail[];
@@ -973,26 +1018,45 @@ function mapChildSnapshot(
   return { db: nextDb, req: nextReq };
 }
 
-function buildTracesBreakdown(
-  entries: readonly (RuleTrace | RowTrace)[],
-  astLabelsById: ReadonlyMap<string, string>,
-): {
+function buildTracesBreakdown(params: {
+  entries: readonly (RuleTrace | RowTrace)[];
+  astItemsById: ReadonlyMap<
+    string,
+    BranchRule | DecisionTableRow | StepTransition
+  >;
+  flowDoc: LogicDocument;
+  catalog: FactCatalog;
+  advancedMode: boolean;
+}): {
   chips: RuleChipItem[];
   allRules: SkippedRuleDetail[];
   skippedHigherPriority: SkippedRuleDetail[];
   bypassedLowerPriority: SkippedRuleDetail[];
   selectedIndex: number | null;
 } {
+  const { entries, astItemsById, flowDoc, catalog, advancedMode } = params;
   const chips: RuleChipItem[] = [];
   const allRules: SkippedRuleDetail[] = [];
   let selectedIdx: number | null = null;
+  const style = advancedMode ? "technical" : "plain";
+  const describeOpts = {
+    style,
+    outputDefs: flowDoc.interface.outputDefs,
+  } as const;
 
   entries.forEach((entry, i) => {
     const id = "ruleId" in entry ? entry.ruleId : entry.rowId;
     const skipped = "skipped" in entry && entry.skipped === true;
     const leaves = "leafTraces" in entry ? entry.leafTraces : entry.cellTraces;
+    const astItem = astItemsById.get(id);
     const label =
-      entry.label || astLabelsById.get(id) || humanizeIdentifier(id);
+      entry.label ||
+      (astItem && "event" in astItem
+        ? astItem.label
+          ? `${astItem.label} (${astItem.event})`
+          : `On ${astItem.event}`
+        : astItem?.label) ||
+      humanizeIdentifier(id);
 
     const chipState: RuleChipItem["state"] = !entry.enabled
       ? "disabled"
@@ -1005,6 +1069,55 @@ function buildTracesBreakdown(
     if (entry.selected && selectedIdx === null) {
       selectedIdx = i + 1;
     }
+
+    let whenSummary: string | undefined;
+    if (astItem) {
+      if ("cells" in astItem) {
+        const parts = Object.values(astItem.cells).map((cell) =>
+          describeConditionNode(cell, catalog, describeOpts),
+        );
+        whenSummary = parts.length > 0 ? parts.join(" and ") : "Always matches";
+      } else if ("event" in astItem) {
+        const condText = astItem.when
+          ? ` when ${describeConditionNode(astItem.when, catalog, describeOpts)}`
+          : "";
+        whenSummary = `Event "${astItem.event}"${condText}`;
+      } else if ("when" in astItem) {
+        whenSummary = describeConditionNode(
+          astItem.when,
+          catalog,
+          describeOpts,
+        );
+      }
+    }
+
+    const ruleOutcome = astItem
+      ? {
+          target: astItem.target,
+          output: Object.fromEntries(
+            Object.entries(astItem.output ?? {}).filter(
+              ([key]) => !key.startsWith("appliedRule."),
+            ),
+          ),
+          outputExpressions: Object.fromEntries(
+            Object.entries(astItem.outputExpressions ?? {}).filter(
+              ([key]) => !key.startsWith("appliedRule."),
+            ),
+          ),
+        }
+      : undefined;
+    const assignments = ruleOutcome
+      ? describeRuleAssignments(ruleOutcome, flowDoc, catalog, describeOpts)
+      : undefined;
+    const thenSummary = ruleOutcome
+      ? describeRuleThenSentence(ruleOutcome, flowDoc, catalog, {
+          ...describeOpts,
+          targetLabel: ruleOutcome.target
+            ? formatStateLabel(ruleOutcome.target, flowDoc, advancedMode)
+            : undefined,
+        })
+      : undefined;
+    const sourceAnchor = astItem?.meta?.source;
 
     chips.push({
       index: i + 1,
@@ -1028,6 +1141,10 @@ function buildTracesBreakdown(
       matched: entry.matched,
       selected: entry.selected,
       leaves,
+      ...(whenSummary !== undefined ? { whenSummary } : {}),
+      ...(thenSummary !== undefined ? { thenSummary } : {}),
+      ...(assignments !== undefined ? { assignments } : {}),
+      ...(sourceAnchor !== undefined ? { sourceAnchor } : {}),
     });
   });
 
@@ -1063,6 +1180,7 @@ function analyzeBranchOrTableExecution(params: {
   catalog: FactCatalog;
   clock: { nowIso: string; timezone: string };
   realNowIso?: string;
+  advancedMode?: boolean;
 }): Omit<
   UnifiedStepRow,
   | "stepNumber"
@@ -1085,24 +1203,39 @@ function analyzeBranchOrTableExecution(params: {
     catalog,
     clock,
     realNowIso,
+    advancedMode = false,
   } = params;
   const computeMap = collectComputeAssignmentMap(flowDoc);
   const evalTz = normalizeTimezoneForDisplay(
     clock.timezone || flowDoc.timezone || catalog.defaultTimezone,
   );
+  const style = advancedMode ? "technical" : "plain";
+  const describeOpts = {
+    style,
+    outputDefs: flowDoc.interface.outputDefs,
+  } as const;
 
   const astItems: readonly (BranchRule | DecisionTableRow)[] =
     state.kind === "branch" ? state.rules : state.rows;
-  const astLabelsById = new Map<string, string>();
+  const astItemsById = new Map<
+    string,
+    BranchRule | DecisionTableRow | StepTransition
+  >();
   for (const item of astItems) {
-    if (item.label) astLabelsById.set(item.id, item.label);
+    astItemsById.set(item.id, item);
   }
 
   const rawTraces: readonly (RuleTrace | RowTrace)[] =
     (state.kind === "branch" ? stepTrace?.ruleTraces : stepTrace?.rowTraces) ??
     [];
 
-  const breakdown = buildTracesBreakdown(rawTraces, astLabelsById);
+  const breakdown = buildTracesBreakdown({
+    entries: rawTraces,
+    astItemsById,
+    flowDoc,
+    catalog,
+    advancedMode,
+  });
 
   const matchedItemId =
     state.kind === "branch"
@@ -1145,9 +1278,9 @@ function analyzeBranchOrTableExecution(params: {
 
   const candidateKeys = [
     ...new Set([
-      ...preferredPrimaryKeys,
       ...Object.keys(combinedExprs),
       ...Object.keys(combinedStatic),
+      ...preferredPrimaryKeys,
     ]),
   ];
 
@@ -1157,7 +1290,7 @@ function analyzeBranchOrTableExecution(params: {
         !isDiagnosticRuleOutputKey(k, candidateKeys, contractOutputsByKey) &&
         contractOutputsByKey.get(k)?.audience !== "legacy",
     ) ??
-    preferredPrimaryKeys[0] ??
+    preferredPrimaryKeys.find((key) => !key.startsWith("appliedRule.")) ??
     null;
 
   const diagnosticKey = candidateKeys.find((k) =>
@@ -1203,10 +1336,15 @@ function analyzeBranchOrTableExecution(params: {
 
   const outputMeta =
     primaryKey !== null ? contractOutputsByKey.get(primaryKey) : undefined;
+  const outputDef =
+    primaryKey !== null
+      ? flowDoc.interface.outputDefs?.[primaryKey]
+      : undefined;
   const factMeta = primaryKey !== null ? catalog.facts[primaryKey] : undefined;
 
   const primaryIsDate = Boolean(
     outputMeta?.valueType === "date" ||
+      outputDef?.valueType === "date" ||
       factMeta?.valueType === "date" ||
       anchorLink !== null ||
       (typeof primaryValue === "string" &&
@@ -1222,32 +1360,79 @@ function analyzeBranchOrTableExecution(params: {
     ? "—"
     : primaryKey === null
       ? matchedAstItem?.target
-        ? cleanStepDisplayName(
-            flowDoc.logic.states[matchedAstItem.target]?.label ||
-              humanizeIdentifier(matchedAstItem.target),
-          )
+        ? formatStateLabel(matchedAstItem.target, flowDoc, advancedMode)
         : "Completed"
       : primaryValue === null || primaryValue === undefined
         ? "Not applicable"
         : countdown
           ? countdown.formattedDate
-          : formatFactDisplayValue(primaryValue, primaryKey, catalog, evalTz);
+          : formatOutcomeDisplayValue(
+              primaryValue,
+              primaryKey,
+              flowDoc,
+              catalog,
+              evalTz,
+            );
 
   let whySummary = "—";
   if (stepTrace) {
     if (anchorLink) {
       whySummary = anchorLink.formulaSummary;
+    } else if (winningExpr) {
+      whySummary = describeDerivedExpr(winningExpr, catalog, describeOpts).text;
     } else if (primaryValue === null) {
       whySummary = "No rule conditions matched current inputs";
     } else if (matchedAstItem && "when" in matchedAstItem) {
-      whySummary = describeConditionNode(matchedAstItem.when, catalog);
+      whySummary = describeConditionNode(
+        matchedAstItem.when,
+        catalog,
+        describeOpts,
+      );
     } else if (matchedAstItem && "cells" in matchedAstItem) {
       const parts = Object.values(matchedAstItem.cells).map((c) =>
-        describeConditionNode(c, catalog),
+        describeConditionNode(c, catalog, describeOpts),
       );
       whySummary = parts.length > 0 ? parts.join(" and ") : "Matched table row";
     } else {
       whySummary = "Fallback outcome";
+    }
+  }
+
+  const thenSummary = stepTrace
+    ? matchedAstItem
+      ? describeRuleThenSentence(
+          {
+            target: matchedAstItem.target,
+            output: matchedAstItem.output,
+            outputExpressions: matchedAstItem.outputExpressions,
+          },
+          flowDoc,
+          catalog,
+          describeOpts,
+        )
+      : describeRuleThenSentence(
+          {
+            target: state.defaultTarget,
+            output: state.defaultOutput,
+            outputExpressions: state.defaultOutputExpressions,
+          },
+          flowDoc,
+          catalog,
+          describeOpts,
+        )
+    : undefined;
+
+  let becauseLine: string | undefined;
+  if (stepTrace) {
+    if (breakdown.selectedIndex !== null) {
+      const selectedDetail = breakdown.allRules[breakdown.selectedIndex - 1];
+      const reasonText =
+        selectedDetail?.whenSummary || whySummary || matchedRuleLabel;
+      becauseLine = `because ${reasonText} (rule ${breakdown.selectedIndex})`;
+    } else if (rawTraces.length > 0) {
+      becauseLine = "because fallback rule applied";
+    } else {
+      becauseLine = "because default path applied";
     }
   }
 
@@ -1261,13 +1446,15 @@ function analyzeBranchOrTableExecution(params: {
     ruleChipStrip: breakdown.chips,
     primaryOutputKey: primaryKey,
     primaryOutputLabel: primaryKey
-      ? outputMeta?.label || formatFactLabel(primaryKey, catalog)
+      ? formatOutputLabel(primaryKey, flowDoc, catalog, outputMeta?.label)
       : null,
     primaryValue,
     primaryIsDate,
     formattedPrimaryValue,
     countdown,
     whySummary,
+    ...(thenSummary !== undefined ? { thenSummary } : {}),
+    ...(becauseLine !== undefined ? { becauseLine } : {}),
     anchorLink,
     allEvaluatedRules: breakdown.allRules,
     skippedHigherPriorityRules: breakdown.skippedHigherPriority,
@@ -1284,6 +1471,7 @@ export function extractUnifiedStepRows(params: {
   clock: { nowIso: string; timezone: string };
   realNowIso?: string;
   contractSummary?: FlowContractSummary;
+  advancedMode?: boolean;
 }): UnifiedStepRow[] {
   const {
     doc,
@@ -1293,6 +1481,7 @@ export function extractUnifiedStepRows(params: {
     evaluationResult,
     clock,
     realNowIso,
+    advancedMode = false,
   } = params;
 
   const contract =
@@ -1350,13 +1539,8 @@ export function extractUnifiedStepRows(params: {
     const stepContract = contract.steps.find((s) => s.stateId === stateId);
     const preferredPrimaryKeys = stepContract?.primaryOutputKeys ?? [];
 
-    const resolveFriendlyStepLabel = (): string => {
-      if (state.label) return cleanStepDisplayName(state.label);
-      if (stateId === "pick")
-        return cleanStepDisplayName(doc.name || "Select rule");
-      if (stateId === "calculate") return "Prepare default values";
-      return cleanStepDisplayName(humanizeIdentifier(stateId));
-    };
+    const resolveFriendlyStepLabel = () =>
+      formatStateLabel(stateId, doc, advancedMode);
 
     if (state.kind === "subflow") {
       const childDoc = resolveSubflowDocument(state.flowRef, subflows);
@@ -1376,9 +1560,9 @@ export function extractUnifiedStepRows(params: {
         }
 
         const childPrimaryKeys =
-          preferredPrimaryKeys.length > 0
-            ? preferredPrimaryKeys
-            : childContract.primaryOutputs.map((o) => o.key);
+          childContract.primaryOutputs.length > 0
+            ? childContract.primaryOutputs.map((o) => o.key)
+            : preferredPrimaryKeys;
 
         const childSnapshot = mapChildSnapshot(
           snapshot,
@@ -1415,14 +1599,16 @@ export function extractUnifiedStepRows(params: {
             catalog,
             clock,
             realNowIso,
+            advancedMode,
           });
 
           rows.push({
             stepNumber: idx + 1,
             stateId,
-            stepLabel: cleanStepDisplayName(
-              state.label || childDoc.name || humanizeIdentifier(stateId),
-            ),
+            stepLabel:
+              state.label?.trim() ||
+              childDoc.name?.trim() ||
+              resolveFriendlyStepLabel(),
             kind: "subflow",
             childFlowId: state.flowRef.flowId,
             childFlowVersion: state.flowRef.version,
@@ -1467,7 +1653,7 @@ export function extractUnifiedStepRows(params: {
         ruleChipStrip: [],
         primaryOutputKey: stubPrimaryKey,
         primaryOutputLabel: stubPrimaryKey
-          ? formatFactLabel(stubPrimaryKey, catalog)
+          ? formatOutputLabel(stubPrimaryKey, doc, catalog)
           : null,
         primaryValue: stubVal,
         primaryIsDate: stubCountdown !== null,
@@ -1475,10 +1661,11 @@ export function extractUnifiedStepRows(params: {
           ? "—"
           : stubCountdown
             ? stubCountdown.formattedDate
-            : stubVal !== undefined
-              ? formatFactDisplayValue(
+            : stubVal !== undefined && stubPrimaryKey !== null
+              ? formatOutcomeDisplayValue(
                   stubVal,
-                  stubPrimaryKey ?? undefined,
+                  stubPrimaryKey,
+                  doc,
                   catalog,
                   evalTz,
                 )
@@ -1509,6 +1696,7 @@ export function extractUnifiedStepRows(params: {
         catalog,
         clock,
         realNowIso,
+        advancedMode,
       });
       rows.push({
         stepNumber: idx + 1,
@@ -1568,15 +1756,14 @@ export function extractUnifiedStepRows(params: {
       const matchedTr = state.transitions.find(
         (t) => t.id === traceStep?.matchedRuleId,
       );
-      const breakdown = buildTracesBreakdown(
-        traceStep?.ruleTraces ?? [],
-        new Map(
-          state.transitions.map((t) => [
-            t.id,
-            t.label ? `${t.label} (${t.event})` : `On ${t.event}`,
-          ]),
-        ),
-      );
+      const breakdown = buildTracesBreakdown({
+        entries: traceStep?.ruleTraces ?? [],
+        astItemsById: new Map(state.transitions.map((t) => [t.id, t])),
+        flowDoc: doc,
+        catalog,
+        advancedMode,
+      });
+      const style = advancedMode ? "technical" : "plain";
       rows.push({
         stepNumber: idx + 1,
         stateId,
@@ -1600,14 +1787,11 @@ export function extractUnifiedStepRows(params: {
         formattedPrimaryValue: !traceStep
           ? "—"
           : matchedTr
-            ? cleanStepDisplayName(
-                doc.logic.states[matchedTr.target]?.label ||
-                  humanizeIdentifier(matchedTr.target),
-              )
+            ? formatStateLabel(matchedTr.target, doc, advancedMode)
             : "Waiting",
         countdown: null,
         whySummary: matchedTr?.when
-          ? describeConditionNode(matchedTr.when, catalog)
+          ? describeConditionNode(matchedTr.when, catalog, { style })
           : matchedTr
             ? `Triggered by ${matchedTr.event}`
             : "Awaiting step transition event",
@@ -1718,6 +1902,7 @@ export interface OutcomeImpactDiff {
 }
 
 export function diffOutcomeImpacts(params: {
+  doc?: LogicDocument;
   beforeSteps: readonly UnifiedStepRow[];
   afterSteps: readonly UnifiedStepRow[];
   primaryOutputs: readonly OutputFieldSummary[];
@@ -1727,6 +1912,7 @@ export function diffOutcomeImpacts(params: {
   timezone: string;
 }): OutcomeImpactDiff[] {
   const {
+    doc,
     beforeSteps,
     afterSteps,
     primaryOutputs,
@@ -1740,6 +1926,7 @@ export function diffOutcomeImpacts(params: {
   const seenKeys = new Set<string>();
 
   for (const out of primaryOutputs) {
+    if (out.key.startsWith("appliedRule.")) continue;
     seenKeys.add(out.key);
     const bVal = beforeOutcome[out.key];
     const aVal = afterOutcome[out.key];
@@ -1757,9 +1944,15 @@ export function diffOutcomeImpacts(params: {
 
     impacts.push({
       key: out.key,
-      label: out.label || formatFactLabel(out.key, catalog),
-      beforeDisplay: formatFactDisplayValue(bVal, out.key, catalog, timezone),
-      afterDisplay: formatFactDisplayValue(aVal, out.key, catalog, timezone),
+      label: doc
+        ? formatOutputLabel(out.key, doc, catalog, out.label)
+        : out.label || formatFactLabel(out.key, catalog),
+      beforeDisplay: doc
+        ? formatOutcomeDisplayValue(bVal, out.key, doc, catalog, timezone)
+        : formatFactDisplayValue(bVal, out.key, catalog, timezone),
+      afterDisplay: doc
+        ? formatOutcomeDisplayValue(aVal, out.key, doc, catalog, timezone)
+        : formatFactDisplayValue(aVal, out.key, catalog, timezone),
       ruleChanged,
       beforeRuleLabel: bStep?.matchedRuleLabel ?? null,
       afterRuleLabel: aStep?.matchedRuleLabel ?? null,
@@ -1767,4 +1960,411 @@ export function diffOutcomeImpacts(params: {
   }
 
   return impacts;
+}
+
+// ============================================================================
+// Plain-Language Explanation Cards, "Because" Lines & Counterfactuals
+// ============================================================================
+
+export interface ResultExplanationCard {
+  outputKey: string;
+  outputLabel: string;
+  rawValue: unknown;
+  formattedValue: string;
+  rawCode?: string;
+  countdown: DeadlineCountdownInfo | null;
+  stepStateId?: string;
+  stepLabel?: string;
+  becauseLine: string;
+  counterfactualLine?: string;
+  formulaSummary?: string;
+}
+
+export function buildBecauseLine(params: {
+  stepRow?: UnifiedStepRow;
+  doc: LogicDocument;
+  catalog: FactCatalog;
+  advancedMode?: boolean;
+}): string {
+  const { stepRow, doc } = params;
+  if (stepRow?.becauseLine) {
+    return stepRow.becauseLine;
+  }
+  if (stepRow && stepRow.matchedRuleIndex !== null) {
+    const selectedRule =
+      stepRow.allEvaluatedRules[stepRow.matchedRuleIndex - 1];
+    const reason =
+      selectedRule?.whenSummary ||
+      (stepRow.whySummary !== "—" ? stepRow.whySummary : undefined) ||
+      stepRow.matchedRuleLabel;
+    return `because ${reason} (rule ${stepRow.matchedRuleIndex})`;
+  }
+  if (stepRow?.matchedRuleLabel === "No rule matched (fallback)") {
+    return "because fallback rule applied";
+  }
+  if (stepRow?.reached) {
+    return stepRow.whySummary && stepRow.whySummary !== "—"
+      ? `because ${stepRow.whySummary}`
+      : "because default path applied";
+  }
+  return doc.description?.trim()
+    ? `because ${doc.description.trim()}`
+    : "because default path applied";
+}
+
+function serializeOutcomeValue(val: unknown): string {
+  if (val === undefined) return "__undefined__";
+  return canonicalizeJson(val);
+}
+
+function shiftDateStringDays(
+  value: unknown,
+  days: number,
+  timezone: string,
+): string | null {
+  const epochMs =
+    value !== undefined && value !== null
+      ? parseToEpochMs(value, timezone)
+      : null;
+  if (epochMs === null) return null;
+  return toCalendarDateString(epochMs + days * 86_400_000, timezone) || null;
+}
+
+/**
+ * Generically test single-fact perturbations driven solely by `FactCatalog` metadata
+ * and trace leaves, returning `"Would change to <newValue> if <Fact Label> were <alt>"`
+ * when a single change alters `outputKey`.
+ */
+export function computeCounterfactualLine(params: {
+  doc: LogicDocument;
+  catalog: FactCatalog;
+  subflows?: Readonly<Record<string, LogicDocument>>;
+  snapshot: FactSnapshot;
+  clock: { nowIso: string; timezone: string };
+  outputKey: string;
+  currentValue: unknown;
+  matchedStep?: UnifiedStepRow;
+  evaluationResult: EvaluationResult | null;
+}): string | undefined {
+  const {
+    doc,
+    catalog,
+    subflows,
+    snapshot,
+    clock,
+    outputKey,
+    currentValue,
+    matchedStep,
+    evaluationResult,
+  } = params;
+
+  if (!evaluationResult) return undefined;
+
+  const evalTz = normalizeTimezoneForDisplay(
+    clock.timezone || doc.timezone || catalog.defaultTimezone,
+  );
+  const currentSerialized = serializeOutcomeValue(currentValue);
+
+  const orderedFacts: string[] = [];
+  const seenFacts = new Set<string>();
+  const pushFact = (factId: string | undefined) => {
+    if (
+      !factId ||
+      isForbiddenObjectKey(factId) ||
+      factNamespaceOf(factId) === "derived" ||
+      seenFacts.has(factId)
+    ) {
+      return;
+    }
+    const def = catalog.facts[factId];
+    if (isSensitiveFact(def)) return;
+    seenFacts.add(factId);
+    orderedFacts.push(factId);
+  };
+
+  if (matchedStep) {
+    const selected = matchedStep.allEvaluatedRules.find((r) => r.selected);
+    if (selected) {
+      for (const leaf of selected.leaves) pushFact(leaf.fact);
+    }
+    for (const rule of matchedStep.skippedHigherPriorityRules) {
+      for (const leaf of rule.leaves) pushFact(leaf.fact);
+    }
+    for (const rule of matchedStep.allEvaluatedRules) {
+      for (const leaf of rule.leaves) pushFact(leaf.fact);
+    }
+  }
+
+  for (const factId of doc.interface.inputs) pushFact(factId);
+  for (const factId of doc.logic.variables.req) pushFact(factId);
+  for (const factId of doc.logic.variables.db) pushFact(factId);
+
+  for (const factId of orderedFacts.slice(0, 20)) {
+    const def = catalog.facts[factId];
+    const currentEntry = resolveSnapshotFactEntry(snapshot, factId);
+    const curVal = currentEntry.exists ? currentEntry.value : undefined;
+    const curCanon = serializeOutcomeValue(curVal);
+
+    const alternatives: Array<{ raw: unknown; display: string }> = [];
+    const seenAlts = new Set<string>();
+    const addAlt = (raw: unknown, display?: string) => {
+      const ser = serializeOutcomeValue(raw);
+      if (ser === curCanon || seenAlts.has(ser)) return;
+      seenAlts.add(ser);
+      alternatives.push({
+        raw,
+        display:
+          display ?? formatFactDisplayValue(raw, factId, catalog, evalTz),
+      });
+    };
+
+    if (def?.valueType === "boolean" || typeof curVal === "boolean") {
+      if (curVal === true) {
+        addAlt(false, "No");
+      } else if (curVal === false) {
+        addAlt(true, "Yes");
+      } else {
+        addAlt(true, "Yes");
+        addAlt(false, "No");
+      }
+    } else if (def?.allowedValues && def.allowedValues.length > 0) {
+      for (const opt of def.allowedValues) {
+        addAlt(opt.value, opt.label);
+      }
+      if (def.nullable) {
+        addAlt(null, "Not set");
+      }
+    } else if (def?.valueType === "number" || typeof curVal === "number") {
+      if (typeof curVal === "number" && Number.isFinite(curVal)) {
+        addAlt(curVal === 0 ? 1 : 0);
+        addAlt(curVal + 10);
+        if (curVal > 1) addAlt(Math.max(0, curVal - 10));
+      } else {
+        addAlt(0);
+        addAlt(1);
+        addAlt(100);
+      }
+      if (def?.nullable) addAlt(null, "Not set");
+    } else if (
+      def?.valueType === "date" ||
+      isStrictValidDateValue(curVal, evalTz)
+    ) {
+      if (curVal !== undefined && curVal !== null) {
+        const plus7 = shiftDateStringDays(curVal, 7, evalTz);
+        const minus7 = shiftDateStringDays(curVal, -7, evalTz);
+        if (plus7) addAlt(plus7);
+        if (minus7) addAlt(minus7);
+      } else {
+        const baseDate = shiftDateStringDays(clock.nowIso, 0, evalTz);
+        if (baseDate) addAlt(baseDate);
+      }
+      if (def?.nullable) addAlt(null, "Not set");
+    } else {
+      if (def?.example !== undefined) {
+        addAlt(def.example);
+      }
+      if (curVal !== undefined && curVal !== null) {
+        addAlt(null, "Not set");
+      }
+    }
+
+    for (const alt of alternatives) {
+      const altSnapshot = writeSnapshotFactValue(
+        snapshot,
+        factId,
+        alt.raw,
+        catalog,
+      );
+      try {
+        const altEval = evaluateFlow(
+          doc,
+          {
+            snapshot: altSnapshot,
+            clock,
+            subflows,
+            allowStubs: true,
+          },
+          catalog,
+        );
+        const altOutVal = altEval.outcome[outputKey];
+        if (serializeOutcomeValue(altOutVal) === currentSerialized) {
+          continue;
+        }
+        const altCountdown =
+          altOutVal !== undefined && altOutVal !== null
+            ? formatDeadlineCountdown(altOutVal, clock)
+            : null;
+        const formattedNew =
+          altOutVal === undefined
+            ? "Not set"
+            : altCountdown
+              ? altCountdown.formattedDate
+              : formatOutputValueDisplay(outputKey, altOutVal, doc, catalog)
+                  .label;
+        const factLabel = formatFactLabel(factId, catalog);
+        return `Would change to ${formattedNew} if ${factLabel} were ${alt.display}`;
+      } catch {
+        // Ignore invalid perturbation evaluations.
+      }
+    }
+  }
+
+  return undefined;
+}
+
+export function buildResultExplanationCards(params: {
+  doc: LogicDocument;
+  catalog: FactCatalog;
+  subflows?: Readonly<Record<string, LogicDocument>>;
+  snapshot: FactSnapshot;
+  evaluationResult: EvaluationResult | null;
+  primaryOutputs: readonly OutputFieldSummary[];
+  stepRows: readonly UnifiedStepRow[];
+  clock: { nowIso: string; timezone: string };
+  advancedMode?: boolean;
+}): ResultExplanationCard[] {
+  const {
+    doc,
+    catalog,
+    subflows,
+    snapshot,
+    evaluationResult,
+    primaryOutputs,
+    stepRows,
+    clock,
+    advancedMode = false,
+  } = params;
+
+  return primaryOutputs.map((out) => {
+    const rawValue = evaluationResult?.outcome[out.key];
+    const matchedStep =
+      stepRows.find((r) => r.primaryOutputKey === out.key) ??
+      stepRows.find(
+        (r) => r.reached && out.producedByStateIds.includes(r.stateId),
+      ) ??
+      stepRows.find((r) => r.reached);
+
+    const countdown =
+      rawValue !== undefined && rawValue !== null
+        ? formatDeadlineCountdown(rawValue, clock)
+        : null;
+    const outDisplay = formatOutputValueDisplay(
+      out.key,
+      rawValue,
+      doc,
+      catalog,
+    );
+    const formattedValue =
+      rawValue === undefined
+        ? "Not calculated"
+        : countdown
+          ? countdown.formattedDate
+          : outDisplay.label;
+
+    const becauseLine = buildBecauseLine({
+      stepRow: matchedStep,
+      doc,
+      catalog,
+      advancedMode,
+    });
+
+    const counterfactualLine = evaluationResult
+      ? computeCounterfactualLine({
+          doc,
+          catalog,
+          subflows,
+          snapshot,
+          clock,
+          outputKey: out.key,
+          currentValue: rawValue,
+          matchedStep,
+          evaluationResult,
+        })
+      : undefined;
+
+    return {
+      outputKey: out.key,
+      outputLabel: out.label,
+      rawValue,
+      formattedValue,
+      ...(outDisplay.rawCode !== undefined
+        ? { rawCode: outDisplay.rawCode }
+        : {}),
+      countdown,
+      ...(matchedStep?.stateId ? { stepStateId: matchedStep.stateId } : {}),
+      ...(matchedStep?.stepLabel ? { stepLabel: matchedStep.stepLabel } : {}),
+      becauseLine,
+      ...(counterfactualLine !== undefined ? { counterfactualLine } : {}),
+      ...(matchedStep?.anchorLink?.formulaSummary
+        ? { formulaSummary: matchedStep.anchorLink.formulaSummary }
+        : {}),
+    };
+  });
+}
+
+export function formatExplanationExport(
+  cards: readonly ResultExplanationCard[],
+  flow: Pick<
+    LogicDocument,
+    "id" | "name" | "version" | "description" | "timezone" | "meta"
+  >,
+  clockIso: string,
+  format: "text" | "markdown",
+): string {
+  const versionLabel = `v${flow.version ?? 1}`;
+  const tzLabel = flow.timezone ?? "UTC";
+  const owner = flow.meta?.owner;
+
+  if (format === "markdown") {
+    const lines: string[] = [
+      `# ${flow.name} (${versionLabel})`,
+      "",
+      `- **Evaluated at:** ${clockIso} (${tzLabel})`,
+    ];
+    if (owner) lines.push(`- **Owner:** ${owner}`);
+    if (flow.description?.trim()) {
+      lines.push("", flow.description.trim());
+    }
+    lines.push("", "## Outcomes");
+    if (cards.length === 0) {
+      lines.push("", "_No primary outputs recorded._");
+    } else {
+      for (const card of cards) {
+        const rel = card.countdown ? ` (${card.countdown.relativeLabel})` : "";
+        lines.push("", `### ${card.outputLabel}: ${card.formattedValue}${rel}`);
+        lines.push(`- ${card.becauseLine}`);
+        if (card.formulaSummary) {
+          lines.push(`- Formula: ${card.formulaSummary}`);
+        }
+        if (card.counterfactualLine) {
+          lines.push(`- ${card.counterfactualLine}`);
+        }
+      }
+    }
+    return lines.join("\n");
+  }
+
+  const lines: string[] = [
+    `${flow.name} (${versionLabel})`,
+    `Evaluated at: ${clockIso} (${tzLabel})`,
+  ];
+  if (owner) lines.push(`Owner: ${owner}`);
+  if (flow.description?.trim()) lines.push(flow.description.trim());
+  lines.push("");
+  if (cards.length === 0) {
+    lines.push("No primary outputs recorded.");
+  } else {
+    for (const card of cards) {
+      const rel = card.countdown ? ` (${card.countdown.relativeLabel})` : "";
+      lines.push(`${card.outputLabel}: ${card.formattedValue}${rel}`);
+      lines.push(`  ${card.becauseLine}`);
+      if (card.formulaSummary) {
+        lines.push(`  Formula: ${card.formulaSummary}`);
+      }
+      if (card.counterfactualLine) {
+        lines.push(`  ${card.counterfactualLine}`);
+      }
+    }
+  }
+  return lines.join("\n");
 }

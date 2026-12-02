@@ -1,11 +1,20 @@
 import { Workflow } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { type LogicDocument, formatSubflowKey } from "../core";
+import {
+  type LogicDocument,
+  detectDuplicateFlowNames,
+  formatSubflowKey,
+} from "../core";
 import { LogicStudio } from "../react/LogicStudio";
-import { readStudioUrlState, writeStudioUrlState } from "../react/studioState";
+import {
+  type StudioLensView,
+  readStudioUrlState,
+  writeStudioUrlState,
+} from "../react/studioState";
 import { Alert, AlertDescription } from "../react/ui/alert";
 import { Button } from "../react/ui/button";
+import { Checkbox } from "../react/ui/checkbox";
 import { Label } from "../react/ui/label";
 import { Select, type SelectOption } from "../react/ui/select";
 import { StudioToaster } from "../react/ui/sonner";
@@ -31,33 +40,103 @@ interface FlowEntry {
   flow: LogicDocument;
 }
 
-type WorkspaceFlowGroup = "Composite Masters" | "Child Chains" | "Standalone";
+export function buildWorkspaceFlowPickerOptions(params: {
+  entries: readonly FlowEntry[];
+  showHidden?: boolean;
+  activeIndex?: number;
+}): {
+  options: SelectOption[];
+  hasHiddenSubflows: boolean;
+} {
+  const { entries, showHidden = false, activeIndex = -1 } = params;
+  const parentNamesByChildId = new Map<string, string[]>();
 
-const GROUP_ORDER: readonly WorkspaceFlowGroup[] = [
-  "Composite Masters",
-  "Child Chains",
-  "Standalone",
-];
-
-function hasSubflowState(flow: LogicDocument): boolean {
-  for (const state of Object.values(flow.logic.states)) {
-    if (state.kind === "subflow") return true;
-  }
-  return false;
-}
-
-function collectReferencedSubflowIds(
-  entries: readonly FlowEntry[],
-): Set<string> {
-  const referenced = new Set<string>();
   for (const { flow } of entries) {
+    const parentName = flow.name?.trim() || flow.id;
     for (const state of Object.values(flow.logic.states)) {
-      if (state.kind === "subflow") {
-        referenced.add(state.flowRef.flowId);
+      if (state.kind !== "subflow") continue;
+      const list = parentNamesByChildId.get(state.flowRef.flowId) ?? [];
+      if (!list.includes(parentName)) {
+        list.push(parentName);
+        parentNamesByChildId.set(state.flowRef.flowId, list);
       }
     }
   }
-  return referenced;
+
+  const duplicateDiags = detectDuplicateFlowNames(entries.map((e) => e.flow));
+  const duplicateNames = new Set<string>();
+  const nameCounts = new Map<string, number>();
+  for (const item of entries) {
+    const baseName = (item.flow.name?.trim() || item.fileName || item.flow.id)
+      .replace(/\s+/g, " ")
+      .toLowerCase();
+    nameCounts.set(baseName, (nameCounts.get(baseName) ?? 0) + 1);
+  }
+  for (const [norm, count] of nameCounts) {
+    if (count > 1) duplicateNames.add(norm);
+  }
+  if (duplicateDiags.length > 0) {
+    for (const item of entries) {
+      const norm = item.flow.name.trim().replace(/\s+/g, " ").toLowerCase();
+      if ((nameCounts.get(norm) ?? 0) > 1) {
+        duplicateNames.add(norm);
+      }
+    }
+  }
+
+  let hasHiddenSubflows = false;
+  const mainFlows: SelectOption[] = [];
+  const subflowGroups = new Map<string, SelectOption[]>();
+
+  entries.forEach((item, index) => {
+    const isHidden = item.flow.meta?.hidden === true;
+    if (isHidden) {
+      hasHiddenSubflows = true;
+    }
+    if (isHidden && !showHidden && index !== activeIndex) {
+      return;
+    }
+
+    const baseName = item.flow.name?.trim() || item.fileName || item.flow.id;
+    const normalizedBase = baseName.replace(/\s+/g, " ").toLowerCase();
+    const parents = parentNamesByChildId.get(item.flow.id) ?? [];
+
+    let label: string;
+    if (duplicateNames.has(normalizedBase)) {
+      const parentLabel = parents.length > 0 ? parents.join(", ") : undefined;
+      label = `${baseName} — ${item.flow.id}${parentLabel ? ` (in ${parentLabel})` : ""}`;
+    } else if (
+      item.fileName &&
+      item.flow.name &&
+      item.flow.name !== item.fileName
+    ) {
+      label = `${baseName} (${item.fileName})`;
+    } else {
+      label = baseName;
+    }
+
+    if (parents.length > 0) {
+      const groupName = `Used inside ${parents[0]}`;
+      const bucket = subflowGroups.get(groupName) ?? [];
+      bucket.push({
+        value: String(index),
+        label,
+        group: groupName,
+      });
+      subflowGroups.set(groupName, bucket);
+    } else {
+      mainFlows.push({
+        value: String(index),
+        label,
+        group: "Flows",
+      });
+    }
+  });
+
+  return {
+    options: [...mainFlows, ...Array.from(subflowGroups.values()).flat()],
+    hasHiddenSubflows,
+  };
 }
 
 function findEntryIndexByFlowRef(
@@ -104,6 +183,9 @@ function Studio({ data }: { data: StudioPayload }) {
     [data, workspace],
   );
   const [entries, setEntries] = useState<FlowEntry[]>(initialEntries);
+  const [savedFlows, setSavedFlows] = useState(
+    () => new Map(initialEntries.map(({ key, flow }) => [key, flow])),
+  );
 
   const initialUrlState = useMemo(() => readStudioUrlState(), []);
 
@@ -115,6 +197,13 @@ function Studio({ data }: { data: StudioPayload }) {
     return matched !== -1 ? matched : 0;
   });
 
+  const [showHiddenSubflows, setShowHiddenSubflows] = useState(false);
+  const [lensView, setLensView] = useState<StudioLensView>(
+    () => initialUrlState.view ?? "logic",
+  );
+  const [editMode, setEditMode] = useState<boolean>(
+    () => initialUrlState.edit ?? false,
+  );
   const [advancedMode, setAdvancedMode] = useState<boolean>(
     () => initialUrlState.advanced ?? false,
   );
@@ -149,40 +238,21 @@ function Studio({ data }: { data: StudioPayload }) {
     }));
   }, [entries, workspace]);
 
-  const selectOptions = useMemo<SelectOption[]>(() => {
-    const referencedChildIds = collectReferencedSubflowIds(entries);
-    const bucketed: Record<WorkspaceFlowGroup, SelectOption[]> = {
-      "Composite Masters": [],
-      "Child Chains": [],
-      Standalone: [],
-    };
-
-    entries.forEach((item, index) => {
-      const group: WorkspaceFlowGroup = hasSubflowState(item.flow)
-        ? "Composite Masters"
-        : referencedChildIds.has(item.flow.id)
-          ? "Child Chains"
-          : "Standalone";
-      const baseName = item.flow.name?.trim() || item.fileName || item.flow.id;
-      const label =
-        item.fileName && item.flow.name && item.flow.name !== item.fileName
-          ? `${baseName} (${item.fileName})`
-          : baseName;
-
-      bucketed[group].push({
-        value: String(index),
-        label,
-        group,
-      });
-    });
-
-    return GROUP_ORDER.flatMap((group) => bucketed[group]);
-  }, [entries]);
+  const { options: selectOptions, hasHiddenSubflows } = useMemo(
+    () =>
+      buildWorkspaceFlowPickerOptions({
+        entries,
+        showHidden: showHiddenSubflows,
+        activeIndex: selected,
+      }),
+    [entries, showHiddenSubflows, selected],
+  );
 
   const entry = entries[selected];
 
   useEffect(() => {
     if (!entry) return;
+    document.title = `${entry.flow.name} · Logic Flow Studio`;
     writeStudioUrlState({ flowId: entry.flow.id });
   }, [entry?.flow.id, entry]);
 
@@ -193,6 +263,12 @@ function Studio({ data }: { data: StudioPayload }) {
       if (nextState.flowId) {
         const nextIdx = findEntryIndexByFlowRef(entries, nextState.flowId);
         if (nextIdx !== -1) setSelected(nextIdx);
+      }
+      if (nextState.view !== undefined) {
+        setLensView(nextState.view);
+      }
+      if (nextState.edit !== undefined) {
+        setEditMode(nextState.edit);
       }
       if (nextState.advanced !== undefined) {
         setAdvancedMode(nextState.advanced);
@@ -207,7 +283,13 @@ function Studio({ data }: { data: StudioPayload }) {
       const target = entries[nextIndex];
       if (!target) return;
       setSelected(nextIndex);
-      writeStudioUrlState({ flowId: target.flow.id });
+      const flowChanged = readStudioUrlState().flowId !== target.flow.id;
+      writeStudioUrlState({
+        flowId: target.flow.id,
+        ...(flowChanged
+          ? { step: undefined, rule: undefined, scenario: undefined }
+          : {}),
+      });
     },
     [entries],
   );
@@ -221,6 +303,16 @@ function Studio({ data }: { data: StudioPayload }) {
     [entries, selectFlowIndex],
   );
 
+  const handleLensViewChange = useCallback((next: StudioLensView) => {
+    setLensView(next);
+    writeStudioUrlState({ view: next });
+  }, []);
+
+  const handleEditModeChange = useCallback((next: boolean) => {
+    setEditMode(next);
+    writeStudioUrlState({ edit: next });
+  }, []);
+
   const handleAdvancedModeChange = useCallback((next: boolean) => {
     setAdvancedMode(next);
     writeStudioUrlState({ advanced: next });
@@ -233,6 +325,8 @@ function Studio({ data }: { data: StudioPayload }) {
       </Alert>
     );
 
+  const isHostWritable = data.writable ?? Boolean(entry.revision);
+
   function updateEntry(key: number, update: Partial<FlowEntry>) {
     setEntries((previous) =>
       previous.map((item) =>
@@ -243,7 +337,7 @@ function Studio({ data }: { data: StudioPayload }) {
 
   return (
     <>
-      <header className="flex min-h-14 flex-wrap items-center gap-x-3 gap-y-2 border-b bg-background px-4 py-2">
+      <header className="flex min-h-14 flex-wrap items-center gap-x-3 gap-y-2 border-b bg-background px-3 py-2 sm:px-4">
         <div className="flex min-w-0 items-center gap-2 text-sm font-semibold">
           <Workflow aria-hidden="true" className="h-4 w-4" />
           Logic Flow Studio
@@ -253,24 +347,44 @@ function Studio({ data }: { data: StudioPayload }) {
         </div>
       </header>
       {(workspace || entry.revision) && (
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b bg-background px-4 py-2 text-xs">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b bg-background px-3 py-2 text-xs sm:px-4">
           {workspace && (
-            <div className="flex min-w-0 items-center gap-2">
-              <Label
-                htmlFor="studio-flow-file"
-                className="shrink-0 text-xs text-muted-foreground"
-              >
-                Flow
-              </Label>
-              <Select
-                id="studio-flow-file"
-                searchable
-                searchPlaceholder="Search flows…"
-                className="h-8 max-w-[65vw]"
-                value={selected}
-                onValueChange={(value) => selectFlowIndex(Number(value))}
-                options={selectOptions}
-              />
+            <div className="flex min-w-0 flex-wrap items-center gap-3">
+              <div className="flex min-w-0 items-center gap-2">
+                <Label
+                  htmlFor="studio-flow-file"
+                  className="shrink-0 text-xs text-muted-foreground"
+                >
+                  Flow
+                </Label>
+                <Select
+                  id="studio-flow-file"
+                  searchable
+                  searchPlaceholder="Search flows…"
+                  className="h-8 max-w-[65vw]"
+                  value={selected}
+                  onValueChange={(value) => selectFlowIndex(Number(value))}
+                  options={selectOptions}
+                />
+              </div>
+              {hasHiddenSubflows && (
+                <div className="flex items-center gap-1.5">
+                  <Checkbox
+                    id="studio-show-hidden-subflows"
+                    checked={showHiddenSubflows}
+                    onCheckedChange={(checked) =>
+                      setShowHiddenSubflows(checked === true)
+                    }
+                    aria-label="Show internal subflows"
+                  />
+                  <Label
+                    htmlFor="studio-show-hidden-subflows"
+                    className="cursor-pointer text-xs text-muted-foreground hover:text-foreground"
+                  >
+                    Show internal subflows
+                  </Label>
+                </div>
+              )}
             </div>
           )}
           {entry.revision && (
@@ -294,19 +408,30 @@ function Studio({ data }: { data: StudioPayload }) {
       )}
       <LogicStudio
         key={entry.key}
+        className="px-3 py-3 sm:px-4"
         value={entry.flow}
+        baselineDocument={savedFlows.get(entry.key)}
         catalog={data.catalog}
         subflows={subflows}
         availableSubflows={availableSubflows}
         onOpenSubflow={workspace ? handleOpenSubflow : undefined}
+        lensView={lensView}
+        onLensViewChange={handleLensViewChange}
+        editMode={editMode}
+        onEditModeChange={handleEditModeChange}
+        writable={isHostWritable}
+        parityReport={data.parityReport}
         advancedMode={advancedMode}
         onAdvancedModeChange={handleAdvancedModeChange}
         onChange={(flow) => updateEntry(entry.key, { flow })}
         onSave={
-          entry.revision
+          entry.revision && isHostWritable
             ? async (flow) => {
                 const revision = await writeFlow(entry, flow);
                 updateEntry(entry.key, { revision });
+                setSavedFlows((previous) =>
+                  new Map(previous).set(entry.key, flow),
+                );
               }
             : downloadFlow
         }
@@ -317,7 +442,8 @@ function Studio({ data }: { data: StudioPayload }) {
   );
 }
 
-const container = document.getElementById("root");
+const container =
+  typeof document !== "undefined" ? document.getElementById("root") : null;
 if (container) {
   const root = createRoot(container);
   fetch("/document.json")

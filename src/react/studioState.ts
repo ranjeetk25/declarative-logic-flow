@@ -33,6 +33,9 @@ import {
   toCalendarDateString,
 } from "../core";
 
+import type { StudioLensView } from "./types";
+
+export type { StudioLensView } from "./types";
 export { decodeFlowHashUrl, encodeFlowHashUrl, isForbiddenObjectKey };
 
 // ============================================================================
@@ -124,7 +127,7 @@ export function syncLogicDocument(
     ? [...nextLogic.variables.db, ...nextLogic.variables.req]
     : [...doc.interface.inputs];
 
-  return createLogicDocument({
+  const normalized = createLogicDocument({
     id: doc.id,
     name: doc.name,
     description: doc.description,
@@ -139,6 +142,21 @@ export function syncLogicDocument(
     ui: doc.ui,
     conformanceVectors: doc.contract.conformanceVectors,
   });
+
+  const nextOutputDefs = doc.interface.outputDefs
+    ? stripForbiddenKeys(doc.interface.outputDefs)
+    : undefined;
+  const nextMeta =
+    doc.meta !== undefined ? stripForbiddenKeys(doc.meta) : undefined;
+
+  return {
+    ...normalized,
+    ...(nextMeta !== undefined ? { meta: nextMeta } : {}),
+    interface: {
+      ...normalized.interface,
+      ...(nextOutputDefs !== undefined ? { outputDefs: nextOutputDefs } : {}),
+    },
+  };
 }
 
 /** Create an undo/redo history container around a `LogicDocument`. */
@@ -2027,20 +2045,51 @@ export function pluralize(
   return `${count} ${noun}`;
 }
 
+export type StudioPrimaryTab =
+  | "overview"
+  | "rules"
+  | "graph"
+  | "test"
+  | "diagnostics";
+
 export interface StudioUrlDeepLinkState {
   flowId?: string;
-  tab?: "overview" | "rules" | "graph" | "test" | "diagnostics";
+  tab?: StudioPrimaryTab;
+  view?: StudioLensView;
   scenario?: string;
+  step?: string;
+  rule?: string;
+  q?: string;
+  now?: string;
+  edit?: boolean;
   advanced?: boolean;
 }
 
-const STUDIO_URL_STATE_STORAGE_KEY = "logic-flow.studio.urlState";
-const VALID_STUDIO_TABS = new Set<NonNullable<StudioUrlDeepLinkState["tab"]>>([
+const STUDIO_TAB_SESSION_STORAGE_KEY = "logic-flow-studio.tab-session-state";
+const EXTRA_STUDIO_URL_KEYS = ["step", "rule", "q"] as const;
+const STUDIO_NAVIGATION_PARAMS = [
+  "flow",
+  "flowId",
+  "tab",
+  "view",
+  "scenario",
+  "now",
+  "edit",
+  "advanced",
+  ...EXTRA_STUDIO_URL_KEYS,
+];
+const VALID_STUDIO_TABS = new Set<StudioPrimaryTab>([
   "overview",
   "rules",
   "graph",
   "test",
   "diagnostics",
+]);
+const VALID_STUDIO_LENS_VIEWS = new Set<StudioLensView>([
+  "explain",
+  "policy",
+  "logic",
+  "trust",
 ]);
 
 function parseSafeParam(raw: string | null | undefined): string | undefined {
@@ -2052,10 +2101,24 @@ function parseSafeParam(raw: string | null | undefined): string | undefined {
 
 function parseTabParam(
   raw: string | null | undefined,
-): StudioUrlDeepLinkState["tab"] | undefined {
+): StudioPrimaryTab | undefined {
   if (typeof raw !== "string") return undefined;
-  const trimmed = raw.trim() as NonNullable<StudioUrlDeepLinkState["tab"]>;
+  const trimmed = raw.trim() as StudioPrimaryTab;
   return VALID_STUDIO_TABS.has(trimmed) ? trimmed : undefined;
+}
+
+function parseLensViewParam(
+  raw: string | null | undefined,
+): StudioLensView | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim() as StudioLensView;
+  return VALID_STUDIO_LENS_VIEWS.has(trimmed) ? trimmed : undefined;
+}
+
+function parseNowParam(raw: string | null | undefined): string | undefined {
+  const safe = parseSafeParam(raw);
+  if (safe === undefined) return undefined;
+  return parseToEpochMs(safe, "UTC") !== null ? safe : undefined;
 }
 
 function parseBoolParam(raw: unknown): boolean | undefined {
@@ -2077,16 +2140,31 @@ function applyParamsToState(
   const tabParam = parseTabParam(params.get("tab"));
   if (tabParam !== undefined) target.tab = tabParam;
 
+  const viewParam = parseLensViewParam(params.get("view"));
+  if (viewParam !== undefined) target.view = viewParam;
+
   const scenarioParam = parseSafeParam(params.get("scenario"));
   if (scenarioParam !== undefined) target.scenario = scenarioParam;
+  for (const key of EXTRA_STUDIO_URL_KEYS) {
+    const value = parseSafeParam(params.get(key));
+    if (value !== undefined) target[key] = value;
+  }
+
+  const nowParam = parseNowParam(params.get("now"));
+  if (nowParam !== undefined) target.now = nowParam;
+
+  const editParam = parseBoolParam(params.get("edit"));
+  if (editParam !== undefined) target.edit = editParam;
 
   const advParam = parseBoolParam(params.get("advanced"));
   if (advParam !== undefined) target.advanced = advParam;
 }
 
 /**
- * Read active Studio navigation state (`flowId`, `tab`, `scenario`, `advanced`)
- * safely in SSR/DOM environments, merging `localStorage` fallback with URL query/hash params.
+ * Read active Studio navigation state (`flowId`, `tab`, `view`, `scenario`, `now`,
+ * `edit`, `advanced`) safely in SSR/DOM environments.
+ * Uses URL query/hash params as primary truth and per-tab `sessionStorage` ONLY
+ * as a same-tab fallback when query parameters are absent (never `localStorage`).
  */
 export function readStudioUrlState(): StudioUrlDeepLinkState {
   if (typeof window === "undefined") {
@@ -2094,47 +2172,72 @@ export function readStudioUrlState(): StudioUrlDeepLinkState {
   }
 
   const state: StudioUrlDeepLinkState = {};
+  const hasSearchQuery = Boolean(
+    window.location.search && window.location.search !== "?",
+  );
 
-  try {
-    const rawStored = window.localStorage?.getItem(
-      STUDIO_URL_STATE_STORAGE_KEY,
-    );
-    if (rawStored) {
-      const parsed = JSON.parse(rawStored) as Record<string, unknown>;
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        const storedFlow = parseSafeParam(
-          typeof parsed.flowId === "string" ? parsed.flowId : undefined,
-        );
-        if (storedFlow !== undefined) state.flowId = storedFlow;
+  if (!hasSearchQuery) {
+    try {
+      const rawStored = window.sessionStorage?.getItem(
+        STUDIO_TAB_SESSION_STORAGE_KEY,
+      );
+      if (rawStored) {
+        const parsed = JSON.parse(rawStored) as Record<string, unknown>;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const storedFlow = parseSafeParam(
+            typeof parsed.flowId === "string" ? parsed.flowId : undefined,
+          );
+          if (storedFlow !== undefined) state.flowId = storedFlow;
 
-        const storedTab = parseTabParam(
-          typeof parsed.tab === "string" ? parsed.tab : undefined,
-        );
-        if (storedTab !== undefined) state.tab = storedTab;
+          const storedTab = parseTabParam(
+            typeof parsed.tab === "string" ? parsed.tab : undefined,
+          );
+          if (storedTab !== undefined) state.tab = storedTab;
 
-        const storedScenario = parseSafeParam(
-          typeof parsed.scenario === "string" ? parsed.scenario : undefined,
-        );
-        if (storedScenario !== undefined) state.scenario = storedScenario;
+          const storedView = parseLensViewParam(
+            typeof parsed.view === "string" ? parsed.view : undefined,
+          );
+          if (storedView !== undefined) state.view = storedView;
 
-        const storedAdv = parseBoolParam(parsed.advanced);
-        if (storedAdv !== undefined) state.advanced = storedAdv;
+          const storedScenario = parseSafeParam(
+            typeof parsed.scenario === "string" ? parsed.scenario : undefined,
+          );
+          if (storedScenario !== undefined) state.scenario = storedScenario;
+          for (const key of EXTRA_STUDIO_URL_KEYS) {
+            const stored = parsed[key];
+            const value = parseSafeParam(
+              typeof stored === "string" ? stored : undefined,
+            );
+            if (value !== undefined) state[key] = value;
+          }
+
+          const storedNow = parseNowParam(
+            typeof parsed.now === "string" ? parsed.now : undefined,
+          );
+          if (storedNow !== undefined) state.now = storedNow;
+
+          const storedEdit = parseBoolParam(parsed.edit);
+          if (storedEdit !== undefined) state.edit = storedEdit;
+
+          const storedAdv = parseBoolParam(parsed.advanced);
+          if (storedAdv !== undefined) state.advanced = storedAdv;
+        }
       }
+    } catch {
+      // Ignore storage access or JSON parse errors in restricted environments.
     }
-  } catch {
-    // Ignore storage access or JSON parse errors in restricted environments.
   }
 
   try {
-    if (window.location.search) {
-      applyParamsToState(new URLSearchParams(window.location.search), state);
-    }
     const rawHash = window.location.hash;
     if (rawHash && !rawHash.startsWith("#pako:")) {
       const stripped = rawHash.replace(/^#\??/, "");
       if (stripped.includes("=")) {
         applyParamsToState(new URLSearchParams(stripped), state);
       }
+    }
+    if (window.location.search) {
+      applyParamsToState(new URLSearchParams(window.location.search), state);
     }
   } catch {
     // Ignore malformed URL edge cases.
@@ -2144,8 +2247,8 @@ export function readStudioUrlState(): StudioUrlDeepLinkState {
 }
 
 /**
- * Persist Studio navigation state (`flowId`, `tab`, `scenario`, `advanced`) to
- * both `localStorage` and URL search params without clobbering `#pako:` hashes.
+ * Persist Studio navigation state to per-tab `sessionStorage` and URL search
+ * params without touching `localStorage` or clobbering `#pako:` hashes.
  */
 export function writeStudioUrlState(
   patch: Partial<StudioUrlDeepLinkState>,
@@ -2166,10 +2269,27 @@ export function writeStudioUrlState(
     if (val === undefined) merged.tab = undefined;
     else merged.tab = val;
   }
+  if ("view" in patch) {
+    const val = parseLensViewParam(patch.view);
+    if (val === undefined) merged.view = undefined;
+    else merged.view = val;
+  }
   if ("scenario" in patch) {
     const val = parseSafeParam(patch.scenario);
     if (val === undefined) merged.scenario = undefined;
     else merged.scenario = val;
+  }
+  for (const key of EXTRA_STUDIO_URL_KEYS) {
+    if (key in patch) merged[key] = parseSafeParam(patch[key]);
+  }
+  if ("now" in patch) {
+    const val = parseNowParam(patch.now);
+    if (val === undefined) merged.now = undefined;
+    else merged.now = val;
+  }
+  if ("edit" in patch) {
+    if (patch.edit === undefined) merged.edit = undefined;
+    else merged.edit = Boolean(patch.edit);
   }
   if ("advanced" in patch) {
     if (patch.advanced === undefined) merged.advanced = undefined;
@@ -2177,8 +2297,8 @@ export function writeStudioUrlState(
   }
 
   try {
-    window.localStorage?.setItem(
-      STUDIO_URL_STATE_STORAGE_KEY,
+    window.sessionStorage?.setItem(
+      STUDIO_TAB_SESSION_STORAGE_KEY,
       JSON.stringify(merged),
     );
   } catch {
@@ -2195,15 +2315,173 @@ export function writeStudioUrlState(
     if (merged.tab) url.searchParams.set("tab", merged.tab);
     else url.searchParams.delete("tab");
 
+    if (merged.view) url.searchParams.set("view", merged.view);
+    else url.searchParams.delete("view");
+
     if (merged.scenario) url.searchParams.set("scenario", merged.scenario);
     else url.searchParams.delete("scenario");
+    for (const key of EXTRA_STUDIO_URL_KEYS) {
+      const value = merged[key];
+      if (value) url.searchParams.set(key, value);
+      else url.searchParams.delete(key);
+    }
+
+    if (merged.now) url.searchParams.set("now", merged.now);
+    else url.searchParams.delete("now");
+
+    if (merged.edit === true) url.searchParams.set("edit", "1");
+    else url.searchParams.delete("edit");
 
     if (merged.advanced === true) url.searchParams.set("advanced", "1");
     else url.searchParams.delete("advanced");
 
+    if (url.hash.includes("=") && !url.hash.startsWith("#pako:")) {
+      const legacyParams = new URLSearchParams(url.hash.replace(/^#\??/, ""));
+      if (STUDIO_NAVIGATION_PARAMS.some((key) => legacyParams.has(key))) {
+        for (const key of STUDIO_NAVIGATION_PARAMS) legacyParams.delete(key);
+        url.hash = legacyParams.toString();
+      }
+    }
     const nextHref = `${url.pathname}${url.search}${url.hash}`;
     window.history.replaceState(window.history.state, "", nextHref);
   } catch {
     // Ignore history replaceState errors in synthetic test DOMs.
   }
+}
+
+/**
+ * Compute a deterministic canonical fingerprint for the active evaluation inputs
+ * (`snapshot`, `clockNowIso`, `logicHash`) to detect stale test/bulk runs.
+ */
+export function computeEvaluationInputFingerprint(
+  snapshot: unknown,
+  clockNowIso: string | undefined,
+  logicHash: string,
+): string {
+  return canonicalizeJson({
+    snapshot: stripForbiddenKeys(snapshot ?? null),
+    clockNowIso: clockNowIso ?? null,
+    logicHash,
+  });
+}
+
+export interface StudioSearchItem {
+  id: string;
+  title: string;
+  subtitle?: string;
+  keywords?: readonly string[];
+  kind: "flow" | "rule" | "step" | "fact";
+}
+
+function tokenizeSearchText(raw: string): string[] {
+  return raw
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
+/**
+ * Rank and filter Studio command-palette search items so exact whole-token and
+ * prefix matches on `title` strictly outrank substring hits inside unrelated words.
+ */
+export function rankStudioSearchItems<T extends StudioSearchItem>(
+  query: string,
+  items: readonly T[],
+): T[] {
+  const normalizedQuery = query.trim().toLowerCase();
+  if (!normalizedQuery) {
+    return [...items];
+  }
+
+  const queryTokens = tokenizeSearchText(normalizedQuery);
+  const scored: Array<{ item: T; score: number; index: number }> = [];
+
+  items.forEach((item, index) => {
+    const titleLower = item.title.toLowerCase();
+    const idLower = item.id.toLowerCase();
+    const subtitleLower = (item.subtitle ?? "").toLowerCase();
+    const keywordsLower = (item.keywords ?? []).map((kw) => kw.toLowerCase());
+    const combinedText = [
+      titleLower,
+      idLower,
+      subtitleLower,
+      ...keywordsLower,
+    ].join(" ");
+
+    const matchesAllTokens =
+      queryTokens.length > 0
+        ? queryTokens.every((qt) => combinedText.includes(qt))
+        : combinedText.includes(normalizedQuery);
+    if (!matchesAllTokens) {
+      return;
+    }
+
+    const titleTokens = tokenizeSearchText(titleLower);
+    const secondaryTokens = [
+      ...tokenizeSearchText(idLower),
+      ...tokenizeSearchText(subtitleLower),
+      ...keywordsLower.flatMap((kw) => tokenizeSearchText(kw)),
+    ];
+
+    let score = 0;
+
+    if (titleLower === normalizedQuery) {
+      score = 5000;
+    } else if (
+      queryTokens.length > 0 &&
+      queryTokens.every((qt) => titleTokens.includes(qt))
+    ) {
+      score = 4000 + (titleLower.startsWith(normalizedQuery) ? 200 : 0);
+    } else if (
+      titleLower.startsWith(normalizedQuery) ||
+      (queryTokens.length > 0 &&
+        queryTokens.every((qt) => titleTokens.some((tt) => tt.startsWith(qt))))
+    ) {
+      const exactTitleHits = queryTokens.filter((qt) =>
+        titleTokens.includes(qt),
+      ).length;
+      score =
+        3000 +
+        (titleLower.startsWith(normalizedQuery) ? 200 : 0) +
+        exactTitleHits * 50;
+    } else if (
+      idLower === normalizedQuery ||
+      idLower.startsWith(normalizedQuery) ||
+      (queryTokens.length > 0 &&
+        queryTokens.every((qt) =>
+          secondaryTokens.some((st) => st.startsWith(qt)),
+        ))
+    ) {
+      const exactSecondaryHits = queryTokens.filter((qt) =>
+        secondaryTokens.includes(qt),
+      ).length;
+      score =
+        2000 +
+        (idLower === normalizedQuery ? 300 : 0) +
+        (idLower.startsWith(normalizedQuery) ? 150 : 0) +
+        exactSecondaryHits * 50;
+    } else if (
+      titleLower.includes(normalizedQuery) ||
+      (queryTokens.length > 0 &&
+        queryTokens.every((qt) => titleLower.includes(qt)))
+    ) {
+      score = 1200;
+    } else {
+      score = 1000;
+    }
+
+    scored.push({ item, score, index });
+  });
+
+  scored.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    if (a.item.title.length !== b.item.title.length) {
+      return a.item.title.length - b.item.title.length;
+    }
+    const titleCmp = a.item.title.localeCompare(b.item.title);
+    if (titleCmp !== 0) return titleCmp;
+    return a.index - b.index;
+  });
+
+  return scored.map((entry) => entry.item);
 }

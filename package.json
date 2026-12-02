@@ -1,6 +1,6 @@
 {
   "name": "declarative-logic-flow",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "description": "Portable declarative state-flow and decision-matrix engine with MySQL JSON adapters, shadcn/ui visual studio, bulk contract testing, QA spec export, and cross-app MCP/AI authoring.",
   "license": "MIT",
   "type": "module",

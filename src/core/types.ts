@@ -173,6 +173,54 @@ export interface DeclarativeEffect {
   idempotencyKey?: string;
 }
 
+export interface LogicChangelogEntry {
+  version?: number | string;
+  date?: string;
+  author?: string;
+  summary: string;
+}
+
+export interface LogicDocumentMeta {
+  owner?: string;
+  approvedBy?: string;
+  approvedAt?: string;
+  /** Logic hash recorded when approval was granted. */
+  approvedLogicHash?: string;
+  approvedTimezone?: string | null;
+  approvedCatalogVersion?: string;
+  /** Current service revision, when supplied by the host. */
+  sourceRevision?: string;
+  changelog?: string | readonly LogicChangelogEntry[];
+  source?: string;
+  hidden?: boolean;
+  tags?: readonly string[];
+  [key: string]: unknown;
+}
+
+export interface LogicNodeMeta {
+  source?: string;
+  description?: string;
+  [key: string]: unknown;
+}
+
+export interface FlowOutputDef {
+  label?: string;
+  description?: string;
+  valueType?:
+    | "enum"
+    | "string"
+    | "number"
+    | "boolean"
+    | "date"
+    | "string[]"
+    | "object";
+  allowedValues?: readonly {
+    value: ScalarPrimitive;
+    label: string;
+    deprecated?: boolean;
+  }[];
+}
+
 export interface BranchRule<
   Output extends Readonly<Record<string, unknown>> = Readonly<
     Record<string, unknown>
@@ -186,6 +234,7 @@ export interface BranchRule<
   output?: Output;
   outputExpressions?: Readonly<Record<string, DerivedExpr>>;
   effects?: readonly DeclarativeEffect[];
+  meta?: LogicNodeMeta;
 }
 
 export interface DecisionTableRow {
@@ -199,6 +248,7 @@ export interface DecisionTableRow {
   output?: Readonly<Record<string, unknown>>;
   outputExpressions?: Readonly<Record<string, DerivedExpr>>;
   effects?: readonly DeclarativeEffect[];
+  meta?: LogicNodeMeta;
 }
 
 export interface StepTransition {
@@ -210,6 +260,7 @@ export interface StepTransition {
   output?: Readonly<Record<string, unknown>>;
   outputExpressions?: Readonly<Record<string, DerivedExpr>>;
   effects?: readonly DeclarativeEffect[];
+  meta?: LogicNodeMeta;
 }
 
 export interface SubflowRef {
@@ -222,6 +273,7 @@ export interface BranchStateNode {
   kind: "branch";
   label?: string;
   description?: string;
+  meta?: LogicNodeMeta;
   rules: readonly BranchRule[];
   defaultTarget: string;
   defaultOutput?: Readonly<Record<string, unknown>>;
@@ -233,6 +285,7 @@ export interface DecisionTableStateNode {
   kind: "decisionTable";
   label?: string;
   description?: string;
+  meta?: LogicNodeMeta;
   hitPolicy: HitPolicy;
   inputs: readonly string[];
   rows: readonly DecisionTableRow[];
@@ -246,6 +299,7 @@ export interface ComputeStateNode {
   kind: "compute";
   label?: string;
   description?: string;
+  meta?: LogicNodeMeta;
   assignments: readonly { id: string; key: string; expr: DerivedExpr }[];
   next: string;
 }
@@ -254,6 +308,7 @@ export interface StepStateNode {
   kind: "step";
   label?: string;
   description?: string;
+  meta?: LogicNodeMeta;
   screen?: string;
   transitions: readonly StepTransition[];
   defaultOutput?: Readonly<Record<string, unknown>>;
@@ -265,6 +320,7 @@ export interface SubflowStateNode {
   kind: "subflow";
   label?: string;
   description?: string;
+  meta?: LogicNodeMeta;
   flowRef: SubflowRef;
   /** Map child input factId -> parent factId or literal value. */
   inputMap?: Readonly<Record<string, string>>;
@@ -289,6 +345,7 @@ export interface TerminalStateNode {
   kind: "terminal";
   label?: string;
   description?: string;
+  meta?: LogicNodeMeta;
   exitPort: string;
   output?: Readonly<Record<string, unknown>>;
   outputExpressions?: Readonly<Record<string, DerivedExpr>>;
@@ -324,6 +381,7 @@ export interface FlowInterfaceSpec {
       }
     >
   >;
+  outputDefs?: Readonly<Record<string, FlowOutputDef>>;
 }
 
 export interface LogicUiPosition {
@@ -378,6 +436,7 @@ export interface LogicDocument {
   version?: number;
   factCatalogVersion: string;
   timezone?: string;
+  meta?: LogicDocumentMeta;
   interface: FlowInterfaceSpec;
   logic: LogicGraph;
   ui: LogicUiLayout;

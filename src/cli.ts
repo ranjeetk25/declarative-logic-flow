@@ -1,25 +1,45 @@
 #!/usr/bin/env node
 import { realpathSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { FileStorageAdapter } from "./connector/storage";
 import {
   type BulkGenerationStrategy,
+  type ParityCheckMismatch,
+  type ParityCheckReport,
   runBulkSuite,
   verifyConformanceBundle,
 } from "./contract";
-import { analyzeLogicDocument } from "./core/analyzer";
-import { computeLogicHash } from "./core/canonical";
+import * as analyzerModule from "./core/analyzer";
+import {
+  canonicalizeJson,
+  computeLogicHash,
+  isForbiddenObjectKey,
+} from "./core/canonical";
 import {
   type FactCatalog,
   type FactCatalogInput,
   defineFactCatalog,
 } from "./core/catalog";
+import { evaluateFlow } from "./core/evaluator";
 import { extractFactManifest } from "./core/manifest";
-import type { LogicDocument } from "./core/types";
+import { formatSubflowKey } from "./core/subflow";
+import type {
+  ConformanceVector,
+  EvaluationResult,
+  ExecutionTrace,
+  LogicDocument,
+  StaticDiagnostic,
+} from "./core/types";
 import { generateQaAutomationPack } from "./qa";
 import { parseLogicDocument } from "./schema";
+import {
+  discoverFlowFilePaths,
+  mergeExternalScenariosForFlow,
+  parseStudioFlow,
+  preserveDocumentMetadata,
+} from "./studio/files";
 
 export interface CliIo {
   stdout: (text: string) => void;
@@ -40,7 +60,7 @@ const VALID_STRATEGIES = new Set<BulkGenerationStrategy>([
 ]);
 
 const STUDIO_USAGE =
-  "studio (<flowFile> | --dir <flowsDir>) --catalog <catalogFile> [--port <port>] [--write]";
+  "studio (<flowFile> | --dir <flowsDir>) --catalog <catalogFile> [--subflows <dir>] [--scenarios <path>] [--parity <file>] [--port <port>] [--write]";
 
 function isNotImplementedError(err: unknown): boolean {
   return err instanceof Error && err.message.startsWith("NOT_IMPLEMENTED");
@@ -52,10 +72,10 @@ function printHelp(io: CliIo): void {
       "Usage: logic-flow <command> [options]",
       "",
       "Commands:",
-      "  validate <flowFile> [--catalog <catalogFile>]",
+      "  validate (<flowFile> | --dir <flowsDir>) [--catalog <catalogFile>] [--subflows <dir>] [--scenarios <path>]",
       "      Validate document schema, logicHash, fact manifest, and static diagnostics.",
-      "  test <flowFile> [--catalog <catalogFile>] [--bulk] [--strategy <strategy>]",
-      "      Verify embedded conformance vectors and optional bulk test generation.",
+      "  test <flowFile> [--catalog <catalogFile>] [--subflows <dir>] [--scenarios <path>] [--bulk] [--strategy <strategy>]",
+      "      Verify embedded and external conformance vectors and optional bulk test generation.",
       "  qa-export <flowFile> --catalog <catalogFile> [--out <dir>] [--base-url <url>] [--endpoint <path>] [--prev <prevFlowFile>]",
       "      Generate OpenAPI 3.1, Bruno, Postman, CSV, Playwright, and regression diff.",
       `  ${STUDIO_USAGE}`,
@@ -137,16 +157,297 @@ async function readJsonFile(filePath: string): Promise<unknown> {
   return JSON.parse(raw);
 }
 
-async function loadFlowDocument(filePath: string): Promise<LogicDocument> {
-  const raw = await readJsonFile(filePath);
-  const doc = parseLogicDocument(raw);
-  const computed = computeLogicHash(doc.logic);
-  if (doc.contract.logicHash !== computed) {
+async function loadFlowDocumentWithRaw(filePath: string): Promise<{
+  doc: LogicDocument;
+  parsed: LogicDocument;
+  raw: unknown;
+  resolvedPath: string;
+}> {
+  const resolvedPath = resolve(filePath);
+  const raw = await readJsonFile(resolvedPath);
+  const parsed = parseLogicDocument(raw);
+  const computed = computeLogicHash(parsed.logic);
+  if (parsed.contract.logicHash !== computed) {
     throw new Error(
-      `Logic hash mismatch in "${filePath}": contract has "${doc.contract.logicHash}", computed "${computed}".`,
+      `Logic hash mismatch in "${filePath}": contract has "${parsed.contract.logicHash}", computed "${computed}".`,
     );
   }
+  const doc = preserveDocumentMetadata(raw, parsed);
+  return { doc, parsed, raw, resolvedPath };
+}
+
+async function loadFlowDocument(filePath: string): Promise<LogicDocument> {
+  const { doc } = await loadFlowDocumentWithRaw(filePath);
   return doc;
+}
+
+function createSubflowRegistry() {
+  const subflows: Record<string, LogicDocument> = Object.create(null);
+  const highestVersionById = new Map<string, number>();
+
+  const register = (childDoc: LogicDocument, explicitKey?: string) => {
+    if (explicitKey && !isForbiddenObjectKey(explicitKey)) {
+      subflows[explicitKey] = childDoc;
+    }
+    if (isForbiddenObjectKey(childDoc.id)) return;
+    const versionNum = childDoc.version ?? 0;
+    const prevVersion = highestVersionById.get(childDoc.id) ?? -1;
+    if (versionNum >= prevVersion) {
+      highestVersionById.set(childDoc.id, versionNum);
+      subflows[childDoc.id] = childDoc;
+      const latestKey = formatSubflowKey({ flowId: childDoc.id });
+      if (!isForbiddenObjectKey(latestKey)) {
+        subflows[latestKey] = childDoc;
+      }
+    }
+    if (childDoc.version !== undefined) {
+      const versionedKey = formatSubflowKey({
+        flowId: childDoc.id,
+        version: String(childDoc.version),
+      });
+      if (!isForbiddenObjectKey(versionedKey)) {
+        subflows[versionedKey] ??= childDoc;
+      }
+    }
+  };
+
+  return { subflows, register };
+}
+
+async function resolveCliSubflows(
+  primaryFlowPath: string,
+  rawPrimary: unknown,
+  subflowsDir?: string,
+  excludedRealPaths?: Set<string>,
+): Promise<{
+  subflows: Record<string, LogicDocument>;
+  discoveredDocs: LogicDocument[];
+}> {
+  const { subflows, register } = createSubflowRegistry();
+  const discoveredDocs: LogicDocument[] = [];
+  const seenFilePaths = new Set<string>(excludedRealPaths);
+
+  let primaryRealPath = resolve(primaryFlowPath);
+  try {
+    primaryRealPath = await realpath(primaryRealPath);
+  } catch {
+    // Keep resolved path when realpath fails.
+  }
+  seenFilePaths.add(primaryRealPath);
+
+  if (
+    typeof rawPrimary === "object" &&
+    rawPrimary !== null &&
+    !Array.isArray(rawPrimary) &&
+    Object.hasOwn(rawPrimary, "subflows")
+  ) {
+    const rawSubflows = (rawPrimary as Record<string, unknown>).subflows;
+    if (
+      typeof rawSubflows === "object" &&
+      rawSubflows !== null &&
+      !Array.isArray(rawSubflows)
+    ) {
+      for (const [key, rawSub] of Object.entries(rawSubflows)) {
+        if (isForbiddenObjectKey(key)) continue;
+        const subDoc = parseStudioFlow(rawSub);
+        register(subDoc, key);
+        discoveredDocs.push(subDoc);
+      }
+    }
+  }
+
+  const primaryDir = dirname(resolve(primaryFlowPath));
+  try {
+    const siblingItems = await discoverFlowFilePaths(primaryDir);
+    for (const item of siblingItems) {
+      if (seenFilePaths.has(item.fullPath)) continue;
+      try {
+        const { doc: sibDoc } = await loadFlowDocumentWithRaw(item.fullPath);
+        seenFilePaths.add(item.fullPath);
+        register(sibDoc);
+        discoveredDocs.push(sibDoc);
+      } catch {
+        // Ignore unrelated or malformed sibling files during auto-discovery.
+      }
+    }
+  } catch {
+    // Ignore errors when scanning sibling directory.
+  }
+
+  if (subflowsDir !== undefined) {
+    const subflowItems = await discoverFlowFilePaths(subflowsDir);
+    for (const item of subflowItems) {
+      if (seenFilePaths.has(item.fullPath)) continue;
+      const { doc: subDoc } = await loadFlowDocumentWithRaw(item.fullPath);
+      seenFilePaths.add(item.fullPath);
+      register(subDoc);
+      discoveredDocs.push(subDoc);
+    }
+  }
+
+  return { subflows, discoveredDocs };
+}
+
+function collectDuplicateFlowNameWarnings(
+  docs: readonly LogicDocument[],
+): StaticDiagnostic[] {
+  const uniqueById = new Map<string, LogicDocument>();
+  for (const doc of docs) {
+    if (!uniqueById.has(doc.id)) {
+      uniqueById.set(doc.id, doc);
+    }
+  }
+  const uniqueDocs = [...uniqueById.values()];
+  const maybeDetect = (
+    analyzerModule as {
+      detectDuplicateFlowNames?: (
+        docsArg: readonly Pick<LogicDocument, "id" | "name">[],
+      ) => StaticDiagnostic[];
+    }
+  ).detectDuplicateFlowNames;
+  if (typeof maybeDetect === "function") {
+    return maybeDetect(uniqueDocs);
+  }
+  const idsByName = new Map<string, string[]>();
+  for (const doc of uniqueDocs) {
+    const trimmed = doc.name.trim();
+    if (!trimmed) continue;
+    const ids = idsByName.get(trimmed) ?? [];
+    if (!ids.includes(doc.id)) {
+      ids.push(doc.id);
+    }
+    idsByName.set(trimmed, ids);
+  }
+  const warnings: StaticDiagnostic[] = [];
+  for (const [name, ids] of idsByName.entries()) {
+    if (ids.length >= 2) {
+      warnings.push({
+        severity: "warn",
+        code: "DUPLICATE_FLOW_NAME",
+        message: `Duplicate flow display name "${name}" shared by flows: ${ids.join(", ")}.`,
+      });
+    }
+  }
+  return warnings;
+}
+
+function collectMatchedRuleIds(trace: ExecutionTrace): string[] {
+  const ids: string[] = [];
+  for (const step of trace.steps) {
+    if (step.matchedRuleId !== undefined) {
+      ids.push(step.matchedRuleId);
+    }
+    if (step.matchedRowIds) {
+      for (const rowId of step.matchedRowIds) {
+        ids.push(rowId);
+      }
+    }
+  }
+  return ids;
+}
+
+function diffResultAgainstExpected(
+  result: EvaluationResult,
+  vector: ConformanceVector,
+): string[] {
+  const diffs: string[] = [];
+  const { expected } = vector;
+
+  if (result.status !== expected.status) {
+    const errSuffix = result.error ? ` (error: ${result.error})` : "";
+    diffs.push(
+      `status: expected ${expected.status}, got ${result.status}${errSuffix}`,
+    );
+  }
+  if (result.finalState !== expected.finalState) {
+    diffs.push(
+      `finalState: expected ${expected.finalState}, got ${result.finalState}`,
+    );
+  }
+  if (result.exitPort !== expected.exitPort) {
+    diffs.push(
+      `exitPort: expected ${String(expected.exitPort)}, got ${String(result.exitPort)}`,
+    );
+  }
+
+  const expectedOutcome = canonicalizeJson(expected.outcome);
+  const actualOutcome = canonicalizeJson(result.outcome);
+  if (actualOutcome !== expectedOutcome) {
+    diffs.push(`outcome: expected ${expectedOutcome}, got ${actualOutcome}`);
+  }
+
+  if (expected.matchedNodeIds !== undefined) {
+    const expectedNodes = canonicalizeJson(expected.matchedNodeIds);
+    const actualNodes = canonicalizeJson(result.trace.visitedStates);
+    if (actualNodes !== expectedNodes) {
+      diffs.push(
+        `matchedNodeIds: expected ${expectedNodes}, got ${actualNodes}`,
+      );
+    }
+  }
+
+  if (expected.matchedRuleIds !== undefined) {
+    const expectedRules = canonicalizeJson(expected.matchedRuleIds);
+    const actualRules = canonicalizeJson(collectMatchedRuleIds(result.trace));
+    if (actualRules !== expectedRules) {
+      diffs.push(
+        `matchedRuleIds: expected ${expectedRules}, got ${actualRules}`,
+      );
+    }
+  }
+
+  return diffs;
+}
+
+function verifyConformanceWithSubflows(
+  doc: LogicDocument,
+  parsedLogic: LogicDocument["logic"],
+  catalog: FactCatalog | undefined,
+  subflows: Readonly<Record<string, LogicDocument>>,
+): ParityCheckReport {
+  const computedHash = computeLogicHash(parsedLogic);
+  const mismatches: ParityCheckMismatch[] = [];
+
+  if (doc.contract.logicHash !== computedHash) {
+    mismatches.push({
+      vectorId: "__logicHash__",
+      tierA: "document.contract.logicHash",
+      tierB: "computedLogicHash",
+      diffs: [
+        `logicHash mismatch: expected ${computedHash}, got ${doc.contract.logicHash}`,
+      ],
+    });
+  }
+
+  for (const vector of doc.contract.conformanceVectors) {
+    const result = evaluateFlow(
+      doc,
+      {
+        snapshot: vector.snapshot,
+        clock: vector.clock,
+        currentState: vector.currentState,
+        event: vector.event,
+        subflows,
+      },
+      catalog,
+    );
+    const diffs = diffResultAgainstExpected(result, vector);
+    if (diffs.length > 0) {
+      mismatches.push({
+        vectorId: vector.id,
+        tierA: "expected",
+        tierB: "evaluator",
+        diffs,
+      });
+    }
+  }
+
+  return {
+    ok: mismatches.length === 0,
+    logicHash: computedHash,
+    checkedCount: doc.contract.conformanceVectors.length,
+    mismatches,
+  };
 }
 
 async function loadCatalogFile(filePath: string): Promise<FactCatalog> {
@@ -198,26 +499,180 @@ async function runValidateCommand(
     return 0;
   }
 
-  const flowFile = parsed.positionals[0];
-  if (!flowFile) {
-    io.stderr("Error: validate requires <flowFile>.");
+  const dirPath = getStringFlag(parsed.flags, "dir");
+  const subflowsDir = getStringFlag(parsed.flags, "subflows");
+  const scenariosPath = getStringFlag(parsed.flags, "scenarios");
+  const catalogPath = getStringFlag(parsed.flags, "catalog");
+  const catalog = catalogPath ? await loadCatalogFile(catalogPath) : undefined;
+
+  if (!dirPath && parsed.positionals.length === 0) {
+    io.stderr("Error: validate requires <flowFile> or --dir <flowsDir>.");
     return 1;
   }
 
-  const doc = await loadFlowDocument(flowFile);
-  const catalogPath = getStringFlag(parsed.flags, "catalog");
-  const catalog = catalogPath ? await loadCatalogFile(catalogPath) : undefined;
-  const manifest = extractFactManifest(doc, catalog);
+  if (dirPath || parsed.positionals.length > 1) {
+    const targetPaths: string[] = [];
+    if (dirPath) {
+      const discovered = await discoverFlowFilePaths(dirPath);
+      if (discovered.length === 0) {
+        throw new Error(`No .flow.json files found in "${dirPath}".`);
+      }
+      for (const item of discovered) {
+        targetPaths.push(item.fullPath);
+      }
+    }
+    for (const pos of parsed.positionals) {
+      targetPaths.push(resolve(pos));
+    }
 
-  let diagnostics: ReturnType<typeof analyzeLogicDocument> = [];
+    const loadedEntries: Array<{
+      doc: LogicDocument;
+      raw: unknown;
+      realPath: string;
+    }> = [];
+    const loadedRealPaths = new Set<string>();
+    const { subflows, register } = createSubflowRegistry();
+    const allDocsForNames: LogicDocument[] = [];
+
+    for (const filePath of targetPaths) {
+      const { doc, raw } = await loadFlowDocumentWithRaw(filePath);
+      const docWithScenarios = await mergeExternalScenariosForFlow(
+        doc,
+        filePath,
+        scenariosPath,
+        { allowBareArray: false },
+      );
+      let canonicalPath = resolve(filePath);
+      try {
+        canonicalPath = await realpath(canonicalPath);
+      } catch {
+        // Keep resolved path when realpath fails.
+      }
+      loadedRealPaths.add(canonicalPath);
+      loadedEntries.push({
+        doc: docWithScenarios,
+        raw,
+        realPath: canonicalPath,
+      });
+      register(docWithScenarios);
+      allDocsForNames.push(docWithScenarios);
+    }
+
+    for (const entry of loadedEntries) {
+      const resolved = await resolveCliSubflows(
+        entry.realPath,
+        entry.raw,
+        subflowsDir,
+        loadedRealPaths,
+      );
+      for (const [k, v] of Object.entries(resolved.subflows)) {
+        if (!isForbiddenObjectKey(k) && !Object.hasOwn(subflows, k)) {
+          subflows[k] = v;
+        }
+      }
+      for (const extraDoc of resolved.discoveredDocs) {
+        register(extraDoc);
+        allDocsForNames.push(extraDoc);
+      }
+    }
+
+    const subflowsArg = Object.keys(subflows).length > 0 ? subflows : undefined;
+    const duplicateWarnings = collectDuplicateFlowNameWarnings(allDocsForNames);
+
+    const flowResults = loadedEntries.map((entry) => {
+      const manifest = extractFactManifest(entry.doc, catalog);
+      let diagnostics: StaticDiagnostic[] = [];
+      let analyzerSkipped = false;
+      try {
+        diagnostics = analyzerModule.analyzeLogicDocument(
+          entry.doc,
+          catalog,
+          subflowsArg,
+        );
+      } catch (err) {
+        if (isNotImplementedError(err)) {
+          analyzerSkipped = true;
+        } else {
+          throw err;
+        }
+      }
+      const errors = diagnostics.filter((d) => d.severity === "error");
+      const hasUnknownFacts = Boolean(
+        catalog && manifest.unknownFactIds.length > 0,
+      );
+      return {
+        ok: errors.length === 0 && !hasUnknownFacts,
+        flowId: entry.doc.id,
+        version: entry.doc.version ?? 1,
+        logicHash: entry.doc.contract.logicHash,
+        manifest,
+        diagnostics,
+        ...(analyzerSkipped ? { analyzerStatus: "NOT_IMPLEMENTED" } : {}),
+      };
+    });
+
+    const ok = flowResults.every((r) => r.ok);
+    const summary = {
+      ok,
+      flows: flowResults,
+      diagnostics: duplicateWarnings,
+    };
+
+    if (!ok) {
+      io.stderr(JSON.stringify(summary, null, 2));
+      return 1;
+    }
+
+    for (const warning of duplicateWarnings) {
+      io.stderr(`Warning [${warning.code}]: ${warning.message}`);
+    }
+    io.stdout(JSON.stringify(summary, null, 2));
+    return 0;
+  }
+
+  const flowFile = parsed.positionals[0] as string;
+  const { doc, raw } = await loadFlowDocumentWithRaw(flowFile);
+  const docWithScenarios = await mergeExternalScenariosForFlow(
+    doc,
+    flowFile,
+    scenariosPath,
+  );
+  const { subflows, discoveredDocs } = await resolveCliSubflows(
+    flowFile,
+    raw,
+    subflowsDir,
+  );
+  const subflowsArg = Object.keys(subflows).length > 0 ? subflows : undefined;
+  const manifest = extractFactManifest(docWithScenarios, catalog);
+
+  let diagnostics: StaticDiagnostic[] = [];
   let analyzerSkipped = false;
   try {
-    diagnostics = analyzeLogicDocument(doc, catalog);
+    diagnostics = analyzerModule.analyzeLogicDocument(
+      docWithScenarios,
+      catalog,
+      subflowsArg,
+    );
   } catch (err) {
     if (isNotImplementedError(err)) {
       analyzerSkipped = true;
     } else {
       throw err;
+    }
+  }
+
+  const duplicateWarnings = collectDuplicateFlowNameWarnings([
+    docWithScenarios,
+    ...discoveredDocs,
+  ]);
+  const seenDiagKeys = new Set(
+    diagnostics.map((d) => `${d.code}:${d.message}`),
+  );
+  for (const warning of duplicateWarnings) {
+    const key = `${warning.code}:${warning.message}`;
+    if (!seenDiagKeys.has(key)) {
+      seenDiagKeys.add(key);
+      diagnostics.push(warning);
     }
   }
 
@@ -229,9 +684,9 @@ async function runValidateCommand(
 
   const summary = {
     ok,
-    flowId: doc.id,
-    version: doc.version ?? 1,
-    logicHash: doc.contract.logicHash,
+    flowId: docWithScenarios.id,
+    version: docWithScenarios.version ?? 1,
+    logicHash: docWithScenarios.contract.logicHash,
     manifest,
     diagnostics,
     ...(analyzerSkipped ? { analyzerStatus: "NOT_IMPLEMENTED" } : {}),
@@ -242,6 +697,9 @@ async function runValidateCommand(
     return 1;
   }
 
+  for (const warning of duplicateWarnings) {
+    io.stderr(`Warning [${warning.code}]: ${warning.message}`);
+  }
   io.stdout(JSON.stringify(summary, null, 2));
   return 0;
 }
@@ -262,7 +720,21 @@ async function runTestCommand(
     return 1;
   }
 
-  const doc = await loadFlowDocument(flowFile);
+  const {
+    doc,
+    parsed: parsedBase,
+    raw,
+  } = await loadFlowDocumentWithRaw(flowFile);
+  const subflowsDir = getStringFlag(parsed.flags, "subflows");
+  const scenariosPath = getStringFlag(parsed.flags, "scenarios");
+  const docWithScenarios = await mergeExternalScenariosForFlow(
+    doc,
+    flowFile,
+    scenariosPath,
+  );
+  const { subflows } = await resolveCliSubflows(flowFile, raw, subflowsDir);
+  const hasSubflows = Object.keys(subflows).length > 0;
+
   const catalogPath = getStringFlag(parsed.flags, "catalog");
   const catalog = catalogPath ? await loadCatalogFile(catalogPath) : undefined;
   const runBulk = parsed.flags.get("bulk") === true;
@@ -278,9 +750,22 @@ async function runTestCommand(
     return 1;
   }
 
-  let conformanceReport: ReturnType<typeof verifyConformanceBundle>;
+  let conformanceReport: ParityCheckReport;
   try {
-    conformanceReport = verifyConformanceBundle(doc, catalog);
+    if (hasSubflows) {
+      conformanceReport = verifyConformanceWithSubflows(
+        docWithScenarios,
+        parsedBase.logic,
+        catalog,
+        subflows,
+      );
+    } else {
+      const docForVerify: LogicDocument = {
+        ...docWithScenarios,
+        logic: parsedBase.logic,
+      };
+      conformanceReport = verifyConformanceBundle(docForVerify, catalog);
+    }
   } catch (err) {
     if (isNotImplementedError(err)) {
       io.stderr(
@@ -301,12 +786,12 @@ async function runTestCommand(
   let bulkSummary: unknown;
   if (runBulk) {
     const effectiveCatalog: FactCatalog = catalog ?? {
-      version: doc.factCatalogVersion,
-      defaultTimezone: doc.timezone ?? "UTC",
+      version: docWithScenarios.factCatalogVersion,
+      defaultTimezone: docWithScenarios.timezone ?? "UTC",
       sources: {},
       facts: {},
     };
-    const bulkResult = runBulkSuite(doc, effectiveCatalog, {
+    const bulkResult = runBulkSuite(docWithScenarios, effectiveCatalog, {
       strategy: strategyRaw as BulkGenerationStrategy | undefined,
     });
     bulkSummary = {
@@ -319,8 +804,8 @@ async function runTestCommand(
     JSON.stringify(
       {
         ok: true,
-        flowId: doc.id,
-        logicHash: doc.contract.logicHash,
+        flowId: docWithScenarios.id,
+        logicHash: docWithScenarios.contract.logicHash,
         conformance: conformanceReport,
         ...(bulkSummary !== undefined ? { bulk: bulkSummary } : {}),
       },
@@ -515,14 +1000,17 @@ async function runStudioCommand(
   const flowPath = positionals[0];
   const directory = getStringFlag(flags, "dir");
   const catalogPath = getStringFlag(flags, "catalog");
+  const subflowsDir = getStringFlag(flags, "subflows");
+  const scenariosPath = getStringFlag(flags, "scenarios");
+  const parityReportPath = getStringFlag(flags, "parity");
   const port = Number(getStringFlag(flags, "port") ?? "0");
   const write = flags.get("write") === true;
   const single = flowPath && positionals.length === 1 && !flags.has("dir");
   const workspace = directory && positionals.length === 0;
   const source = workspace
-    ? { directory }
+    ? { directory, subflowsDir, scenariosPath, parityReportPath }
     : single
-      ? { file: flowPath, write }
+      ? { file: flowPath, write, subflowsDir, scenariosPath, parityReportPath }
       : undefined;
   if (!source || !catalogPath || (flags.has("write") && !write)) {
     throw new Error(`Usage: logic-flow ${STUDIO_USAGE}`);
@@ -543,6 +1031,7 @@ async function runStudioCommand(
     write,
     port,
     assets: new URL("./studio/", import.meta.url),
+    parityReport: files.parityReport,
   });
   io.stdout(`Studio running at ${url}\nPress Ctrl+C to stop.`);
   return 0;

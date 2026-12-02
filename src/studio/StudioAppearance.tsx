@@ -43,8 +43,15 @@ export function StudioAppearance() {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button size="icon" variant="outline" aria-label="Appearance">
-          <Icon aria-hidden="true" />
+        <Button
+          size="sm"
+          variant="outline"
+          className="h-8 gap-1.5 px-2.5 text-xs"
+          aria-label="Appearance & theme"
+          title="Appearance & theme"
+        >
+          <Icon aria-hidden="true" className="h-3.5 w-3.5" />
+          <span className="hidden sm:inline">Theme</span>
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="w-44">
