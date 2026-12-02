@@ -39,6 +39,9 @@ const VALID_STRATEGIES = new Set<BulkGenerationStrategy>([
   "hybrid",
 ]);
 
+const STUDIO_USAGE =
+  "studio (<flowFile> | --dir <flowsDir>) --catalog <catalogFile> [--port <port>] [--write]";
+
 function isNotImplementedError(err: unknown): boolean {
   return err instanceof Error && err.message.startsWith("NOT_IMPLEMENTED");
 }
@@ -55,8 +58,8 @@ function printHelp(io: CliIo): void {
       "      Verify embedded conformance vectors and optional bulk test generation.",
       "  qa-export <flowFile> --catalog <catalogFile> [--out <dir>] [--base-url <url>] [--endpoint <path>] [--prev <prevFlowFile>]",
       "      Generate OpenAPI 3.1, Bruno, Postman, CSV, Playwright, and regression diff.",
-      "  studio <flowFile> --catalog <catalogFile> [--port <port>]",
-      "      Start the bundled local editor and export changes as JSON.",
+      `  ${STUDIO_USAGE}`,
+      "      Edit one file or a directory of .flow.json files. Enable disk saves with --write.",
       "  mcp [--dir <flowsDir>] [--catalog <catalogFile>]",
       "      Launch the Logic Flow MCP stdio server.",
       "",
@@ -504,27 +507,40 @@ async function runStudioCommand(
   args: readonly string[],
   io: CliIo,
 ): Promise<number> {
-  const { positionals, flags } = parseArgs(args, new Set());
+  const { positionals, flags } = parseArgs(args, new Set(["write"]));
+  if (flags.has("help")) {
+    io.stdout(`Usage: logic-flow ${STUDIO_USAGE}`);
+    return 0;
+  }
   const flowPath = positionals[0];
+  const directory = getStringFlag(flags, "dir");
   const catalogPath = getStringFlag(flags, "catalog");
   const port = Number(getStringFlag(flags, "port") ?? "0");
-  if (!flowPath || !catalogPath || positionals.length !== 1) {
-    throw new Error(
-      "Usage: logic-flow studio <flowFile> --catalog <catalogFile> [--port <port>]",
-    );
+  const write = flags.get("write") === true;
+  const single = flowPath && positionals.length === 1 && !flags.has("dir");
+  const workspace = directory && positionals.length === 0;
+  const source = workspace
+    ? { directory }
+    : single
+      ? { file: flowPath, write }
+      : undefined;
+  if (!source || !catalogPath || (flags.has("write") && !write)) {
+    throw new Error(`Usage: logic-flow ${STUDIO_USAGE}`);
   }
   if (!Number.isInteger(port) || port < 0 || port > 65535) {
     throw new Error("--port must be an integer from 0 to 65535.");
   }
 
-  const [flow, catalog] = await Promise.all([
-    loadFlowDocument(flowPath),
+  const { loadStudioFiles } = await import("./studio/files");
+  const [files, catalog] = await Promise.all([
+    loadStudioFiles(source),
     loadCatalogFile(catalogPath),
   ]);
   const { startStudioServer } = await import("./studio/server");
-  const url = await startStudioServer({
-    flow,
+  const { url } = await startStudioServer({
+    files,
     catalog,
+    write,
     port,
     assets: new URL("./studio/", import.meta.url),
   });

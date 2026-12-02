@@ -4,7 +4,12 @@ import {
 } from "covertable";
 import * as fc from "fast-check";
 import { canonicalizeJson, isForbiddenObjectKey } from "../core/canonical";
-import type { FactCatalog, FactDef } from "../core/catalog";
+import {
+  type FactCatalog,
+  type FactDef,
+  REDACTED_EXAMPLE_MASK,
+  isSensitiveFact,
+} from "../core/catalog";
 import {
   calendarDateToDayNumber,
   isValidTimezone,
@@ -12,13 +17,18 @@ import {
   toCalendarDateString,
 } from "../core/dates";
 import { logicDocumentBudgetError } from "../core/logicDocumentBudget";
-import { extractFactManifest } from "../core/manifest";
+import {
+  extractCompositeFactManifest,
+  extractFactManifest,
+} from "../core/manifest";
+import { resolveSubflowDocument } from "../core/subflow";
 import {
   type ClockInput,
   type ConditionNode,
   type ConditionPredicate,
   type DateOffsetUnit,
   type DerivedExpr,
+  type EvaluationInput,
   type LogicDocument,
   NOT_SET_SENTINEL,
 } from "../core/types";
@@ -28,6 +38,11 @@ import {
   type DomainConstraint,
   type GeneratedTestCase,
 } from "./types";
+
+export interface EvaluationSnapshot {
+  db: Record<string, unknown>;
+  req: Record<string, unknown>;
+}
 
 const DEFAULT_ANCHOR_NOW_ISO = "2026-11-25T12:00:00.000Z";
 const DEFAULT_CARTESIAN_LIMIT = 1000;
@@ -858,7 +873,11 @@ function generatePairwiseRows(
   );
 }
 
-function buildFuzzArbitraryForFact(factDef?: FactDef): fc.Arbitrary<unknown> {
+/** Generate valid and malformed values, including the omitted-fact sentinel. */
+export function buildCatalogFactArbitrary(
+  factDef?: FactDef,
+  candidates: readonly unknown[] = [],
+): fc.Arbitrary<unknown> {
   const baseChoices: fc.Arbitrary<unknown>[] = [
     fc.constant(OMITTED_FACT_SENTINEL),
     fc.constant(null),
@@ -893,7 +912,29 @@ function buildFuzzArbitraryForFact(factDef?: FactDef): fc.Arbitrary<unknown> {
     );
   }
 
+  if (candidates.length > 0) {
+    baseChoices.push(fc.constantFrom(...candidates));
+  }
   return fc.oneof(...baseChoices);
+}
+
+/** Generate shrinking snapshots using catalog types and flow-specific boundaries. */
+export function buildCatalogSnapshotArbitrary(
+  document: LogicDocument,
+  catalog: FactCatalog,
+  options?: Pick<
+    BulkGeneratorOptions,
+    "anchorClock" | "bounded" | "domainOverrides"
+  >,
+): fc.Arbitrary<EvaluationInput["snapshot"]> {
+  const domains = buildCandidateDomains(document, catalog, options);
+  const shape = Object.fromEntries(
+    Object.entries(domains).map(([id, values]) => [
+      id,
+      buildCatalogFactArbitrary(catalog.facts[id], values),
+    ]),
+  );
+  return fc.record(shape).map(splitFlatFactsToSnapshot);
 }
 
 function generateFuzzRows(
@@ -912,7 +953,7 @@ function generateFuzzRows(
 
   const shape: Record<string, fc.Arbitrary<unknown>> = {};
   for (const id of factIds) {
-    shape[id] = buildFuzzArbitraryForFact(catalog.facts[id]);
+    shape[id] = buildCatalogFactArbitrary(catalog.facts[id]);
   }
 
   const samples = fc.sample(fc.record(shape), { seed, numRuns });
@@ -1009,8 +1050,6 @@ export function generateDateBoundaryTestCases(
     evalTimezone: string,
     offsets: ReadonlySet<number>,
   ) => {
-    const storedTimezone =
-      catalog.facts[factId]?.storedTimezone ?? catalog.defaultTimezone;
     const sortedOffsets = [...offsets].sort((a, b) => a - b);
     for (const offset of sortedOffsets) {
       const anchorMs = computeAnchorEpochForOffset(
@@ -1019,7 +1058,7 @@ export function generateDateBoundaryTestCases(
         unit,
         evalTimezone,
       );
-      const formatted = formatEpochForStoredTimezone(anchorMs, storedTimezone);
+      const formatted = formatDateBoundaryInput(anchorMs, factId);
       const flat: Record<string, unknown> = {
         ...baseline,
         [factId]: formatted,
@@ -1031,6 +1070,17 @@ export function generateDateBoundaryTestCases(
       );
     }
   };
+
+  function formatDateBoundaryInput(epochMs: number, factId: string) {
+    const fact = catalog.facts[factId];
+    if (fact?.offsetPolicy === "dayjs" || fact?.offsetPolicy === "ignore") {
+      return epochMs;
+    }
+    return formatEpochForStoredTimezone(
+      epochMs,
+      fact?.storedTimezone ?? catalog.defaultTimezone,
+    );
+  }
 
   for (const item of scan.predicates) {
     const p = item.predicate;
@@ -1079,13 +1129,7 @@ export function generateDateBoundaryTestCases(
         if (targetMs === null) continue;
 
         if (targetFact && !targetFact.startsWith("derived.")) {
-          const storedTimezone =
-            catalog.facts[targetFact]?.storedTimezone ??
-            catalog.defaultTimezone;
-          const formatted = formatEpochForStoredTimezone(
-            targetMs,
-            storedTimezone,
-          );
+          const formatted = formatDateBoundaryInput(targetMs, targetFact);
           pushDateCase(
             { ...baseline, [targetFact]: formatted },
             baseClock,
@@ -1118,13 +1162,7 @@ export function generateDateBoundaryTestCases(
         if (targetMs === null) continue;
 
         if (targetFact && !targetFact.startsWith("derived.")) {
-          const storedTimezone =
-            catalog.facts[targetFact]?.storedTimezone ??
-            catalog.defaultTimezone;
-          const formatted = formatEpochForStoredTimezone(
-            targetMs,
-            storedTimezone,
-          );
+          const formatted = formatDateBoundaryInput(targetMs, targetFact);
           pushDateCase(
             { ...baseline, [targetFact]: formatted },
             baseClock,
@@ -1488,4 +1526,171 @@ export function generateBulkTestCases(
       return [...combinatorialCases, ...dateCases, ...astCases, ...fuzzCases];
     }
   }
+}
+
+export interface ExampleSnapshotOptions {
+  subflows?: Readonly<Record<string, LogicDocument>>;
+  anchorClock?: { nowIso: string; timezone?: string };
+}
+
+function collectCompositeAstScan(
+  doc: LogicDocument,
+  subflows?: Readonly<Record<string, LogicDocument>>,
+  visited: Set<string> = new Set(),
+): AstScanResult {
+  const combinedPredicates: ScannedPredicate[] = [];
+  const combinedDateDiffs: ScannedDateDiff[] = [];
+  const combinedMapLiterals = new Map<string, string[]>();
+
+  const visitDoc = (current: LogicDocument) => {
+    if (visited.has(current.id)) return;
+    visited.add(current.id);
+    const local = scanDocumentAst(current);
+    combinedPredicates.push(...local.predicates);
+    combinedDateDiffs.push(...local.dateDiffs);
+    for (const [k, vals] of local.mapValueLiterals.entries()) {
+      const existing = combinedMapLiterals.get(k) ?? [];
+      existing.push(...vals);
+      combinedMapLiterals.set(k, existing);
+    }
+    for (const state of Object.values(current.logic.states)) {
+      if (state.kind !== "subflow") continue;
+      const child = resolveSubflowDocument(state.flowRef, subflows);
+      if (child) visitDoc(child);
+    }
+  };
+
+  visitDoc(doc);
+  return {
+    predicates: combinedPredicates,
+    dateDiffs: combinedDateDiffs,
+    mapValueLiterals: combinedMapLiterals,
+  };
+}
+
+/**
+ * Generate a single realistic baseline snapshot and clock (defaulting to Today)
+ * seeded from catalog `example` values, `allowedValues`, AST literals, and
+ * type-appropriate date/primitive defaults across `doc` and resolved `subflows`.
+ */
+export function generateExampleSnapshot(
+  doc: LogicDocument,
+  catalog: FactCatalog,
+  options?: ExampleSnapshotOptions,
+): {
+  snapshot: EvaluationSnapshot;
+  clock: { nowIso: string; timezone: string };
+} {
+  const nowIso = options?.anchorClock?.nowIso ?? new Date().toISOString();
+  const timezone =
+    options?.anchorClock?.timezone ??
+    doc.timezone ??
+    catalog.defaultTimezone ??
+    "UTC";
+  const nowMs = parseToEpochMs(nowIso, timezone) ?? Date.now();
+  const roundedNowMs = Math.floor(nowMs / 1000) * 1000;
+
+  const manifest = extractCompositeFactManifest(
+    doc,
+    catalog,
+    options?.subflows,
+  );
+  const scan = collectCompositeAstScan(doc, options?.subflows);
+  const flat: Record<string, unknown> = {};
+
+  for (const factId of manifest.allFactIds) {
+    if (isForbiddenObjectKey(factId)) continue;
+    const factDef = Object.hasOwn(catalog.facts, factId)
+      ? catalog.facts[factId]
+      : undefined;
+
+    if (
+      factDef?.example !== undefined &&
+      !isSensitiveFact(factDef) &&
+      factDef.example !== REDACTED_EXAMPLE_MASK
+    ) {
+      if (Array.isArray(factDef.example)) {
+        if (factDef.valueType === "string[]") {
+          flat[factId] = [...factDef.example];
+          continue;
+        }
+        if (factDef.example.length > 0) {
+          flat[factId] = factDef.example[0];
+          continue;
+        }
+      } else {
+        flat[factId] = factDef.example;
+        continue;
+      }
+    }
+
+    if (!factDef) {
+      const literals = extractUnknownFactLiterals(factId, scan).filter(
+        (v) => v !== null && v !== "__unknown__",
+      );
+      flat[factId] = literals.length > 0 ? literals[0] : "example";
+      continue;
+    }
+
+    switch (factDef.valueType) {
+      case "enum": {
+        const preferred =
+          factDef.allowedValues?.find((o) => !o.deprecated)?.value ??
+          factDef.allowedValues?.[0]?.value;
+        if (preferred !== undefined) {
+          flat[factId] = preferred;
+        } else {
+          const strs = extractStringLiteralsForFact(factId, scan).filter(
+            (s) => s.length > 0,
+          );
+          flat[factId] = strs[0] ?? "example";
+        }
+        break;
+      }
+      case "boolean":
+        flat[factId] = true;
+        break;
+      case "number": {
+        const nums = extractNumericBoundariesForFact(factId, scan.predicates);
+        flat[factId] = nums.find((n) => Number.isFinite(n)) ?? 1;
+        break;
+      }
+      case "date": {
+        flat[factId] = formatEpochForStoredTimezone(
+          roundedNowMs,
+          factDef.storedTimezone ?? catalog.defaultTimezone ?? timezone,
+        );
+        break;
+      }
+      case "string": {
+        if (isSensitiveFact(factDef)) {
+          flat[factId] = REDACTED_EXAMPLE_MASK;
+        } else {
+          const strs = extractStringLiteralsForFact(factId, scan).filter(
+            (s) => s.length > 0,
+          );
+          flat[factId] = strs[0] ?? "example";
+        }
+        break;
+      }
+      case "string[]": {
+        const domain = extractStringArrayDomainForFact(
+          factId,
+          scan.predicates,
+          factDef.nullable,
+        );
+        const nonEmpty = domain.find(
+          (v) =>
+            Array.isArray(v) && v.length > 0 && v[0] !== "__unknown_item__",
+        );
+        flat[factId] = Array.isArray(nonEmpty) ? nonEmpty : [];
+        break;
+      }
+    }
+  }
+
+  return {
+    snapshot: splitFlatFactsToSnapshot(flat),
+    clock: { nowIso, timezone },
+  };
 }

@@ -67,8 +67,10 @@ import {
 } from "../src/core";
 import {
   ConditionBuilder,
+  DateTimeline,
   DiagnosticsSidebar,
   FlowCanvas,
+  FlowComposition,
   LogicLiveViewer,
   LogicStudio,
   PlaygroundDrawer,
@@ -337,6 +339,95 @@ function createFixtureDoc(): LogicDocument {
     },
   });
 }
+
+test("Playground shows failed, disabled and skipped rules with the captured clock", () => {
+  const doc = createLogicDocument({
+    id: "trace_playground",
+    name: "Trace Playground",
+    factCatalogVersion: testCatalog.version,
+    logic: {
+      initialState: "route",
+      variables: { db: [], req: ["req.hasPaidBookingFee"] },
+      states: {
+        route: {
+          kind: "branch",
+          rules: [
+            {
+              id: "fee_not_paid",
+              when: { op: "eq", fact: "req.hasPaidBookingFee", value: false },
+              target: "other",
+            },
+            {
+              id: "fee_paid",
+              when: { op: "eq", fact: "req.hasPaidBookingFee", value: true },
+              target: "review",
+            },
+            {
+              id: "disabled_rule",
+              enabled: false,
+              when: { op: "any" },
+              target: "other",
+            },
+            { id: "later_rule", when: { op: "any" }, target: "other" },
+          ],
+          defaultTarget: "other",
+        },
+        review: {
+          kind: "step",
+          transitions: [
+            { id: "approve", event: "CONFIRM", target: "done" },
+            { id: "reject", event: "REJECT", target: "other" },
+            { id: "later_transition", event: "CONFIRM", target: "other" },
+          ],
+        },
+        done: { kind: "terminal", exitPort: "DONE" },
+        other: { kind: "terminal", exitPort: "OTHER" },
+      },
+    },
+  });
+  const snapshot = { db: {}, req: { "req.hasPaidBookingFee": true } };
+  const clock = {
+    nowIso: "2026-11-28T23:45:00.000Z",
+    timezone: "America/Toronto",
+  };
+  const result = evaluateFlow(
+    doc,
+    { snapshot, clock, event: "CONFIRM" },
+    testCatalog,
+  );
+
+  expect(result.finalState).toBe("done");
+  expect(result.trace.clock).toEqual(clock);
+  expect(result.trace.steps[0]?.ruleTraces).toMatchObject([
+    { ruleId: "fee_not_paid", matched: false, leafTraces: [{ passed: false }] },
+    { ruleId: "fee_paid", selected: true },
+    { ruleId: "disabled_rule", enabled: false, leafTraces: [] },
+    { ruleId: "later_rule", skipped: true, leafTraces: [] },
+  ]);
+  expect(result.trace.steps[1]?.ruleTraces).toMatchObject([
+    { ruleId: "approve", selected: true },
+    { ruleId: "later_transition", skipped: true, leafTraces: [] },
+  ]);
+
+  const html = renderToStaticMarkup(
+    React.createElement(PlaygroundDrawer, {
+      doc,
+      catalog: testCatalog,
+      snapshot,
+      onChangeSnapshot: () => {},
+      evaluationResult: result,
+      onEvaluationResult: () => {},
+      bulkResult: null,
+      onBulkResult: () => {},
+    }),
+  );
+  expect(html).toContain("Did not match");
+  expect(html).toContain("Disabled");
+  expect(html).toContain("Skipped after earlier match");
+  expect(html).toContain("Use evaluation clock");
+  expect(html).toContain(clock.nowIso);
+  expect(html).toContain(clock.timezone);
+});
 
 describe("Track C studioState headless helpers", () => {
   test("undo/redo history stack tracks mutations and recomputes logicHash", () => {
@@ -724,7 +815,9 @@ describe("Track C studioState headless helpers", () => {
     expect(shiftIsoByDays("2026-11-25T12:00:00.000Z", -4)).toBe(
       "2026-11-21T12:00:00.000Z",
     );
-    expect(shiftIsoByDays("invalid-date", 4)).toBe("2026-11-29T12:00:00.000Z");
+    const shiftedFallback = Date.parse(shiftIsoByDays("invalid-date", 4));
+    const expectedAround = Date.now() + 4 * 86_400_000;
+    expect(Math.abs(shiftedFallback - expectedAround)).toBeLessThan(60_000);
   });
 
   test("#pako: URL codec roundtrip and error guards", () => {
@@ -845,12 +938,14 @@ describe("Track C React Studio SSR rendering", () => {
 
     expect(editableHtml).toContain("Admissions Routing");
     expect(editableHtml).toContain("Slot Window Gate");
-    expect(editableHtml).toContain("Share #pako");
-    expect(editableHtml).toContain("Export QA Pack");
+    expect(editableHtml).toMatch(/aria-haspopup="menu"[^>]*>Export/);
     expect(editableHtml).toContain("Load Real Snapshot");
     expect(editableHtml).toContain("Verify API Parity");
     expect(editableHtml).toContain("Static Analysis");
-    expect(editableHtml.match(/Auto-Layout/g)).toHaveLength(1);
+    expect(editableHtml).toMatch(
+      /aria-selected="true"[^>]*>(?:(?!<\/button>)[\s\S])*Overview<\/button>/,
+    );
+    expect(editableHtml).toContain("Graph</button>");
 
     const readOnlyHtml = renderToStaticMarkup(
       React.createElement(LogicStudio, {
@@ -944,7 +1039,7 @@ describe("Track C React Studio SSR rendering", () => {
     };
 
     for (const stateId of Object.keys(doc.logic.states)) {
-      const html = renderToStaticMarkup(
+      const simpleHtml = renderToStaticMarkup(
         React.createElement(RuleMatrixEditor, {
           doc,
           stateId,
@@ -963,14 +1058,42 @@ describe("Track C React Studio SSR rendering", () => {
           onChangeDocument: () => {},
         }),
       );
-      expect(html.length).toBeGreaterThan(100);
+      expect(simpleHtml.length).toBeGreaterThan(100);
+      expect(simpleHtml).not.toContain("Pin Drift");
+      expect(simpleHtml).not.toContain("sha256:");
+      if (stateId === "child_subflow") {
+        expect(simpleHtml).toContain("Open step rules");
+        expect(simpleHtml).not.toContain("Open Subflow");
+      }
+
+      const advancedHtml = renderToStaticMarkup(
+        React.createElement(RuleMatrixEditor, {
+          doc,
+          stateId,
+          catalog: testCatalog,
+          diagnostics: [gapDiag],
+          coverage: bulk.coverage,
+          advancedMode: true,
+          availableSubflows: [
+            {
+              id: "kyc_verify",
+              name: "KYC Verify",
+              version: 1,
+              logicHash: "sha256:abc",
+            },
+          ],
+          onOpenSubflow: () => {},
+          onChangeDocument: () => {},
+        }),
+      );
+      expect(advancedHtml.length).toBeGreaterThan(100);
       if (stateId === "tier_matrix") {
-        expect(html).toContain("Fill Gap Row");
-        expect(html).toContain("row_tier0_paid");
+        expect(advancedHtml).toContain("Fill Gap Row");
+        expect(advancedHtml).toContain("row_tier0_paid");
       }
       if (stateId === "child_subflow") {
-        expect(html).toContain("Open Subflow");
-        expect(html).toContain("Stub Enabled");
+        expect(advancedHtml).toContain("Open step rules");
+        expect(advancedHtml).toContain("Stub Enabled");
       }
     }
   });
@@ -1013,6 +1136,7 @@ describe("Track C React Studio SSR rendering", () => {
     );
     expect(canvasHtml).toContain("Extract Subflow (2)");
     expect(canvasHtml).toContain("Slot Window Gate");
+    expect(canvasHtml.match(/Auto-Layout/g)).toHaveLength(1);
 
     const sidebarHtml = renderToStaticMarkup(
       React.createElement(DiagnosticsSidebar, {
@@ -1066,8 +1190,7 @@ describe("Track C React Studio SSR rendering", () => {
       }),
     );
     expect(headerHtml).toContain("Admissions Routing");
-    expect(headerHtml).toContain("Export QA Pack");
-    expect(headerHtml).toContain("Share #pako");
+    expect(headerHtml).toMatch(/aria-haspopup="menu"[^>]*>Export/);
   });
 
   test("uncontrolled <LogicStudio /> and async controlled value sync never revert edits or undo/redo", () => {
@@ -1496,7 +1619,7 @@ describe("Track C React Studio SSR rendering", () => {
     expect(negOffsetHtml).toContain('value="-3"');
     expect(negOffsetHtml).toContain('inputMode="decimal"');
 
-    // PlaygroundDrawer SnapshotSectionEditor maps null cleanly to __null__ on both enum and boolean selects
+    // Saved null values stay in the snapshot while advanced fact editors are collapsed.
     const doc = createFixtureDoc();
     const playgroundNullHtml = renderToStaticMarkup(
       React.createElement(PlaygroundDrawer, {
@@ -1513,10 +1636,11 @@ describe("Track C React Studio SSR rendering", () => {
         onBulkResult: () => {},
       }),
     );
-    const nullSelectedMatches = playgroundNullHtml.match(
-      /data-value="__null__"/g,
+    expect(playgroundNullHtml).toContain("Test scenario");
+    expect(playgroundNullHtml).toMatch(
+      /aria-expanded="false"[^>]*>Edit all input facts/,
     );
-    expect(nullSelectedMatches?.length).toBe(2);
+    expect(playgroundNullHtml).not.toContain("DB Facts Snapshot");
 
     // RuleMatrixEditor uses Tailwind v3-compatible opacity-50 (no opacity-55) and renders DerivedExpr JSON
     const disabledRowDoc = updateDecisionTableRow(
@@ -1551,7 +1675,7 @@ describe("Track C React Studio SSR rendering", () => {
       ],
       next: "tier_matrix",
     });
-    const computeHtml = renderToStaticMarkup(
+    const computeSimpleHtml = renderToStaticMarkup(
       React.createElement(RuleMatrixEditor, {
         doc: computeWithSum,
         stateId: "compute_score",
@@ -1559,9 +1683,310 @@ describe("Track C React Studio SSR rendering", () => {
         onChangeDocument: () => {},
       }),
     );
+    expect(computeSimpleHtml).toContain("Formula:");
+    expect(computeSimpleHtml).not.toContain("Assignment a_sum JSON");
+
+    const computeHtml = renderToStaticMarkup(
+      React.createElement(RuleMatrixEditor, {
+        doc: computeWithSum,
+        stateId: "compute_score",
+        catalog: testCatalog,
+        advancedMode: true,
+        onChangeDocument: () => {},
+      }),
+    );
     expect(computeHtml).toContain("Assignment a_sum JSON");
     expect(computeHtml).toContain("&quot;kind&quot;: &quot;sum&quot;");
     expect(buttonVariants()).toContain("[&_svg]:h-4 [&_svg]:w-4");
     expect(buttonVariants()).not.toContain("size-4");
+  });
+
+  test("Simple Mode, Today clock, simulated date labels, legacy separation, and invalid-input result hiding", () => {
+    const todayClock = {
+      nowIso: new Date().toISOString(),
+      timezone: "Asia/Kolkata",
+    };
+    const simulatedClock = {
+      nowIso: "2026-11-25T12:00:00.000Z",
+      timezone: "Asia/Kolkata",
+    };
+
+    const dateCatalog = defineFactCatalog({
+      version: "date-ux@1",
+      defaultTimezone: "Asia/Kolkata",
+      sources: {},
+      facts: {
+        "req.anchorDate": {
+          namespace: "req",
+          label: "Anchor slot date",
+          valueType: "date",
+          nullable: true,
+          example: "2026-12-01",
+        },
+        "req.legacyCohortDate": {
+          namespace: "req",
+          label: "Legacy cohort Installment 1 date",
+          valueType: "date",
+          nullable: true,
+          audience: "legacy",
+          legacyNote: "Old system value, not shown to students",
+          example: "2026-12-12",
+        },
+      },
+    });
+
+    const childDoc = createLogicDocument({
+      id: "inst1_deadline",
+      name: "Installment 1 payment deadline",
+      factCatalogVersion: dateCatalog.version,
+      timezone: "Asia/Kolkata",
+      interface: {
+        inputs: ["req.anchorDate"],
+        exitPorts: {
+          resolved: { outputKeys: ["installment1PaymentDeadline"] },
+        },
+      },
+      logic: {
+        initialState: "decide_inst1",
+        variables: { db: [], req: ["req.anchorDate"] },
+        states: {
+          decide_inst1: {
+            kind: "branch",
+            label: "Installment 1 deadline rules",
+            rules: [
+              {
+                id: "inst1_plus_7",
+                label: "Slot date plus 7 days",
+                enabled: true,
+                when: { op: "isSet", fact: "req.anchorDate" },
+                target: "done",
+                outputExpressions: {
+                  installment1PaymentDeadline: {
+                    kind: "dateAdd",
+                    fact: "req.anchorDate",
+                    days: { kind: "const", value: 7 },
+                    endOfDay: true,
+                  },
+                },
+              },
+            ],
+            defaultTarget: "done",
+          },
+          done: { kind: "terminal", exitPort: "resolved" },
+        },
+      },
+      ui: { positions: {}, viewport: { x: 0, y: 0, zoom: 1 } },
+    });
+
+    const masterDocWithPinDrift = createLogicDocument({
+      id: "master_deadlines_drift",
+      name: "All fee deadlines",
+      factCatalogVersion: dateCatalog.version,
+      timezone: "Asia/Kolkata",
+      interface: {
+        inputs: ["req.anchorDate", "req.legacyCohortDate"],
+        exitPorts: {
+          resolved: {
+            outputKeys: [
+              "installment1PaymentDeadline",
+              "fixedInstallment1Deadline",
+            ],
+          },
+        },
+      },
+      logic: {
+        initialState: "step_inst1",
+        variables: { db: [], req: ["req.anchorDate", "req.legacyCohortDate"] },
+        states: {
+          step_inst1: {
+            kind: "subflow",
+            label: "Installment 1 payment deadline",
+            flowRef: {
+              flowId: "inst1_deadline",
+              version: "1",
+              pinnedLogicHash: "sha256:stale_hash_mismatch",
+            },
+            outputRoutes: { resolved: "done" },
+            defaultTarget: "done",
+          },
+          done: {
+            kind: "terminal",
+            exitPort: "resolved",
+            outputExpressions: {
+              fixedInstallment1Deadline: {
+                kind: "dateAdd",
+                fact: "req.legacyCohortDate",
+                days: { kind: "const", value: 0 },
+                endOfDay: true,
+              },
+            },
+          },
+        },
+      },
+      ui: { positions: {}, viewport: { x: 0, y: 0, zoom: 1 } },
+    });
+
+    const masterDoc = createLogicDocument({
+      id: "master_deadlines",
+      name: "All fee deadlines",
+      factCatalogVersion: dateCatalog.version,
+      timezone: "Asia/Kolkata",
+      interface: {
+        inputs: ["req.anchorDate", "req.legacyCohortDate"],
+        exitPorts: {
+          resolved: {
+            outputKeys: [
+              "installment1PaymentDeadline",
+              "fixedInstallment1Deadline",
+            ],
+          },
+        },
+      },
+      logic: {
+        initialState: "step_inst1",
+        variables: { db: [], req: ["req.anchorDate", "req.legacyCohortDate"] },
+        states: {
+          step_inst1: {
+            kind: "subflow",
+            label: "Installment 1 payment deadline",
+            flowRef: {
+              flowId: "inst1_deadline",
+              version: "1",
+              pinnedLogicHash: childDoc.contract.logicHash,
+            },
+            outputRoutes: { resolved: "done" },
+            defaultTarget: "done",
+          },
+          done: {
+            kind: "terminal",
+            exitPort: "resolved",
+            outputExpressions: {
+              fixedInstallment1Deadline: {
+                kind: "dateAdd",
+                fact: "req.legacyCohortDate",
+                days: { kind: "const", value: 0 },
+                endOfDay: true,
+              },
+            },
+          },
+        },
+      },
+      ui: { positions: {}, viewport: { x: 0, y: 0, zoom: 1 } },
+    });
+
+    const subflows = { inst1_deadline: childDoc };
+    const snapshot = {
+      db: {},
+      req: {
+        "req.anchorDate": "2026-12-01",
+        "req.legacyCohortDate": "2026-12-12",
+      },
+    };
+    const simEval = evaluateFlow(
+      masterDoc,
+      { snapshot, clock: simulatedClock, subflows },
+      dateCatalog,
+    );
+    expect(simEval.status).toBe("completed");
+
+    // 1. Simple Mode Studio hides Pin Drift, sha256, Subflow, DB Facts, Request Facts, Branch Shadowing (even on pin drift!)
+    const studioSimpleHtml = renderToStaticMarkup(
+      React.createElement(LogicStudio, {
+        value: masterDocWithPinDrift,
+        catalog: dateCatalog,
+        subflows,
+        onChange: () => {},
+      }),
+    );
+    expect(studioSimpleHtml).not.toContain("Pin Drift");
+    expect(studioSimpleHtml).not.toContain("sha256");
+    expect(studioSimpleHtml).not.toContain("DB Facts");
+    expect(studioSimpleHtml).not.toContain("Request Facts");
+    expect(studioSimpleHtml).not.toContain("Branch Shadowing");
+    expect(studioSimpleHtml).not.toContain("2026-11-25");
+
+    // 2. Playground with simulated clock labels countdown explicitly and hides 12 Dec from primary view
+    const simPgHtml = renderToStaticMarkup(
+      React.createElement(PlaygroundDrawer, {
+        doc: masterDoc,
+        catalog: dateCatalog,
+        subflows,
+        snapshot,
+        clock: simulatedClock,
+        evaluationResult: simEval,
+        bulkResult: null,
+        onChangeSnapshot: () => {},
+        onEvaluationResult: () => {},
+        onBulkResult: () => {},
+      }),
+    );
+    expect(simPgHtml).toContain("from simulated 25 Nov");
+    expect(simPgHtml).toContain("Legacy system values");
+    expect(simPgHtml).not.toContain("12 Dec");
+
+    // 3. Invalid input hides stale deadline results completely
+    const invalidPgHtml = renderToStaticMarkup(
+      React.createElement(PlaygroundDrawer, {
+        doc: masterDoc,
+        catalog: dateCatalog,
+        subflows,
+        snapshot: {
+          db: {},
+          req: {
+            "req.anchorDate": "not-a-date",
+            "req.legacyCohortDate": "2026-12-12",
+          },
+        },
+        clock: todayClock,
+        evaluationResult: simEval,
+        bulkResult: null,
+        onChangeSnapshot: () => {},
+        onEvaluationResult: () => {},
+        onBulkResult: () => {},
+      }),
+    );
+    expect(invalidPgHtml).toContain("Results hidden while");
+    expect(invalidPgHtml).not.toContain("08 Dec");
+
+    // 4. DateTimeline hides dots when invalid and renders swimlane when valid
+    const validTimelineHtml = renderToStaticMarkup(
+      React.createElement(DateTimeline, {
+        doc: masterDoc,
+        catalog: dateCatalog,
+        subflows,
+        snapshot,
+        evaluationResult: simEval,
+        clock: simulatedClock,
+      }),
+    );
+    expect(validTimelineHtml).toContain("Simulated");
+
+    const invalidTimelineHtml = renderToStaticMarkup(
+      React.createElement(DateTimeline, {
+        doc: masterDoc,
+        catalog: dateCatalog,
+        subflows,
+        snapshot,
+        evaluationResult: simEval,
+        clock: todayClock,
+        hasInvalidInputs: true,
+      }),
+    );
+    expect(invalidTimelineHtml).toContain("Results hidden while");
+    expect(invalidTimelineHtml).not.toContain("08 Dec");
+
+    // 5. FlowComposition in Advanced Mode reveals Pin Drift & Old system label
+    const compAdvHtml = renderToStaticMarkup(
+      React.createElement(FlowComposition, {
+        document: masterDocWithPinDrift,
+        catalog: dateCatalog,
+        subflows,
+        evaluationResult: simEval,
+        clock: simulatedClock,
+        advancedMode: true,
+      }),
+    );
+    expect(compAdvHtml).toContain("Old system value, not shown to students");
+    expect(compAdvHtml).toContain("Pin");
   });
 });

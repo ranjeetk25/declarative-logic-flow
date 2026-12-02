@@ -21,12 +21,16 @@ import {
   NOT_SET_SENTINEL,
   type StaticDiagnostic,
   type StepTransition,
+  calendarDateToDayNumber,
   canonicalizeJson,
   computeLogicHash,
   createLogicDocument,
   extractFactManifest,
   extractSubflowFromSelection,
   isForbiddenObjectKey,
+  isValidTimezone,
+  parseToEpochMs,
+  toCalendarDateString,
 } from "../core";
 
 export { decodeFlowHashUrl, encodeFlowHashUrl, isForbiddenObjectKey };
@@ -1845,3 +1849,361 @@ export function lookupRowCoverage(
 }
 
 export type BulkStrategyOption = NonNullable<BulkGeneratorOptions["strategy"]>;
+
+// ============================================================================
+// Clock, Deadline Countdown, Grammar & URL Deep-Link State Helpers
+// ============================================================================
+
+const SHORT_MONTHS = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+] as const;
+
+const DATE_LIKE_STRING_RE = /^\d{4}-\d{2}-\d{2}(?:$|[Tt ])/;
+
+function resolveSafeTimezone(timezone?: string): string {
+  return timezone && isValidTimezone(timezone) ? timezone : "UTC";
+}
+
+function isDateLikeValue(value: unknown): value is string | Date {
+  if (value instanceof Date) {
+    return !Number.isNaN(value.getTime());
+  }
+  return typeof value === "string" && DATE_LIKE_STRING_RE.test(value.trim());
+}
+
+export interface DeadlineCountdownInfo {
+  formattedDate: string;
+  relativeLabel: string;
+  daysRemaining: number | null;
+  isOverdue: boolean;
+  isDueToday: boolean;
+  isSimulatedClock: boolean;
+  simulatedClockLabel: string | null;
+}
+
+/** Return real wall-clock Today (`nowIso`) paired with a validated IANA timezone. */
+export function getRealTodayClock(timezone?: string): {
+  nowIso: string;
+  timezone: string;
+} {
+  return {
+    nowIso: new Date().toISOString(),
+    timezone: resolveSafeTimezone(timezone),
+  };
+}
+
+/** Format an ISO/SQL date or `Date` into deterministic `"D Mon"` (e.g. `"25 Nov"`, `"8 Dec"`). */
+export function formatShortCalendarDate(
+  isoOrDate: unknown,
+  timezone?: string,
+): string | null {
+  if (!isDateLikeValue(isoOrDate)) return null;
+  const tz = resolveSafeTimezone(timezone);
+  const epochMs = parseToEpochMs(isoOrDate, tz);
+  if (epochMs === null) return null;
+  const cal = toCalendarDateString(epochMs, tz);
+  if (!cal || cal.length < 10) return null;
+  const month = Number(cal.slice(5, 7));
+  const day = Number(cal.slice(8, 10));
+  const monthLabel = SHORT_MONTHS[month - 1];
+  if (!monthLabel || !Number.isInteger(day) || day < 1 || day > 31) {
+    return null;
+  }
+  return `${day} ${monthLabel}`;
+}
+
+/**
+ * Return `true` when `clockIso` falls on a different calendar date (in `timezone`)
+ * than real Today (`realNowIso ?? new Date().toISOString()`).
+ */
+export function isClockSimulated(
+  clockIso: string,
+  timezone?: string,
+  realNowIso?: string,
+): boolean {
+  const tz = resolveSafeTimezone(timezone);
+  const clockMs = parseToEpochMs(clockIso, tz);
+  const realMs = parseToEpochMs(realNowIso ?? new Date().toISOString(), tz);
+  if (clockMs === null || realMs === null) return false;
+  return toCalendarDateString(clockMs, tz) !== toCalendarDateString(realMs, tz);
+}
+
+/**
+ * Format a deadline value against `clock`, returning both calendar date (`"8 Dec"`)
+ * and relative countdown (`"Due today"`, `"in 7d"`, `"3d overdue"`), explicitly
+ * qualified with `" (from simulated 25 Nov)"` / `" (at simulated 25 Nov)"` whenever
+ * `clock` differs from real Today.
+ */
+export function formatDeadlineCountdown(
+  deadlineValue: unknown,
+  clock: { nowIso: string; timezone?: string },
+  realNowIso?: string,
+): DeadlineCountdownInfo | null {
+  if (!isDateLikeValue(deadlineValue)) return null;
+  const tz = resolveSafeTimezone(clock.timezone);
+  const deadlineMs = parseToEpochMs(deadlineValue, tz);
+  if (deadlineMs === null) return null;
+  const formattedDate = formatShortCalendarDate(deadlineValue, tz);
+  if (!formattedDate) return null;
+
+  const simulated = isClockSimulated(clock.nowIso, tz, realNowIso);
+  const simClockLabel = simulated
+    ? formatShortCalendarDate(clock.nowIso, tz)
+    : null;
+
+  const clockMs = parseToEpochMs(clock.nowIso, tz);
+  const deadlineDay = calendarDateToDayNumber(
+    toCalendarDateString(deadlineMs, tz),
+  );
+  const clockDay =
+    clockMs !== null
+      ? calendarDateToDayNumber(toCalendarDateString(clockMs, tz))
+      : null;
+
+  if (deadlineDay === null || clockDay === null) {
+    return {
+      formattedDate,
+      relativeLabel: formattedDate,
+      daysRemaining: null,
+      isOverdue: false,
+      isDueToday: false,
+      isSimulatedClock: simulated,
+      simulatedClockLabel: simClockLabel,
+    };
+  }
+
+  const daysRemaining = deadlineDay - clockDay;
+  const isOverdue = daysRemaining < 0;
+  const isDueToday = daysRemaining === 0;
+
+  let relativeLabel: string;
+  if (isDueToday) {
+    relativeLabel =
+      simulated && simClockLabel
+        ? `Due today (at simulated ${simClockLabel})`
+        : "Due today";
+  } else if (daysRemaining > 0) {
+    relativeLabel =
+      simulated && simClockLabel
+        ? `in ${daysRemaining}d (from simulated ${simClockLabel})`
+        : `in ${daysRemaining}d`;
+  } else {
+    const overdueDays = Math.abs(daysRemaining);
+    relativeLabel =
+      simulated && simClockLabel
+        ? `${overdueDays}d overdue (at simulated ${simClockLabel})`
+        : `${overdueDays}d overdue`;
+  }
+
+  return {
+    formattedDate,
+    relativeLabel,
+    daysRemaining,
+    isOverdue,
+    isDueToday,
+    isSimulatedClock: simulated,
+    simulatedClockLabel: simClockLabel,
+  };
+}
+
+/** Format `${count} ${singular|plural}` with proper singular/plural agreement (e.g. `"1 reference"`, `"2 references"`). */
+export function pluralize(
+  count: number,
+  singular: string,
+  plural?: string,
+): string {
+  const noun = count === 1 ? singular : (plural ?? `${singular}s`);
+  return `${count} ${noun}`;
+}
+
+export interface StudioUrlDeepLinkState {
+  flowId?: string;
+  tab?: "overview" | "rules" | "graph" | "test" | "diagnostics";
+  scenario?: string;
+  advanced?: boolean;
+}
+
+const STUDIO_URL_STATE_STORAGE_KEY = "logic-flow.studio.urlState";
+const VALID_STUDIO_TABS = new Set<NonNullable<StudioUrlDeepLinkState["tab"]>>([
+  "overview",
+  "rules",
+  "graph",
+  "test",
+  "diagnostics",
+]);
+
+function parseSafeParam(raw: string | null | undefined): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || isForbiddenObjectKey(trimmed)) return undefined;
+  return trimmed;
+}
+
+function parseTabParam(
+  raw: string | null | undefined,
+): StudioUrlDeepLinkState["tab"] | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim() as NonNullable<StudioUrlDeepLinkState["tab"]>;
+  return VALID_STUDIO_TABS.has(trimmed) ? trimmed : undefined;
+}
+
+function parseBoolParam(raw: unknown): boolean | undefined {
+  if (typeof raw === "boolean") return raw;
+  if (typeof raw !== "string") return undefined;
+  const lower = raw.trim().toLowerCase();
+  if (lower === "1" || lower === "true") return true;
+  if (lower === "0" || lower === "false") return false;
+  return undefined;
+}
+
+function applyParamsToState(
+  params: URLSearchParams,
+  target: StudioUrlDeepLinkState,
+): void {
+  const flowParam = parseSafeParam(params.get("flowId") ?? params.get("flow"));
+  if (flowParam !== undefined) target.flowId = flowParam;
+
+  const tabParam = parseTabParam(params.get("tab"));
+  if (tabParam !== undefined) target.tab = tabParam;
+
+  const scenarioParam = parseSafeParam(params.get("scenario"));
+  if (scenarioParam !== undefined) target.scenario = scenarioParam;
+
+  const advParam = parseBoolParam(params.get("advanced"));
+  if (advParam !== undefined) target.advanced = advParam;
+}
+
+/**
+ * Read active Studio navigation state (`flowId`, `tab`, `scenario`, `advanced`)
+ * safely in SSR/DOM environments, merging `localStorage` fallback with URL query/hash params.
+ */
+export function readStudioUrlState(): StudioUrlDeepLinkState {
+  if (typeof window === "undefined") {
+    return {};
+  }
+
+  const state: StudioUrlDeepLinkState = {};
+
+  try {
+    const rawStored = window.localStorage?.getItem(
+      STUDIO_URL_STATE_STORAGE_KEY,
+    );
+    if (rawStored) {
+      const parsed = JSON.parse(rawStored) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const storedFlow = parseSafeParam(
+          typeof parsed.flowId === "string" ? parsed.flowId : undefined,
+        );
+        if (storedFlow !== undefined) state.flowId = storedFlow;
+
+        const storedTab = parseTabParam(
+          typeof parsed.tab === "string" ? parsed.tab : undefined,
+        );
+        if (storedTab !== undefined) state.tab = storedTab;
+
+        const storedScenario = parseSafeParam(
+          typeof parsed.scenario === "string" ? parsed.scenario : undefined,
+        );
+        if (storedScenario !== undefined) state.scenario = storedScenario;
+
+        const storedAdv = parseBoolParam(parsed.advanced);
+        if (storedAdv !== undefined) state.advanced = storedAdv;
+      }
+    }
+  } catch {
+    // Ignore storage access or JSON parse errors in restricted environments.
+  }
+
+  try {
+    if (window.location.search) {
+      applyParamsToState(new URLSearchParams(window.location.search), state);
+    }
+    const rawHash = window.location.hash;
+    if (rawHash && !rawHash.startsWith("#pako:")) {
+      const stripped = rawHash.replace(/^#\??/, "");
+      if (stripped.includes("=")) {
+        applyParamsToState(new URLSearchParams(stripped), state);
+      }
+    }
+  } catch {
+    // Ignore malformed URL edge cases.
+  }
+
+  return state;
+}
+
+/**
+ * Persist Studio navigation state (`flowId`, `tab`, `scenario`, `advanced`) to
+ * both `localStorage` and URL search params without clobbering `#pako:` hashes.
+ */
+export function writeStudioUrlState(
+  patch: Partial<StudioUrlDeepLinkState>,
+): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+
+  const merged: StudioUrlDeepLinkState = { ...readStudioUrlState() };
+
+  if ("flowId" in patch) {
+    const val = parseSafeParam(patch.flowId);
+    if (val === undefined) merged.flowId = undefined;
+    else merged.flowId = val;
+  }
+  if ("tab" in patch) {
+    const val = parseTabParam(patch.tab);
+    if (val === undefined) merged.tab = undefined;
+    else merged.tab = val;
+  }
+  if ("scenario" in patch) {
+    const val = parseSafeParam(patch.scenario);
+    if (val === undefined) merged.scenario = undefined;
+    else merged.scenario = val;
+  }
+  if ("advanced" in patch) {
+    if (patch.advanced === undefined) merged.advanced = undefined;
+    else merged.advanced = Boolean(patch.advanced);
+  }
+
+  try {
+    window.localStorage?.setItem(
+      STUDIO_URL_STATE_STORAGE_KEY,
+      JSON.stringify(merged),
+    );
+  } catch {
+    // Ignore storage quota/permission errors.
+  }
+
+  try {
+    const url = new URL(window.location.href);
+    url.searchParams.delete("flow");
+
+    if (merged.flowId) url.searchParams.set("flowId", merged.flowId);
+    else url.searchParams.delete("flowId");
+
+    if (merged.tab) url.searchParams.set("tab", merged.tab);
+    else url.searchParams.delete("tab");
+
+    if (merged.scenario) url.searchParams.set("scenario", merged.scenario);
+    else url.searchParams.delete("scenario");
+
+    if (merged.advanced === true) url.searchParams.set("advanced", "1");
+    else url.searchParams.delete("advanced");
+
+    const nextHref = `${url.pathname}${url.search}${url.hash}`;
+    window.history.replaceState(window.history.state, "", nextHref);
+  } catch {
+    // Ignore history replaceState errors in synthetic test DOMs.
+  }
+}

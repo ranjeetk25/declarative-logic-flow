@@ -1,14 +1,16 @@
 import { type FactCatalog, factNamespaceOf } from "./catalog";
 import { calendarDateToDayNumber, toCalendarDateString } from "./dates";
 import { INVALID_REGEX_MESSAGE, compileSafeRegex } from "./safeRegex";
-import { formatSubflowKey } from "./subflow";
+import { formatSubflowKey, resolveSubflowDocument } from "./subflow";
 import {
+  type BranchStateNode,
   type ConditionNode,
   type ConditionPredicate,
   type DerivedExpr,
   type LogicDocument,
   type LogicGraph,
   type LogicStateNode,
+  MAX_CONDITION_DEPTH,
   NOT_SET_SENTINEL,
   type ScalarPrimitive,
   type StaticDiagnostic,
@@ -16,6 +18,9 @@ import {
 
 const MAX_BOX_PIECES = 2048;
 const MAX_GAP_DIAGNOSTICS = 8;
+const MAX_BRANCH_RULES = 64;
+const MAX_BRANCH_CLAUSE_CHECKS = 2500;
+const MAX_CUMULATIVE_CLAUSES = 64;
 const MS_PER_DAY = 86_400_000;
 const OTHER_SENTINEL = "__logic_flow_other__";
 
@@ -108,6 +113,8 @@ function walkDerivedExprFacts(
     case "fact":
     case "mapValue":
     case "dateDiff":
+    case "nextWeekday":
+    case "dateBoundary":
       visit(expr.fact);
       break;
     case "dateAdd":
@@ -1810,7 +1817,7 @@ export function analyzeLogicDocument(
     for (const [stateId, state] of Object.entries(docGraph.states)) {
       if (state.kind !== "subflow") continue;
       const refKey = formatSubflowKey(state.flowRef);
-      const child = subflows?.[refKey] ?? subflows?.[state.flowRef.flowId];
+      const child = resolveSubflowDocument(state.flowRef, subflows);
 
       if (
         child &&
@@ -2022,11 +2029,997 @@ export function analyzeLogicDocument(
     }
   }
 
-  // 6. Decision table hyperrectangle analysis
+  // 6. Decision table hyperrectangle analysis & branch rule overlap/reachability analysis
   for (const [stateId, state] of Object.entries(states)) {
     if (state.kind === "decisionTable") {
       analyzeDecisionTable(stateId, state, catalog, diagnostics);
+    } else if (state.kind === "branch") {
+      diagnostics.push(...analyzeBranchStateRules(stateId, state, catalog));
     }
+  }
+
+  return diagnostics;
+}
+
+// ============================================================================
+// Branch Rule Overlap, Shadowing & Unreachability Analyzer
+// ============================================================================
+
+type NnfNode =
+  | { kind: "true" }
+  | { kind: "false" }
+  | { kind: "lit"; pred: ConditionPredicate; negated: boolean }
+  | { kind: "and"; children: readonly NnfNode[] }
+  | { kind: "or"; children: readonly NnfNode[] };
+
+interface BranchLiteral {
+  pred: ConditionPredicate;
+  negated: boolean;
+}
+
+type BranchConjunction = readonly BranchLiteral[];
+
+class BranchComplexityExceededError extends Error {}
+
+function getConditionAstDepth(node: ConditionNode, depth = 1): number {
+  if (node.op === "all" || node.op === "anyGroup") {
+    let max = depth;
+    for (const child of node.conditions) {
+      const childDepth = getConditionAstDepth(child, depth + 1);
+      if (childDepth > max) max = childDepth;
+      if (max > MAX_CONDITION_DEPTH + 1) return max;
+    }
+    return max;
+  }
+  if (node.op === "not") {
+    return getConditionAstDepth(node.condition, depth + 1);
+  }
+  return depth;
+}
+
+function toNnf(node: ConditionNode, negated: boolean): NnfNode {
+  if (node.op === "any") {
+    return negated ? { kind: "false" } : { kind: "true" };
+  }
+  if (node.op === "not") {
+    return toNnf(node.condition, !negated);
+  }
+  if (node.op === "all") {
+    if (node.conditions.length === 0) {
+      return negated ? { kind: "false" } : { kind: "true" };
+    }
+    const children = node.conditions.map((c) => toNnf(c, negated));
+    return negated ? { kind: "or", children } : { kind: "and", children };
+  }
+  if (node.op === "anyGroup") {
+    if (node.conditions.length === 0) {
+      return negated ? { kind: "true" } : { kind: "false" };
+    }
+    const children = node.conditions.map((c) => toNnf(c, negated));
+    return negated ? { kind: "and", children } : { kind: "or", children };
+  }
+  return { kind: "lit", pred: node, negated };
+}
+
+interface BranchFactConstraint {
+  canBeMissing: boolean;
+  canBePresent: boolean;
+  presentScalarAllowed: Set<ScalarPrimitive> | null;
+  presentScalarExcluded: Set<ScalarPrimitive>;
+  numAllowed: boolean;
+  nonNumAllowed: boolean;
+  numIntervals: Interval1D[];
+  truthyRequired: boolean | null;
+  isValidRequired: boolean | null;
+  isEmptyRequired: boolean | null;
+  relOffsets: Map<string, Interval1D[]>;
+  relOffsetNegations: Map<string, Interval1D[]>;
+  calendarDates: Map<string, Interval1D[]>;
+  calendarDateNegations: Map<string, Interval1D[]>;
+  opaquePositives: Set<string>;
+  opaqueNegatives: Set<string>;
+}
+
+function createEmptyFactConstraint(): BranchFactConstraint {
+  return {
+    canBeMissing: true,
+    canBePresent: true,
+    presentScalarAllowed: null,
+    presentScalarExcluded: new Set(),
+    numAllowed: true,
+    nonNumAllowed: true,
+    numIntervals: [
+      {
+        lo: Number.NEGATIVE_INFINITY,
+        hi: Number.POSITIVE_INFINITY,
+        loOpen: true,
+        hiOpen: true,
+      },
+    ],
+    truthyRequired: null,
+    isValidRequired: null,
+    isEmptyRequired: null,
+    relOffsets: new Map(),
+    relOffsetNegations: new Map(),
+    calendarDates: new Map(),
+    calendarDateNegations: new Map(),
+    opaquePositives: new Set(),
+    opaqueNegatives: new Set(),
+  };
+}
+
+function restrictScalarAllowed(
+  c: BranchFactConstraint,
+  allowed: Iterable<ScalarPrimitive>,
+): void {
+  const next = new Set<ScalarPrimitive>();
+  for (const val of allowed) {
+    if (val === null || val === NOT_SET_SENTINEL) continue;
+    if (c.presentScalarAllowed === null || c.presentScalarAllowed.has(val)) {
+      next.add(val);
+    }
+  }
+  c.presentScalarAllowed = next;
+}
+
+function intersectFactIntervalMap(
+  map: Map<string, Interval1D[]>,
+  key: string,
+  ivs: readonly Interval1D[],
+  isInt: boolean,
+): void {
+  const normalized = normalizeIntervals(ivs, isInt);
+  const existing = map.get(key);
+  if (existing) {
+    map.set(key, intersectIntervals(existing, normalized, isInt));
+  } else {
+    map.set(key, normalized);
+  }
+}
+
+function appendIntervalListMap(
+  map: Map<string, Interval1D[]>,
+  key: string,
+  ivs: readonly Interval1D[],
+  isInt: boolean,
+): void {
+  const normalized = normalizeIntervals(ivs, isInt);
+  const existing = map.get(key) ?? [];
+  map.set(key, normalizeIntervals([...existing, ...normalized], isInt));
+}
+
+function getLitFactKey(pred: ConditionPredicate): string {
+  if (
+    pred.op === "onCalendarDate" ||
+    pred.op === "beforeDate" ||
+    pred.op === "afterDate" ||
+    pred.op === "dateBetween"
+  ) {
+    return pred.fact && pred.fact !== "" ? pred.fact : "clock.now";
+  }
+  return pred.fact ?? "*";
+}
+
+function predicateInterval(pred: ConditionPredicate): Interval1D[] | null {
+  switch (pred.op) {
+    case "gt":
+      return Number.isFinite(pred.value)
+        ? [
+            {
+              lo: pred.value,
+              hi: Number.POSITIVE_INFINITY,
+              loOpen: true,
+              hiOpen: true,
+            },
+          ]
+        : [];
+    case "gte":
+      return Number.isFinite(pred.value)
+        ? [
+            {
+              lo: pred.value,
+              hi: Number.POSITIVE_INFINITY,
+              loOpen: false,
+              hiOpen: true,
+            },
+          ]
+        : [];
+    case "lt":
+      return Number.isFinite(pred.value)
+        ? [
+            {
+              lo: Number.NEGATIVE_INFINITY,
+              hi: pred.value,
+              loOpen: true,
+              hiOpen: true,
+            },
+          ]
+        : [];
+    case "lte":
+      return Number.isFinite(pred.value)
+        ? [
+            {
+              lo: Number.NEGATIVE_INFINITY,
+              hi: pred.value,
+              loOpen: true,
+              hiOpen: false,
+            },
+          ]
+        : [];
+    case "between":
+      return Number.isFinite(pred.min) && Number.isFinite(pred.max)
+        ? [
+            {
+              lo: pred.min,
+              hi: pred.max,
+              loOpen: !(pred.minInclusive ?? true),
+              hiOpen: !(pred.maxInclusive ?? true),
+            },
+          ]
+        : [];
+    default:
+      return null;
+  }
+}
+
+function calendarPredicateInterval(
+  pred: ConditionPredicate,
+): Interval1D[] | null {
+  switch (pred.op) {
+    case "onCalendarDate": {
+      const day = calendarDateToDayNumber(pred.date);
+      return day === null
+        ? []
+        : [{ lo: day, hi: day, loOpen: false, hiOpen: false }];
+    }
+    case "beforeDate": {
+      const day = calendarDateToDayNumber(pred.date);
+      return day === null
+        ? []
+        : [
+            {
+              lo: Number.NEGATIVE_INFINITY,
+              hi: day,
+              loOpen: true,
+              hiOpen: true,
+            },
+          ];
+    }
+    case "afterDate": {
+      const day = calendarDateToDayNumber(pred.date);
+      return day === null
+        ? []
+        : [
+            {
+              lo: day,
+              hi: Number.POSITIVE_INFINITY,
+              loOpen: true,
+              hiOpen: true,
+            },
+          ];
+    }
+    case "dateBetween": {
+      const minDay = calendarDateToDayNumber(pred.minDate);
+      const maxDay = calendarDateToDayNumber(pred.maxDate);
+      return minDay === null || maxDay === null
+        ? []
+        : [{ lo: minDay, hi: maxDay, loOpen: false, hiOpen: false }];
+    }
+    default:
+      return null;
+  }
+}
+
+function applyLiteralToConstraint(
+  c: BranchFactConstraint,
+  lit: BranchLiteral,
+): void {
+  const p = lit.pred;
+  if (p.op === "any") {
+    if (lit.negated) {
+      c.canBeMissing = false;
+      c.canBePresent = false;
+    }
+    return;
+  }
+
+  switch (p.op) {
+    case "isSet":
+      if (lit.negated) c.canBePresent = false;
+      else c.canBeMissing = false;
+      break;
+    case "isNotSet":
+      if (lit.negated) c.canBeMissing = false;
+      else c.canBePresent = false;
+      break;
+    case "truthy":
+      if (lit.negated) {
+        if (c.truthyRequired === true) {
+          c.canBeMissing = false;
+          c.canBePresent = false;
+        }
+        c.truthyRequired = false;
+      } else {
+        if (c.truthyRequired === false) {
+          c.canBeMissing = false;
+          c.canBePresent = false;
+        }
+        c.truthyRequired = true;
+        c.canBeMissing = false;
+      }
+      break;
+    case "falsy":
+      if (lit.negated) {
+        if (c.truthyRequired === false) {
+          c.canBeMissing = false;
+          c.canBePresent = false;
+        }
+        c.truthyRequired = true;
+        c.canBeMissing = false;
+      } else {
+        if (c.truthyRequired === true) {
+          c.canBeMissing = false;
+          c.canBePresent = false;
+        }
+        c.truthyRequired = false;
+      }
+      break;
+    case "isValid":
+      if (lit.negated) {
+        if (c.isValidRequired === true) {
+          c.canBeMissing = false;
+          c.canBePresent = false;
+        }
+        c.isValidRequired = false;
+      } else {
+        if (c.isValidRequired === false) {
+          c.canBeMissing = false;
+          c.canBePresent = false;
+        }
+        c.isValidRequired = true;
+        c.canBeMissing = false;
+      }
+      break;
+    case "isEmpty":
+      if (lit.negated) {
+        if (c.isEmptyRequired === true) {
+          c.canBeMissing = false;
+          c.canBePresent = false;
+        }
+        c.isEmptyRequired = false;
+        c.canBeMissing = false;
+      } else {
+        if (c.isEmptyRequired === false) {
+          c.canBeMissing = false;
+          c.canBePresent = false;
+        }
+        c.isEmptyRequired = true;
+      }
+      break;
+    case "isNotEmpty":
+      if (lit.negated) {
+        if (c.isEmptyRequired === false) {
+          c.canBeMissing = false;
+          c.canBePresent = false;
+        }
+        c.isEmptyRequired = true;
+      } else {
+        if (c.isEmptyRequired === true) {
+          c.canBeMissing = false;
+          c.canBePresent = false;
+        }
+        c.isEmptyRequired = false;
+        c.canBeMissing = false;
+      }
+      break;
+    case "eq": {
+      const isNullishVal = p.value === null || p.value === NOT_SET_SENTINEL;
+      if (!lit.negated) {
+        if (isNullishVal) {
+          c.canBePresent = false;
+        } else {
+          if (p.missingPolicy !== "includeMissing") c.canBeMissing = false;
+          restrictScalarAllowed(c, [p.value]);
+        }
+      } else {
+        if (isNullishVal) {
+          c.canBeMissing = false;
+        } else {
+          if (p.missingPolicy === "includeMissing") c.canBeMissing = false;
+          c.presentScalarExcluded.add(p.value);
+        }
+      }
+      break;
+    }
+    case "neq": {
+      const isNullishVal = p.value === null || p.value === NOT_SET_SENTINEL;
+      if (!lit.negated) {
+        if (isNullishVal) {
+          c.canBeMissing = false;
+        } else {
+          if (p.missingPolicy !== "includeMissing") c.canBeMissing = false;
+          c.presentScalarExcluded.add(p.value);
+        }
+      } else {
+        if (isNullishVal) {
+          c.canBePresent = false;
+        } else {
+          if (p.missingPolicy === "includeMissing") c.canBeMissing = false;
+          restrictScalarAllowed(c, [p.value]);
+        }
+      }
+      break;
+    }
+    case "in": {
+      const hasMissing =
+        p.value.includes(null) || p.value.includes(NOT_SET_SENTINEL);
+      const passesOnMissing =
+        hasMissing || p.missingPolicy === "includeMissing";
+      const nonMissing = p.value.filter(
+        (v) => v !== null && v !== NOT_SET_SENTINEL,
+      );
+      if (!lit.negated) {
+        if (!passesOnMissing) c.canBeMissing = false;
+        restrictScalarAllowed(c, nonMissing);
+      } else {
+        if (passesOnMissing) c.canBeMissing = false;
+        for (const v of nonMissing) c.presentScalarExcluded.add(v);
+      }
+      break;
+    }
+    case "notIn": {
+      const hasMissing =
+        p.value.includes(null) || p.value.includes(NOT_SET_SENTINEL);
+      const passesOnMissing =
+        !hasMissing && p.missingPolicy === "includeMissing";
+      const nonMissing = p.value.filter(
+        (v) => v !== null && v !== NOT_SET_SENTINEL,
+      );
+      if (!lit.negated) {
+        if (!passesOnMissing) c.canBeMissing = false;
+        for (const v of nonMissing) c.presentScalarExcluded.add(v);
+      } else {
+        if (passesOnMissing) c.canBeMissing = false;
+        restrictScalarAllowed(c, nonMissing);
+      }
+      break;
+    }
+    case "gt":
+    case "gte":
+    case "lt":
+    case "lte":
+    case "between": {
+      const ivs = predicateInterval(p);
+      if (!ivs) break;
+      if (!lit.negated) {
+        c.canBeMissing = false;
+        c.nonNumAllowed = false;
+        c.numIntervals = intersectIntervals(c.numIntervals, ivs, false);
+        if (c.numIntervals.length === 0) c.numAllowed = false;
+      } else if (!c.canBeMissing && !c.nonNumAllowed) {
+        c.numIntervals = subtractIntervals(c.numIntervals, ivs, false);
+        if (c.numIntervals.length === 0) c.numAllowed = false;
+      }
+      break;
+    }
+    case "relativeOffset": {
+      const rawMin = p.min ?? Number.NEGATIVE_INFINITY;
+      const lo = p.mode === "elapsed" ? Math.max(0, rawMin) : rawMin;
+      const hi = p.max ?? Number.POSITIVE_INFINITY;
+      const key = `${p.unit}::${p.mode ?? "window"}::${p.timezone ?? ""}`;
+      const isInt = p.unit === "calendarDays";
+      const ivs: Interval1D[] = [
+        {
+          lo,
+          hi,
+          loOpen: lo === Number.NEGATIVE_INFINITY,
+          hiOpen: hi === Number.POSITIVE_INFINITY,
+        },
+      ];
+      if (!lit.negated) {
+        c.canBeMissing = false;
+        intersectFactIntervalMap(c.relOffsets, key, ivs, isInt);
+      } else {
+        appendIntervalListMap(c.relOffsetNegations, key, ivs, isInt);
+      }
+      break;
+    }
+    case "onCalendarDate":
+    case "beforeDate":
+    case "afterDate":
+    case "dateBetween": {
+      const ivs = calendarPredicateInterval(p);
+      if (!ivs) break;
+      const key = p.timezone ?? "";
+      if (!lit.negated) {
+        c.canBeMissing = false;
+        intersectFactIntervalMap(c.calendarDates, key, ivs, true);
+      } else {
+        appendIntervalListMap(c.calendarDateNegations, key, ivs, true);
+      }
+      break;
+    }
+    default: {
+      const opSig = JSON.stringify({
+        op: p.op,
+        value: "value" in p ? p.value : undefined,
+        ignoreCase: "ignoreCase" in p ? p.ignoreCase : undefined,
+      });
+      if (lit.negated) c.opaqueNegatives.add(opSig);
+      else c.opaquePositives.add(opSig);
+      break;
+    }
+  }
+}
+
+function isScalarValidForFact(
+  val: ScalarPrimitive,
+  factId: string,
+  catalog: FactCatalog | undefined,
+): boolean {
+  const def =
+    catalog && Object.hasOwn(catalog.facts, factId)
+      ? catalog.facts[factId]
+      : undefined;
+  if (!def) return false;
+  switch (def.valueType) {
+    case "boolean":
+      return typeof val === "boolean";
+    case "number":
+      return typeof val === "number" && Number.isFinite(val);
+    case "string":
+      return typeof val === "string";
+    case "enum":
+      return (
+        typeof val === "string" &&
+        Boolean(def.allowedValues?.some((o) => o.value === val))
+      );
+    case "date":
+      return typeof val === "string" || typeof val === "number";
+    case "string[]":
+      return false;
+  }
+}
+
+function isNumberInIntervals(
+  num: number,
+  intervals: readonly Interval1D[],
+): boolean {
+  if (!Number.isFinite(num)) return false;
+  for (const iv of intervals) {
+    const loOk = iv.loOpen ? num > iv.lo : num >= iv.lo;
+    const hiOk = iv.hiOpen ? num < iv.hi : num <= iv.hi;
+    if (loOk && hiOk) return true;
+  }
+  return false;
+}
+
+function finalizeConstraintSatisfiable(
+  c: BranchFactConstraint,
+  factId: string,
+  catalog?: FactCatalog,
+): boolean {
+  if (factId === "clock.now") {
+    c.canBeMissing = false;
+  }
+
+  for (const sig of c.opaquePositives) {
+    if (c.opaqueNegatives.has(sig)) {
+      return false;
+    }
+  }
+
+  if (c.isValidRequired === true) {
+    const def =
+      catalog && Object.hasOwn(catalog.facts, factId)
+        ? catalog.facts[factId]
+        : undefined;
+    if (!def) {
+      c.canBePresent = false;
+    } else if (def.valueType === "number") {
+      c.nonNumAllowed = false;
+    } else if (def.valueType === "boolean") {
+      c.numAllowed = false;
+      restrictScalarAllowed(c, [true, false]);
+    } else if (def.valueType === "enum") {
+      c.numAllowed = false;
+      restrictScalarAllowed(
+        c,
+        (def.allowedValues ?? []).map((o) => o.value),
+      );
+    } else {
+      c.numAllowed = false;
+    }
+  } else if (c.isValidRequired === false) {
+    const def =
+      catalog && Object.hasOwn(catalog.facts, factId)
+        ? catalog.facts[factId]
+        : undefined;
+    if (
+      def?.valueType === "date" &&
+      (c.relOffsets.size > 0 || c.calendarDates.size > 0)
+    ) {
+      c.canBePresent = false;
+    } else if (
+      def?.valueType === "number" &&
+      !c.nonNumAllowed &&
+      c.numAllowed
+    ) {
+      c.canBePresent = false;
+    }
+  }
+
+  if (c.truthyRequired === true) {
+    c.canBeMissing = false;
+    c.presentScalarExcluded.add(false);
+    c.presentScalarExcluded.add(0);
+    c.presentScalarExcluded.add("");
+  } else if (c.truthyRequired === false) {
+    restrictScalarAllowed(c, [false, 0, ""]);
+  }
+
+  if (c.isEmptyRequired === true) {
+    c.numAllowed = false;
+    if (c.presentScalarAllowed !== null) {
+      restrictScalarAllowed(c, [""]);
+    }
+  } else if (c.isEmptyRequired === false) {
+    c.canBeMissing = false;
+    c.presentScalarExcluded.add("");
+  }
+
+  if (c.numAllowed) {
+    const excludedNums: Interval1D[] = [];
+    for (const ex of c.presentScalarExcluded) {
+      if (typeof ex === "number" && Number.isFinite(ex)) {
+        excludedNums.push({ lo: ex, hi: ex, loOpen: false, hiOpen: false });
+      }
+    }
+    if (excludedNums.length > 0) {
+      c.numIntervals = subtractIntervals(
+        c.numIntervals,
+        normalizeIntervals(excludedNums, false),
+        false,
+      );
+    }
+    if (c.numIntervals.length === 0) c.numAllowed = false;
+  }
+
+  if (c.canBePresent && c.presentScalarAllowed !== null) {
+    let anyScalarLeft = false;
+    for (const val of c.presentScalarAllowed) {
+      if (c.presentScalarExcluded.has(val)) continue;
+      if (typeof val === "number") {
+        if (!c.numAllowed || !isNumberInIntervals(val, c.numIntervals)) {
+          continue;
+        }
+      } else if (!c.nonNumAllowed) {
+        continue;
+      }
+      if (
+        c.isValidRequired === true &&
+        !isScalarValidForFact(val, factId, catalog)
+      ) {
+        continue;
+      }
+      anyScalarLeft = true;
+      break;
+    }
+    if (!anyScalarLeft) c.canBePresent = false;
+  }
+
+  if (!c.numAllowed && !c.nonNumAllowed) {
+    c.canBePresent = false;
+  }
+
+  for (const [key, ivs] of c.relOffsets.entries()) {
+    const isInt = key.startsWith("calendarDays::");
+    const negs = c.relOffsetNegations.get(key);
+    const remaining = negs ? subtractIntervals(ivs, negs, isInt) : ivs;
+    if (remaining.length === 0) {
+      c.canBePresent = false;
+      break;
+    }
+  }
+
+  if (factId === "clock.now" && c.calendarDateNegations.size > 0) {
+    for (const [key, negs] of c.calendarDateNegations.entries()) {
+      const base = c.calendarDates.get(key) ?? [
+        {
+          lo: Number.NEGATIVE_INFINITY,
+          hi: Number.POSITIVE_INFINITY,
+          loOpen: true,
+          hiOpen: true,
+        },
+      ];
+      if (subtractIntervals(base, negs, true).length === 0) {
+        c.canBePresent = false;
+        break;
+      }
+    }
+  } else {
+    for (const [key, ivs] of c.calendarDates.entries()) {
+      const negs = c.calendarDateNegations.get(key);
+      const remaining = negs ? subtractIntervals(ivs, negs, true) : ivs;
+      if (remaining.length === 0) {
+        c.canBePresent = false;
+        break;
+      }
+    }
+  }
+
+  return c.canBeMissing || c.canBePresent;
+}
+
+function isConjunctionSatisfiable(
+  conj: BranchConjunction,
+  catalog: FactCatalog | undefined,
+  budget: { checks: number },
+): boolean {
+  budget.checks++;
+  if (budget.checks > MAX_BRANCH_CLAUSE_CHECKS) {
+    throw new BranchComplexityExceededError();
+  }
+
+  if (conj.length === 0) return true;
+
+  const byFact = new Map<string, BranchLiteral[]>();
+  for (const lit of conj) {
+    if (lit.pred.op === "any") {
+      if (lit.negated) return false;
+      continue;
+    }
+    const factKey = getLitFactKey(lit.pred);
+    let list = byFact.get(factKey);
+    if (!list) {
+      list = [];
+      byFact.set(factKey, list);
+    }
+    list.push(lit);
+  }
+
+  for (const [factId, lits] of byFact.entries()) {
+    const constraint = createEmptyFactConstraint();
+    // Apply positive literals before negated ones so negative interval/type checks
+    // benefit from positive missingness/numeric narrowing regardless of clause order.
+    const sorted = [...lits].sort(
+      (a, b) => Number(a.negated) - Number(b.negated),
+    );
+    for (const lit of sorted) {
+      applyLiteralToConstraint(constraint, lit);
+    }
+    if (!finalizeConstraintSatisfiable(constraint, factId, catalog)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+function nnfToDnf(
+  nnf: NnfNode,
+  catalog: FactCatalog | undefined,
+  budget: { checks: number },
+): BranchConjunction[] {
+  if (budget.checks > MAX_BRANCH_CLAUSE_CHECKS) {
+    throw new BranchComplexityExceededError();
+  }
+  switch (nnf.kind) {
+    case "true":
+      return [[]];
+    case "false":
+      return [];
+    case "lit": {
+      const single: BranchConjunction = [
+        { pred: nnf.pred, negated: nnf.negated },
+      ];
+      return isConjunctionSatisfiable(single, catalog, budget) ? [single] : [];
+    }
+    case "or": {
+      const out: BranchConjunction[] = [];
+      for (const child of nnf.children) {
+        const childDnf = nnfToDnf(child, catalog, budget);
+        for (const conj of childDnf) {
+          out.push(conj);
+          if (out.length > MAX_BRANCH_CLAUSE_CHECKS) {
+            throw new BranchComplexityExceededError();
+          }
+        }
+      }
+      return out;
+    }
+    case "and": {
+      let acc: BranchConjunction[] = [[]];
+      for (const child of nnf.children) {
+        const childDnf = nnfToDnf(child, catalog, budget);
+        if (childDnf.length === 0) return [];
+        const next: BranchConjunction[] = [];
+        for (const left of acc) {
+          for (const right of childDnf) {
+            const combined = [...left, ...right];
+            if (isConjunctionSatisfiable(combined, catalog, budget)) {
+              next.push(combined);
+              if (next.length > MAX_BRANCH_CLAUSE_CHECKS) {
+                throw new BranchComplexityExceededError();
+              }
+            }
+          }
+        }
+        if (next.length === 0) return [];
+        acc = next;
+      }
+      return acc;
+    }
+  }
+}
+
+function isDnfSubsumedByNegatedNnf(
+  targetDnf: readonly BranchConjunction[],
+  negatedPriorNnf: NnfNode,
+  catalog: FactCatalog | undefined,
+  budget: { checks: number },
+): boolean {
+  const negDnf = nnfToDnf(negatedPriorNnf, catalog, budget);
+  if (negDnf.length === 0) return true;
+  for (const left of targetDnf) {
+    for (const right of negDnf) {
+      const combined = [...left, ...right];
+      if (isConjunctionSatisfiable(combined, catalog, budget)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/**
+ * Analyze ordered rules in a `branch` state for:
+ * - `BRANCH_UNREACHABLE_RULE` (`warn`): rules after an unconditional catch-all rule or with contradictory conditions
+ * - `BRANCH_SHADOWED_RULE` (`warn`): rules completely subsumed by earlier rules
+ * - `BRANCH_ANALYSIS_BOUNDED` (`info`): emitted when complexity bounds (>64 rules, AST depth >8, or >2500 clause checks) are exceeded
+ */
+export function analyzeBranchStateRules(
+  stateId: string,
+  state: BranchStateNode,
+  catalog?: FactCatalog,
+): StaticDiagnostic[] {
+  const diagnostics: StaticDiagnostic[] = [];
+
+  if (state.rules.length > MAX_BRANCH_RULES) {
+    diagnostics.push({
+      severity: "info",
+      code: "BRANCH_ANALYSIS_BOUNDED",
+      stateId,
+      message: `Branch rule analysis for "${stateId}" was bounded because it declares ${state.rules.length} rules (limit: ${MAX_BRANCH_RULES}).`,
+    });
+    return diagnostics;
+  }
+
+  for (const rule of state.rules) {
+    if (getConditionAstDepth(rule.when) > MAX_CONDITION_DEPTH) {
+      diagnostics.push({
+        severity: "info",
+        code: "BRANCH_ANALYSIS_BOUNDED",
+        stateId,
+        ruleId: rule.id,
+        message: `Branch rule analysis for "${stateId}" was bounded because rule "${rule.id}" exceeds AST depth ${MAX_CONDITION_DEPTH}.`,
+      });
+      return diagnostics;
+    }
+  }
+
+  const budget = { checks: 0 };
+  const enabledRules = state.rules.filter((r) => r.enabled !== false);
+
+  interface AnalyzedRule {
+    id: string;
+    dnf: BranchConjunction[];
+    negNnf: NnfNode;
+  }
+
+  const priorReachable: AnalyzedRule[] = [];
+  let catchAllRuleId: string | null = null;
+
+  try {
+    for (const rule of enabledRules) {
+      if (catchAllRuleId !== null) {
+        diagnostics.push({
+          severity: "warn",
+          code: "BRANCH_UNREACHABLE_RULE",
+          stateId,
+          ruleId: rule.id,
+          message: `Rule "${rule.id}" in branch "${stateId}" is unreachable after unconditional rule "${catchAllRuleId}".`,
+        });
+        continue;
+      }
+
+      const posNnf = toNnf(rule.when, false);
+      const dnf = nnfToDnf(posNnf, catalog, budget);
+
+      if (dnf.length === 0) {
+        diagnostics.push({
+          severity: "warn",
+          code: "BRANCH_UNREACHABLE_RULE",
+          stateId,
+          ruleId: rule.id,
+          message: `Rule "${rule.id}" in branch "${stateId}" has a contradictory condition and can never match.`,
+        });
+        continue;
+      }
+
+      const negNnf = toNnf(rule.when, true);
+      const negDnf = nnfToDnf(negNnf, catalog, budget);
+      const isTautology = negDnf.length === 0;
+
+      // Pairwise subsumption against each reachable prior rule
+      let shadowedById: string | null = null;
+      for (const prior of priorReachable) {
+        if (isDnfSubsumedByNegatedNnf(dnf, prior.negNnf, catalog, budget)) {
+          shadowedById = prior.id;
+          break;
+        }
+      }
+
+      if (shadowedById !== null) {
+        diagnostics.push({
+          severity: "warn",
+          code: "BRANCH_SHADOWED_RULE",
+          stateId,
+          ruleId: rule.id,
+          message: `Rule "${rule.id}" in branch "${stateId}" is completely shadowed by earlier rule "${shadowedById}".`,
+        });
+      } else if (priorReachable.length > 1) {
+        // Bounded cumulative union subsumption check: R_j ∧ ¬R_0 ∧ ... ∧ ¬R_{j-1}
+        let remaining: BranchConjunction[] = [...dnf];
+        let exceededCap = false;
+        for (const prior of priorReachable) {
+          const priorNegDnf = nnfToDnf(prior.negNnf, catalog, budget);
+          const nextRemaining: BranchConjunction[] = [];
+          for (const left of remaining) {
+            for (const right of priorNegDnf) {
+              const combined = [...left, ...right];
+              if (isConjunctionSatisfiable(combined, catalog, budget)) {
+                nextRemaining.push(combined);
+                if (nextRemaining.length > MAX_CUMULATIVE_CLAUSES) {
+                  exceededCap = true;
+                  break;
+                }
+              }
+            }
+            if (exceededCap) break;
+          }
+          if (exceededCap) break;
+          remaining = nextRemaining;
+          if (remaining.length === 0) break;
+        }
+        if (!exceededCap && remaining.length === 0) {
+          diagnostics.push({
+            severity: "warn",
+            code: "BRANCH_SHADOWED_RULE",
+            stateId,
+            ruleId: rule.id,
+            message: `Rule "${rule.id}" in branch "${stateId}" is completely shadowed by preceding rules.`,
+          });
+        }
+      }
+
+      priorReachable.push({ id: rule.id, dnf, negNnf });
+      if (isTautology) {
+        catchAllRuleId = rule.id;
+      }
+    }
+  } catch (err) {
+    if (err instanceof BranchComplexityExceededError) {
+      return [
+        {
+          severity: "info",
+          code: "BRANCH_ANALYSIS_BOUNDED",
+          stateId,
+          message: `Branch rule analysis for "${stateId}" exceeded ${MAX_BRANCH_CLAUSE_CHECKS} clause checks and was bounded.`,
+        },
+      ];
+    }
+    throw err;
   }
 
   return diagnostics;

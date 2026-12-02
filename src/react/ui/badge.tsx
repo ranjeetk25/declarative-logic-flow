@@ -11,13 +11,11 @@ export const badgeVariants = cva(
           "border-transparent bg-primary text-primary-foreground shadow-sm hover:bg-primary/80",
         secondary:
           "border-transparent bg-secondary text-secondary-foreground hover:bg-secondary/80",
-        destructive:
-          "border-transparent bg-destructive text-destructive-foreground shadow-sm hover:bg-destructive/80",
+        destructive: "border-danger/35 bg-danger/10 text-danger-foreground",
         outline: "border-border text-foreground",
-        success:
-          "border-emerald-500/30 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
-        warning:
-          "border-amber-500/30 bg-amber-500/15 text-amber-800 dark:text-amber-300",
+        success: "border-success/35 bg-success/10 text-success-foreground",
+        warning: "border-warning/35 bg-warning/10 text-warning-foreground",
+        info: "border-info/35 bg-info/10 text-info-foreground",
       },
     },
     defaultVariants: {

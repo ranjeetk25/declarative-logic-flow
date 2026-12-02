@@ -13,6 +13,8 @@ node dist/cli.js studio examples/deadline.flow.json --catalog examples/deadline.
 
 Open the loopback URL printed by Studio. Select **Select fee deadline** on the canvas to see each rule's conditions and computed output. **Save** downloads the edited JSON. The CLI ships the browser bundle and styles.
 
+Open **Appearance** to choose Light, Dark, or System and a Neutral, Blue, Green, or Violet shadcn/ui palette. Studio remembers both choices in your browser. Embedded React hosts can render one `<StudioToaster />` to show action confirmations alongside the Studio's inline validation and errors.
+
 ### Compute a deadline in the flow
 
 The example has a fixed MIT deadline followed by a days-from-application MIT deadline. The two row IDs identify their paths in the trace. Both return the business rule `MIT`.
@@ -65,9 +67,38 @@ if (result.status === "completed") {
 Load `flow` with `LogicDocumentSchema.parse` from `declarative-logic-flow/schema` and construct `catalog` with `defineFactCatalog` from `declarative-logic-flow/core`. See the [flow](examples/deadline.flow.json) and the [catalog](examples/deadline.catalog.json) for the complete inputs.
 
 - `dateAdd` accepts a signed day count or `direction: -1` for subtraction. It rounds fractional days with `Math.round` after applying the direction. It returns a UTC ISO timestamp or `null` for invalid dates or offsets. The fact's `storedTimezone` determines how timestamps without offsets are read. The expression or flow timezone determines the local calendar day.
+- Date facts can set `offsetPolicy`. The default `"preserve"` uses the instant in an ISO string. `"ignore"` reads the digits as local time in `storedTimezone`. `"dayjs"` projects the UTC clock from an offset-bearing ISO string into `storedTimezone`, matching the Day.js timezone parsing behavior for those inputs. For example, in IST, the input `2026-12-01T12:00:00+05:30` resolves to `06:30Z` with `"ignore"` and `01:00Z` with `"dayjs"`. Date objects and epoch numbers remain instants. Unparseable dates yield `null` in date expressions.
+- `{ kind: "nextWeekday", fact: "req.anchor", weekday: 5, occurrence: 2, endOfDay: true }` returns the second Friday strictly after the anchor in the expression or flow timezone. Weekdays run from Sunday (`0`) through Saturday (`6`). Set `inclusive: true` to count a matching anchor day as the first occurrence. To keep a fallback rule, compute the deadline before branching and check the resulting derived fact with `truthy`.
+- `{ kind: "dateBoundary", fact: "req.anchor", unit: "month", boundary: "end" }` returns the last millisecond of the anchor's month in the flow timezone. Choose `"start"` for its first millisecond or `unit: "week"` for a weekly boundary. Weeks begin on Monday by default. Set `weekStartsOn: 0` for Sunday.
+- `{ kind: "coalesce", mode: "falsy", inputs: [{ kind: "fact", fact: "req.days" }, { kind: "const", value: 12 }] }` applies the default for JavaScript falsy values. Direct fact inputs are checked before coercion, so `"0"` still resolves to numeric `0` on a number fact with `numericString` coercion. Use `mode: "nullish"` for `null` or `undefined` only. The default `"missing"` also skips `NaN`. If all inputs are skipped, the expression returns `null`.
 - `truthy` and `falsy` read the raw JavaScript value. `isValid` checks the value against its catalog type. With `coercion: "numericString"` on a number fact, `"0"` stays truthy while numeric conditions and expressions see `0`. Invalid numeric text remains available to raw truthiness checks.
 - `outputExpressions` can be used on branch rules, decision rows, step transitions, and terminals. Defaults use `defaultOutputExpressions`. A computed field wins over a static field of the same name.
 - Omit `logic.variables` and `interface.inputs` when calling `createLogicDocument` to populate them from referenced facts. Use `inferFlowInputs` to inspect the minimal input list for an existing flow that still declares extra variables.
+
+### Open a Studio workspace
+
+```sh
+logic-flow studio --dir flows/ --catalog fee-deadline.catalog.json --write
+```
+
+Choose a top-level `.flow.json` file in the picker. All flows use the same catalog. **Save** writes back to the selected file with `--write` and downloads JSON by default. The Playground resolves child flows from the same workspace. Expand a rule to see its condition results and use **Use evaluation clock** to restore the timestamp and timezone from an earlier run.
+
+### Compare a flow with existing code
+
+Use `compareParity` from `declarative-logic-flow/contract` with ordinary reference and candidate functions. Both receive the generated input and the same clock. Supply your own fast-check arbitrary or use `buildCatalogSnapshotArbitrary(flow, catalog)` to generate snapshots from the catalog and flow. `compareFlowParity` wraps engine evaluation and counts matched rules automatically.
+
+```ts
+const report = await compareParity({
+  reference: (input, { clock }) => legacyDeadline(input, clock.nowIso),
+  candidate: (input, { clock }) => runFlowDeadline(input, clock),
+  arbitrary: buildCatalogSnapshotArbitrary(flow, catalog),
+  clock: { nowIso: "2026-12-01T12:00:00Z", timezone: "Asia/Kolkata" },
+  seed: 20261201,
+  numRuns: 500,
+});
+```
+
+On failure the report contains the smallest input found by shrinking and both observations. Pass the reported `seed` and `path` to replay it with the same arbitrary and clock.
 
 ## Install integrations
 
@@ -115,7 +146,7 @@ See [Ground of Truth](docs/GROUND_OF_TRUTH_PRD.md) for the full contract.
 2. Composable boolean AST combinators (`all`, `anyGroup`, `not`) with depth bounds (`MAX_CONDITION_DEPTH = 8`).
 3. Pure derived score/value computation (`compute` with `weightedSum`, `clamp`, `coalesce`, `mapValue`, `dateDiff`).
 4. Stateful multi-step wizards (`step` returning `waiting_for_event` until `event` resumes).
-5. Modular composable subflows (`subflow` with `pinnedLogicHash`, input mapping, exit port routing, playground stubs, and cycle protection).
+5. Modular composable subflows (`subflow` with `pinnedLogicHash`, implicit parent→child snapshot pass-through or opt-in `isolateInputs: true` with explicit `inputMap` overrides, exit port routing, playground stubs, and cycle protection). By default (`isolateInputs` omitted or `false`), child subflows inherit the parent's `db`, `req`, and `derived` facts and layer `inputMap` overrides on top; set `isolateInputs: true` to pass only `inputMap`-mapped values.
 6. Signed date-based rules (`relativeOffset` e.g. `-5..-3` countdown, `0` same calendar day, `+3..+5` after slot, `>= 7` elapsed days; plus `onCalendarDate`, `beforeDate`, `afterDate`, `dateBetween`).
 
 ## Development (Bun 1.4+)

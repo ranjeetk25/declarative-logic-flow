@@ -242,6 +242,11 @@ export function normalizeFactValue(
 
   switch (fact.valueType) {
     case "date":
+      // The evaluator applies compatibility policies to the original string.
+      // Converting it to ISO here would lose the source offset.
+      if (fact.offsetPolicy === "ignore" || fact.offsetPolicy === "dayjs") {
+        return value;
+      }
       return normalizeDate(value, fact.storedTimezone ?? defaultTimezone);
     case "string[]":
       return normalizeStringArray(value);

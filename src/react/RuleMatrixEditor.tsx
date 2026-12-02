@@ -1,39 +1,70 @@
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  ArrowUpRight,
+  Check,
+  ChevronDown,
   ExternalLink,
+  GitCompare,
+  Layers,
   Plus,
   Sparkles,
   Trash2,
 } from "lucide-react";
 import * as React from "react";
 import type { CoverageReport } from "../contract";
-import type {
-  ConditionPredicate,
-  DateOffsetUnit,
-  DecisionTableStateNode,
-  DerivedExpr,
-  FactCatalog,
-  HitPolicy,
-  LogicDocument,
-  LogicStateNode,
-  StaticDiagnostic,
+import {
+  type BranchRule,
+  type BranchStateNode,
+  type ComputeStateNode,
+  type ConditionPredicate,
+  type DateOffsetUnit,
+  type DecisionTableRow,
+  type DecisionTableStateNode,
+  type DerivedExpr,
+  type EvaluationResult,
+  type ExecutionTrace,
+  type FactCatalog,
+  type HitPolicy,
+  type LogicDocument,
+  type LogicStateNode,
+  type RowTrace,
+  type RuleTrace,
+  type ScalarPrimitive,
+  type StateTraceStep,
+  type StaticDiagnostic,
+  type StepContractSummary,
+  type SubflowStateNode,
+  computeLogicHash,
+  describeConditionNode,
+  diffLogicDocuments,
+  factNamespaceOf,
+  formatFactLabel,
+  humanizeIdentifier,
+  pinSubflowReference,
+  resolveSubflowDocument,
+  summarizeFlowContract,
 } from "../core";
 import { DerivedExprSchema, OutputExpressionsSchema } from "../schema";
 import { ConditionBuilder, PredicateEditor } from "./ConditionBuilder";
+import { LogicDocumentDiff } from "./LogicDocumentDiff";
 import {
   addBranchRule,
   addDecisionTableColumn,
   addDecisionTableRow,
   addStepTransition,
   applyGapSuggestion,
+  formatDeadlineCountdown,
   formatPredicateSummary,
   generateUniqueId,
+  getRealTodayClock,
   isForbiddenObjectKey,
   lookupRowCoverage,
   moveDecisionTableRow,
+  pluralize,
   removeBranchRule,
   removeDecisionTableColumn,
   removeDecisionTableRow,
@@ -49,18 +80,598 @@ import {
   updateState,
   updateStepTransition,
 } from "./studioState";
+import {
+  type UnifiedStepRow,
+  explainDerivedDateExpression,
+  extractUnifiedStepRows,
+  formatFactDisplayValue,
+} from "./tracePresentation";
 import type { LogicStudioProps } from "./types";
+import {
+  Accordion,
+  AccordionContent,
+  AccordionItem,
+  AccordionTrigger,
+} from "./ui/accordion";
+import { Alert, AlertDescription, AlertTitle } from "./ui/alert";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "./ui/card";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "./ui/card";
 import { cn } from "./ui/cn";
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "./ui/collapsible";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "./ui/dialog";
 import { Input } from "./ui/input";
 import { Label } from "./ui/label";
 import { SELECT_CLASS, Select } from "./ui/select";
 import { Switch } from "./ui/switch";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "./ui/table";
+import { Tabs, TabsList, TabsTrigger } from "./ui/tabs";
 import { Textarea } from "./ui/textarea";
 
-// Shared SELECT_CLASS imported from ./ui/select
+type RuleViewMode = "plain" | "table" | "json";
+
+const WEEKDAY_NAMES = [
+  "Sunday",
+  "Monday",
+  "Tuesday",
+  "Wednesday",
+  "Thursday",
+  "Friday",
+  "Saturday",
+] as const;
+
+// ============================================================================
+// Pure Formatting, Schema & Formula Helpers
+// ============================================================================
+
+function formatStateKindLabel(
+  kind: LogicStateNode["kind"],
+  advancedMode: boolean,
+): string {
+  if (advancedMode) return kind;
+  switch (kind) {
+    case "branch":
+      return "Rules";
+    case "decisionTable":
+      return "Decision matrix";
+    case "compute":
+      return "Calculations";
+    case "step":
+      return "Interactive step";
+    case "subflow":
+      return "Calculation step";
+    case "terminal":
+      return "Final outcome";
+  }
+}
+
+function getStateDisplayLabel(
+  doc: LogicDocument,
+  stateId: string,
+  advancedMode: boolean,
+): string {
+  const target = doc.logic.states[stateId];
+  if (target?.label?.trim()) return target.label.trim();
+  return advancedMode ? stateId : humanizeIdentifier(stateId);
+}
+
+function isDiagnosticOutputKey(
+  key: string,
+  allKeys: readonly string[],
+  catalog: FactCatalog,
+): boolean {
+  if (catalog.facts[key]?.audience === "diagnostic") return true;
+  if (key.startsWith("appliedRule.")) return true;
+  if (key === "rule" && allKeys.length > 1) return true;
+  return false;
+}
+
+function collectComputeExpressionMap(
+  doc: LogicDocument,
+): Record<string, DerivedExpr> {
+  const map: Record<string, DerivedExpr> = {};
+  for (const state of Object.values(doc.logic.states)) {
+    if (state.kind !== "compute") continue;
+    for (const assign of state.assignments) {
+      const normalized = assign.key.startsWith("derived.")
+        ? assign.key
+        : `derived.${assign.key}`;
+      map[assign.key] = assign.expr;
+      map[normalized] = assign.expr;
+    }
+  }
+  return map;
+}
+
+function describeNumericExprPlain(
+  expr: DerivedExpr,
+  catalog: FactCatalog,
+  computeMap: Readonly<Record<string, DerivedExpr>>,
+  depth = 0,
+): string {
+  if (depth > 4) return "calculated value";
+  switch (expr.kind) {
+    case "const":
+      return String(expr.value ?? 0);
+    case "fact": {
+      const nested = computeMap[expr.fact];
+      if (nested && expr.fact.startsWith("derived.")) {
+        return describeNumericExprPlain(nested, catalog, computeMap, depth + 1);
+      }
+      return formatFactLabel(expr.fact, catalog);
+    }
+    case "coalesce": {
+      const first = expr.inputs[0];
+      if (first && expr.inputs.length <= 2) {
+        const parts = expr.inputs.map((item) =>
+          describeNumericExprPlain(item, catalog, computeMap, depth + 1),
+        );
+        return parts.join(" or ");
+      }
+      return expr.inputs
+        .map((item) =>
+          describeNumericExprPlain(item, catalog, computeMap, depth + 1),
+        )
+        .join(" or ");
+    }
+    case "sum":
+      return expr.inputs
+        .map((item) =>
+          describeNumericExprPlain(item, catalog, computeMap, depth + 1),
+        )
+        .join(" + ");
+    case "clamp":
+      return `${describeNumericExprPlain(expr.expr, catalog, computeMap, depth + 1)} (${expr.min}..${expr.max})`;
+    default:
+      return "calculated value";
+  }
+}
+
+function describeDerivedExprPlain(
+  expr: DerivedExpr,
+  catalog: FactCatalog,
+  computeMap: Readonly<Record<string, DerivedExpr>>,
+  depth = 0,
+): string {
+  if (depth > 5) return "Calculated value";
+  switch (expr.kind) {
+    case "fact": {
+      const nested =
+        factNamespaceOf(expr.fact) === "derived"
+          ? computeMap[expr.fact]
+          : undefined;
+      if (nested) {
+        return describeDerivedExprPlain(nested, catalog, computeMap, depth + 1);
+      }
+      return formatFactLabel(expr.fact, catalog);
+    }
+    case "const":
+      return expr.value === null
+        ? "Not applicable"
+        : typeof expr.value === "boolean"
+          ? expr.value
+            ? "Yes"
+            : "No"
+          : String(expr.value);
+    case "dateAdd": {
+      const nestedAnchor =
+        factNamespaceOf(expr.fact) === "derived"
+          ? computeMap[expr.fact]
+          : undefined;
+      if (
+        nestedAnchor &&
+        expr.days.kind === "const" &&
+        Number(expr.days.value) === 0
+      ) {
+        return describeDerivedExprPlain(
+          nestedAnchor,
+          catalog,
+          computeMap,
+          depth + 1,
+        );
+      }
+      const anchorLabel = formatFactLabel(expr.fact, catalog);
+      if (expr.days.kind === "const" && typeof expr.days.value === "number") {
+        const signed = expr.days.value * (expr.direction ?? 1);
+        if (signed === 0) return anchorLabel;
+        const absDays = Math.abs(signed);
+        const sign = signed < 0 ? "-" : "+";
+        return `${anchorLabel} ${sign} ${pluralize(absDays, "day")}`;
+      }
+      const daysSummary = describeNumericExprPlain(
+        expr.days,
+        catalog,
+        computeMap,
+        depth + 1,
+      );
+      const sign = expr.direction === -1 ? "-" : "+";
+      return `${anchorLabel} ${sign} ${daysSummary} days`;
+    }
+    case "nextWeekday": {
+      const anchorLabel = formatFactLabel(expr.fact, catalog);
+      const dayName = WEEKDAY_NAMES[expr.weekday] ?? "weekday";
+      const occ = expr.occurrence ?? 1;
+      const prefix = occ > 1 ? `${occ}th ` : "next ";
+      return `${anchorLabel} → ${prefix}${dayName}`;
+    }
+    case "dateBoundary": {
+      const anchorLabel = formatFactLabel(expr.fact, catalog);
+      return `${anchorLabel} → ${expr.boundary} of ${expr.unit}`;
+    }
+    case "dateDiff":
+      return `${expr.unit === "calendarDays" ? "Calendar days" : expr.unit} from ${formatFactLabel(expr.fact, catalog)}`;
+    case "sum":
+      return `Sum of ${expr.inputs
+        .map((i) => describeDerivedExprPlain(i, catalog, computeMap, depth + 1))
+        .join(" + ")}`;
+    case "weightedSum":
+      return `Weighted sum of ${expr.terms
+        .map((t) => `${formatFactLabel(t.fact, catalog)} × ${t.weight}`)
+        .join(" + ")}`;
+    case "clamp":
+      return `${describeDerivedExprPlain(expr.expr, catalog, computeMap, depth + 1)} clamped to ${expr.min}–${expr.max}`;
+    case "coalesce":
+      return `First set of ${expr.inputs
+        .map((i) => describeDerivedExprPlain(i, catalog, computeMap, depth + 1))
+        .join(", ")}`;
+    case "mapValue":
+      return `Mapped value from ${formatFactLabel(expr.fact, catalog)}`;
+  }
+}
+
+interface RuleOutcomeItem {
+  key: string;
+  label: string;
+  valueText: string;
+  whyText: string | null;
+  isDateExpr: boolean;
+  isLegacy: boolean;
+}
+
+function describeRuleOutcome(params: {
+  doc: LogicDocument;
+  catalog: FactCatalog;
+  staticOutput?: Readonly<Record<string, unknown>>;
+  outputExpressions?: Readonly<Record<string, DerivedExpr>>;
+  targetStateId?: string;
+  evaluationResult?: EvaluationResult | null;
+  clock?: { nowIso: string; timezone: string };
+  advancedMode: boolean;
+}): {
+  items: RuleOutcomeItem[];
+  summarySentence: string;
+} {
+  const {
+    doc,
+    catalog,
+    staticOutput,
+    outputExpressions,
+    targetStateId,
+    evaluationResult,
+    clock,
+    advancedMode,
+  } = params;
+
+  const targetNode =
+    targetStateId && Object.hasOwn(doc.logic.states, targetStateId)
+      ? doc.logic.states[targetStateId]
+      : undefined;
+  const targetTerminal =
+    targetNode?.kind === "terminal" ? targetNode : undefined;
+
+  const mergedStatic: Record<string, unknown> = {
+    ...(targetTerminal?.output ?? {}),
+    ...(staticOutput ?? {}),
+  };
+  const mergedExprs: Record<string, DerivedExpr> = {
+    ...(targetTerminal?.outputExpressions ?? {}),
+    ...(outputExpressions ?? {}),
+  };
+
+  const allKeys = [
+    ...new Set([...Object.keys(mergedExprs), ...Object.keys(mergedStatic)]),
+  ];
+  const visibleKeys = advancedMode
+    ? allKeys
+    : allKeys.filter((k) => !isDiagnosticOutputKey(k, allKeys, catalog));
+
+  const computeMap = collectComputeExpressionMap(doc);
+  const evalTz =
+    clock?.timezone ??
+    evaluationResult?.trace.clock.timezone ??
+    doc.timezone ??
+    catalog.defaultTimezone ??
+    "UTC";
+  const snapshot = { db: {}, req: {} };
+
+  const items: RuleOutcomeItem[] = visibleKeys.map((key) => {
+    const factDef = catalog.facts[key];
+    const label = formatFactLabel(key, catalog);
+    const expr = mergedExprs[key];
+    const staticVal = mergedStatic[key];
+
+    let whyText: string | null = null;
+    if (expr) {
+      const liveAnchor = evaluationResult
+        ? explainDerivedDateExpression({
+            expr,
+            snapshot,
+            derivedValues: evaluationResult.derivedValues,
+            computeMap,
+            catalog,
+            timezone: evalTz,
+          })
+        : null;
+      whyText =
+        liveAnchor?.formulaSummary ??
+        describeDerivedExprPlain(expr, catalog, computeMap);
+    }
+
+    const liveOutcomeVal = evaluationResult?.outcome[key];
+    const valueText =
+      liveOutcomeVal !== undefined
+        ? formatFactDisplayValue(liveOutcomeVal, key, catalog, evalTz)
+        : Object.hasOwn(mergedStatic, key)
+          ? formatFactDisplayValue(staticVal, key, catalog, evalTz)
+          : (whyText ?? "Calculated");
+
+    const isDateExpr = Boolean(
+      (expr &&
+        (expr.kind === "dateAdd" ||
+          expr.kind === "nextWeekday" ||
+          expr.kind === "dateBoundary" ||
+          expr.kind === "dateDiff")) ||
+        factDef?.valueType === "date",
+    );
+
+    return {
+      key,
+      label,
+      valueText,
+      whyText,
+      isDateExpr,
+      isLegacy: factDef?.audience === "legacy",
+    };
+  });
+
+  if (items.length === 0) {
+    const targetLabel = targetStateId
+      ? getStateDisplayLabel(doc, targetStateId, advancedMode)
+      : "finish";
+    return {
+      items: [],
+      summarySentence: `Continue to ${targetLabel}`,
+    };
+  }
+
+  const phrases = items.map((item) => {
+    if (item.whyText) {
+      return `${item.label} to ${item.whyText}`;
+    }
+    return `${item.label} to ${item.valueText}`;
+  });
+
+  return {
+    items,
+    summarySentence: `Then set ${phrases.join("; ")}`,
+  };
+}
+
+function collectDeclaredOutputKeys(
+  doc: LogicDocument,
+  extraStatic?: Readonly<Record<string, unknown>>,
+  extraExprs?: Readonly<Record<string, DerivedExpr>>,
+  targetTerminal?: LogicStateNode,
+): string[] {
+  const keys = new Set<string>();
+  for (const portSpec of Object.values(doc.interface.exitPorts)) {
+    for (const k of portSpec.outputKeys ?? []) {
+      if (!isForbiddenObjectKey(k)) keys.add(k);
+    }
+  }
+  if (targetTerminal?.kind === "terminal") {
+    for (const k of Object.keys(targetTerminal.output ?? {})) keys.add(k);
+    for (const k of Object.keys(targetTerminal.outputExpressions ?? {}))
+      keys.add(k);
+  }
+  for (const k of Object.keys(extraStatic ?? {})) keys.add(k);
+  for (const k of Object.keys(extraExprs ?? {})) keys.add(k);
+  return [...keys];
+}
+
+interface StateRuleChip {
+  index: number;
+  id: string;
+  label: string;
+  status: "matched" | "failed" | "skipped" | "disabled";
+}
+
+function extractTraceChipsForState(
+  trace: ExecutionTrace | undefined,
+  stateId: string,
+  state: LogicStateNode,
+): {
+  chips: StateRuleChip[];
+  matchedId: string | null;
+  stepTrace?: StateTraceStep;
+} {
+  if (!trace) return { chips: [], matchedId: null };
+  const stepTrace = trace.steps.find((s) => s.stateId === stateId);
+  if (!stepTrace) return { chips: [], matchedId: null };
+
+  const targetStep =
+    state.kind === "subflow" && stepTrace.subflowTrace
+      ? (stepTrace.subflowTrace.steps.find(
+          (s) => s.kind === "branch" || s.kind === "decisionTable",
+        ) ?? stepTrace.subflowTrace.steps[0])
+      : stepTrace;
+
+  if (!targetStep) return { chips: [], matchedId: null, stepTrace };
+
+  const labelById = new Map<string, string>();
+  if (state.kind === "branch") {
+    for (const r of state.rules) {
+      if (r.label) labelById.set(r.id, r.label);
+    }
+  } else if (state.kind === "decisionTable") {
+    for (const r of state.rows) {
+      if (r.label) labelById.set(r.id, r.label);
+    }
+  } else if (state.kind === "step") {
+    for (const t of state.transitions) {
+      if (t.label) labelById.set(t.id, t.label);
+    }
+  }
+
+  const chips: StateRuleChip[] = [];
+  if (targetStep.ruleTraces && targetStep.ruleTraces.length > 0) {
+    targetStep.ruleTraces.forEach((rt: RuleTrace, idx) => {
+      chips.push({
+        index: idx + 1,
+        id: rt.ruleId,
+        label:
+          rt.label || labelById.get(rt.ruleId) || humanizeIdentifier(rt.ruleId),
+        status: !rt.enabled
+          ? "disabled"
+          : rt.selected
+            ? "matched"
+            : rt.skipped
+              ? "skipped"
+              : "failed",
+      });
+    });
+  } else if (targetStep.rowTraces && targetStep.rowTraces.length > 0) {
+    targetStep.rowTraces.forEach((rt: RowTrace, idx) => {
+      chips.push({
+        index: idx + 1,
+        id: rt.rowId,
+        label:
+          rt.label || labelById.get(rt.rowId) || humanizeIdentifier(rt.rowId),
+        status: !rt.enabled
+          ? "disabled"
+          : rt.selected || rt.matched
+            ? "matched"
+            : "failed",
+      });
+    });
+  }
+
+  const matchedId =
+    targetStep.matchedRuleId ?? targetStep.matchedRowIds?.[0] ?? null;
+  return { chips, matchedId, stepTrace };
+}
+
+function RuleChipStrip({
+  chips,
+  advancedMode,
+}: {
+  chips: readonly StateRuleChip[];
+  advancedMode: boolean;
+}): React.JSX.Element | null {
+  if (chips.length === 0) return null;
+  const matched = chips.find((c) => c.status === "matched");
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/25 px-3 py-2 text-xs">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="font-medium text-muted-foreground">
+          Evaluated rules:
+        </span>
+        {chips.map((chip) => {
+          const symbol =
+            chip.status === "matched"
+              ? "✓"
+              : chip.status === "failed"
+                ? "✕"
+                : chip.status === "skipped"
+                  ? "·"
+                  : "–";
+          return (
+            <Badge
+              key={`${chip.index}-${chip.id}`}
+              variant={
+                chip.status === "matched"
+                  ? "success"
+                  : chip.status === "failed"
+                    ? "secondary"
+                    : "outline"
+              }
+              title={advancedMode ? `${chip.label} (${chip.id})` : chip.label}
+              className="px-1.5 py-0 font-mono text-[11px] tabular-nums"
+            >
+              {chip.index}
+              {symbol}
+            </Badge>
+          );
+        })}
+      </div>
+      {matched && (
+        <span className="text-muted-foreground">
+          Matched:{" "}
+          <span className="font-medium text-foreground">{matched.label}</span>
+          {advancedMode && (
+            <span className="ml-1 font-mono text-[11px]">({matched.id})</span>
+          )}
+        </span>
+      )}
+    </div>
+  );
+}
+
+function RuleViewerModeSwitch({
+  mode,
+  onChange,
+}: {
+  mode: RuleViewMode;
+  onChange: (next: RuleViewMode) => void;
+}): React.JSX.Element {
+  return (
+    <Tabs
+      value={mode}
+      onValueChange={(next) => {
+        if (next === "plain" || next === "table" || next === "json") {
+          onChange(next);
+        }
+      }}
+    >
+      <TabsList aria-label="Rule viewer mode" className="h-8">
+        <TabsTrigger value="plain" className="px-2.5 py-1 text-xs">
+          Plain English
+        </TabsTrigger>
+        <TabsTrigger value="table" className="px-2.5 py-1 text-xs">
+          Compact Table
+        </TabsTrigger>
+        <TabsTrigger value="json" className="px-2.5 py-1 text-xs">
+          Raw JSON
+        </TabsTrigger>
+      </TabsList>
+    </Tabs>
+  );
+}
 
 // ============================================================================
 // Shared Compact Sub-Controls
@@ -174,7 +785,7 @@ function OutputExpressionsInput({
   return (
     <JsonRecordInput
       {...props}
-      rows={props.value ? 8 : 2}
+      rows={props.value ? 6 : 2}
       onChange={(value) =>
         onChange(
           value === undefined
@@ -186,11 +797,431 @@ function OutputExpressionsInput({
   );
 }
 
+// ============================================================================
+// Schema-Backed Output Editor (Hides Raw JSON Behind Toggle)
+// ============================================================================
+
+interface SchemaBackedOutputEditorProps {
+  title: string;
+  doc: LogicDocument;
+  catalog: FactCatalog;
+  declaredKeys: readonly string[];
+  output: Readonly<Record<string, unknown>> | undefined;
+  outputExpressions: Readonly<Record<string, DerivedExpr>> | undefined;
+  advancedMode: boolean;
+  readOnly: boolean;
+  onChangeOutput: (next: Record<string, unknown> | undefined) => void;
+  onChangeOutputExpressions: (
+    next: Record<string, DerivedExpr> | undefined,
+  ) => void;
+}
+
+function SchemaBackedOutputEditor({
+  title,
+  doc,
+  catalog,
+  declaredKeys,
+  output,
+  outputExpressions,
+  advancedMode,
+  readOnly,
+  onChangeOutput,
+  onChangeOutputExpressions,
+}: SchemaBackedOutputEditorProps): React.JSX.Element {
+  const computeMap = React.useMemo(
+    () => collectComputeExpressionMap(doc),
+    [doc],
+  );
+  const visibleDeclaredKeys = React.useMemo(
+    () =>
+      advancedMode
+        ? declaredKeys
+        : declaredKeys.filter(
+            (k) => !isDiagnosticOutputKey(k, declaredKeys, catalog),
+          ),
+    [advancedMode, declaredKeys, catalog],
+  );
+
+  const factChoices = React.useMemo(
+    () =>
+      [
+        ...new Set([
+          ...Object.keys(catalog.facts),
+          ...(doc.logic.variables.derived ?? []),
+        ]),
+      ].sort(),
+    [catalog.facts, doc.logic.variables.derived],
+  );
+
+  const setStaticKey = (key: string, nextVal: unknown) => {
+    if (readOnly || isForbiddenObjectKey(key)) return;
+    const next = { ...(output ?? {}) };
+    if (nextVal === undefined) {
+      delete next[key];
+    } else {
+      next[key] = nextVal;
+    }
+    onChangeOutput(Object.keys(next).length > 0 ? next : undefined);
+  };
+
+  const setExprKey = (key: string, nextExpr: DerivedExpr | undefined) => {
+    if (readOnly || isForbiddenObjectKey(key)) return;
+    const next = { ...(outputExpressions ?? {}) };
+    if (nextExpr === undefined) {
+      delete next[key];
+    } else {
+      next[key] = nextExpr;
+    }
+    onChangeOutputExpressions(Object.keys(next).length > 0 ? next : undefined);
+  };
+
+  const hasDeclaredKeys = visibleDeclaredKeys.length > 0;
+
+  return (
+    <div className="flex flex-col gap-2 rounded-md border border-border bg-muted/15 p-2.5">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-xs font-semibold text-foreground">{title}</span>
+        {!hasDeclaredKeys && !advancedMode && (
+          <span className="text-[11px] text-muted-foreground">
+            No outputs set
+          </span>
+        )}
+      </div>
+
+      {hasDeclaredKeys && (
+        <div className="grid gap-2">
+          {visibleDeclaredKeys.map((key) => {
+            const factDef = catalog.facts[key];
+            const label = formatFactLabel(key, catalog);
+            const expr = outputExpressions?.[key];
+            const hasStatic = Boolean(output && Object.hasOwn(output, key));
+            const staticVal = output?.[key];
+            const exprPlain = expr
+              ? describeDerivedExprPlain(expr, catalog, computeMap)
+              : null;
+
+            return (
+              <div
+                key={key}
+                className="flex flex-col gap-1.5 rounded-md border border-border bg-card p-2 text-xs"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <span className="font-medium text-foreground">{label}</span>
+                    {advancedMode && (
+                      <span className="ml-1.5 font-mono text-[11px] text-muted-foreground">
+                        {key}
+                      </span>
+                    )}
+                  </div>
+                  {exprPlain && (
+                    <Badge variant="outline" className="text-[11px]">
+                      {exprPlain}
+                    </Badge>
+                  )}
+                </div>
+
+                {expr ? (
+                  readOnly ? (
+                    <div className="text-[11px] text-muted-foreground">
+                      {expr.kind === "dateAdd" ||
+                      expr.kind === "nextWeekday" ||
+                      expr.kind === "dateBoundary" ||
+                      expr.kind === "dateDiff" ||
+                      factDef?.valueType === "date"
+                        ? "Why this date"
+                        : "How this is calculated"}
+                      : {exprPlain}
+                    </div>
+                  ) : expr.kind === "dateAdd" &&
+                    expr.days.kind === "const" &&
+                    typeof expr.days.value === "number" ? (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Select
+                        aria-label={`${label} anchor date`}
+                        value={expr.fact}
+                        searchable
+                        onChange={(e) =>
+                          setExprKey(key, { ...expr, fact: e.target.value })
+                        }
+                        className={cn(SELECT_CLASS, "max-w-[220px]")}
+                      >
+                        {!factChoices.includes(expr.fact) && (
+                          <option value={expr.fact}>
+                            {formatFactLabel(expr.fact, catalog)}
+                          </option>
+                        )}
+                        {factChoices.map((fid) => (
+                          <option key={fid} value={fid}>
+                            {advancedMode
+                              ? `${formatFactLabel(fid, catalog)} (${fid})`
+                              : formatFactLabel(fid, catalog)}
+                          </option>
+                        ))}
+                      </Select>
+                      <span className="text-muted-foreground">offset days</span>
+                      <Input
+                        type="number"
+                        aria-label={`${label} day offset`}
+                        value={expr.days.value * (expr.direction ?? 1)}
+                        onChange={(e) => {
+                          const num = Number(e.target.value);
+                          if (!Number.isFinite(num)) return;
+                          setExprKey(key, {
+                            ...expr,
+                            direction: num < 0 ? -1 : 1,
+                            days: { kind: "const", value: Math.abs(num) },
+                          });
+                        }}
+                        className="h-8 w-20 text-xs"
+                      />
+                    </div>
+                  ) : expr.kind === "fact" ? (
+                    <Select
+                      aria-label={`${label} source input`}
+                      value={expr.fact}
+                      searchable
+                      onChange={(e) =>
+                        setExprKey(key, { kind: "fact", fact: e.target.value })
+                      }
+                      className={cn(SELECT_CLASS, "max-w-[240px]")}
+                    >
+                      {!factChoices.includes(expr.fact) && (
+                        <option value={expr.fact}>
+                          {formatFactLabel(expr.fact, catalog)}
+                        </option>
+                      )}
+                      {factChoices.map((fid) => (
+                        <option key={fid} value={fid}>
+                          {advancedMode
+                            ? `${formatFactLabel(fid, catalog)} (${fid})`
+                            : formatFactLabel(fid, catalog)}
+                        </option>
+                      ))}
+                    </Select>
+                  ) : (
+                    <div className="text-[11px] text-muted-foreground">
+                      Formula: {exprPlain}
+                    </div>
+                  )
+                ) : factDef?.allowedValues &&
+                  factDef.allowedValues.length > 0 ? (
+                  <Select
+                    aria-label={label}
+                    value={
+                      !hasStatic
+                        ? "__unset__"
+                        : staticVal === null
+                          ? "__null__"
+                          : String(staticVal)
+                    }
+                    disabled={readOnly}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      if (raw === "__unset__") setStaticKey(key, undefined);
+                      else if (raw === "__null__") setStaticKey(key, null);
+                      else setStaticKey(key, raw);
+                    }}
+                    className={SELECT_CLASS}
+                  >
+                    <option value="__unset__">Not overridden</option>
+                    <option value="__null__">Not applicable (none)</option>
+                    {factDef.allowedValues.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </Select>
+                ) : factDef?.valueType === "boolean" ? (
+                  <Select
+                    aria-label={label}
+                    value={
+                      !hasStatic
+                        ? "__unset__"
+                        : staticVal === null
+                          ? "__null__"
+                          : String(Boolean(staticVal))
+                    }
+                    disabled={readOnly}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      if (raw === "__unset__") setStaticKey(key, undefined);
+                      else if (raw === "__null__") setStaticKey(key, null);
+                      else setStaticKey(key, raw === "true");
+                    }}
+                    className={SELECT_CLASS}
+                  >
+                    <option value="__unset__">Not overridden</option>
+                    <option value="true">Yes</option>
+                    <option value="false">No</option>
+                    <option value="__null__">Not applicable (none)</option>
+                  </Select>
+                ) : factDef?.valueType === "number" ? (
+                  <div className="flex items-center gap-2">
+                    <Input
+                      type="number"
+                      aria-label={label}
+                      disabled={readOnly}
+                      value={typeof staticVal === "number" ? staticVal : ""}
+                      placeholder={
+                        hasStatic && staticVal === null ? "None" : "Not set"
+                      }
+                      onChange={(e) => {
+                        const raw = e.target.value.trim();
+                        if (!raw) setStaticKey(key, undefined);
+                        else {
+                          const num = Number(raw);
+                          if (Number.isFinite(num)) setStaticKey(key, num);
+                        }
+                      }}
+                      className="h-8 w-36 text-xs"
+                    />
+                    {!readOnly && hasStatic && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-8 px-2 text-xs"
+                        onClick={() => setStaticKey(key, undefined)}
+                      >
+                        Clear
+                      </Button>
+                    )}
+                  </div>
+                ) : factDef?.valueType === "date" ? (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Input
+                      type="date"
+                      aria-label={label}
+                      disabled={readOnly}
+                      value={
+                        typeof staticVal === "string"
+                          ? staticVal.slice(0, 10)
+                          : ""
+                      }
+                      onChange={(e) =>
+                        setStaticKey(key, e.target.value || undefined)
+                      }
+                      className="h-8 w-40 text-xs"
+                    />
+                    {!readOnly && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-8 px-2 text-xs"
+                        onClick={() =>
+                          setStaticKey(
+                            key,
+                            staticVal === null ? undefined : null,
+                          )
+                        }
+                      >
+                        {staticVal === null ? "Unset" : "Mark N/A"}
+                      </Button>
+                    )}
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Input
+                      aria-label={label}
+                      disabled={readOnly}
+                      value={
+                        !hasStatic
+                          ? ""
+                          : staticVal === null
+                            ? ""
+                            : String(staticVal)
+                      }
+                      placeholder={
+                        hasStatic && staticVal === null
+                          ? "Not applicable (null)"
+                          : "Not set"
+                      }
+                      onChange={(e) =>
+                        setStaticKey(key, e.target.value || undefined)
+                      }
+                      className="h-8 flex-1 text-xs"
+                    />
+                    {!readOnly && hasStatic && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-8 px-2 text-xs"
+                        onClick={() => setStaticKey(key, undefined)}
+                      >
+                        Clear
+                      </Button>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {advancedMode &&
+        (hasDeclaredKeys ? (
+          <Collapsible>
+            <CollapsibleTrigger asChild>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-7 gap-1 px-1.5 text-xs text-muted-foreground [&[data-state=open]>svg]:rotate-180"
+              >
+                <ChevronDown aria-hidden="true" className="h-3.5 w-3.5" />
+                Edit raw JSON
+              </Button>
+            </CollapsibleTrigger>
+            <CollapsibleContent className="mt-2 grid gap-2 md:grid-cols-2">
+              <JsonRecordInput
+                label={`${title} (JSON)`}
+                value={output}
+                readOnly={readOnly}
+                onChange={onChangeOutput}
+              />
+              {(!readOnly || outputExpressions) && (
+                <OutputExpressionsInput
+                  label="Computed output (JSON)"
+                  value={outputExpressions}
+                  readOnly={readOnly}
+                  onChange={onChangeOutputExpressions}
+                />
+              )}
+            </CollapsibleContent>
+          </Collapsible>
+        ) : (
+          <div className="grid gap-2 md:grid-cols-2">
+            <JsonRecordInput
+              label={`${title} (JSON)`}
+              value={output}
+              readOnly={readOnly}
+              onChange={onChangeOutput}
+            />
+            {(!readOnly || outputExpressions) && (
+              <OutputExpressionsInput
+                label="Computed output (JSON)"
+                value={outputExpressions}
+                readOnly={readOnly}
+                onChange={onChangeOutputExpressions}
+              />
+            )}
+          </div>
+        ))}
+    </div>
+  );
+}
+
 interface StateTargetSelectProps {
   id?: string;
   ariaLabel?: string;
   value: string | undefined;
   stateIds: readonly string[];
+  stateLabels?: Readonly<Record<string, string>>;
+  advancedMode?: boolean;
   allowEmpty?: boolean;
   readOnly?: boolean;
   onChange: (target: string | undefined) => void;
@@ -201,11 +1232,18 @@ function StateTargetSelect({
   ariaLabel = "Target state",
   value,
   stateIds,
+  stateLabels,
+  advancedMode = false,
   allowEmpty = false,
   readOnly = false,
   onChange,
 }: StateTargetSelectProps): React.JSX.Element {
   const hasMissing = Boolean(value) && !stateIds.includes(value ?? "");
+  const formatOpt = (sid: string) => {
+    const lbl = stateLabels?.[sid]?.trim();
+    if (advancedMode) return lbl ? `${lbl} (${sid})` : sid;
+    return lbl || humanizeIdentifier(sid);
+  };
   return (
     <Select
       id={id}
@@ -218,10 +1256,12 @@ function StateTargetSelect({
       {allowEmpty && <option value="">(none / output-only)</option>}
       {stateIds.map((sid) => (
         <option key={sid} value={sid}>
-          {sid}
+          {formatOpt(sid)}
         </option>
       ))}
-      {hasMissing && value && <option value={value}>{value} (missing)</option>}
+      {hasMissing && value && (
+        <option value={value}>{formatOpt(value)} (missing)</option>
+      )}
     </Select>
   );
 }
@@ -232,6 +1272,8 @@ interface StringMapEditorProps {
   keyPlaceholder: string;
   valuePlaceholder: string;
   targetOptions?: readonly string[];
+  stateLabels?: Readonly<Record<string, string>>;
+  advancedMode?: boolean;
   readOnly?: boolean;
   onChange: (next: Record<string, string>) => void;
 }
@@ -242,6 +1284,8 @@ interface StringMapRowProps {
   entryValue: string;
   entries: Readonly<Record<string, string>>;
   targetOptions?: readonly string[];
+  stateLabels?: Readonly<Record<string, string>>;
+  advancedMode?: boolean;
   readOnly: boolean;
   onRenameKey: (oldKey: string, newKey: string) => void;
   onChangeValue: (key: string, nextVal: string) => void;
@@ -254,6 +1298,8 @@ function StringMapRow({
   entryValue,
   entries,
   targetOptions,
+  stateLabels,
+  advancedMode = false,
   readOnly,
   onRenameKey,
   onChangeValue,
@@ -319,6 +1365,8 @@ function StringMapRow({
             ariaLabel={`${title} target for ${entryKey}`}
             value={entryValue}
             stateIds={targetOptions}
+            stateLabels={stateLabels}
+            advancedMode={advancedMode}
             readOnly={readOnly}
             onChange={(nextTarget) => {
               if (!nextTarget) return;
@@ -360,6 +1408,8 @@ function StringMapEditor({
   keyPlaceholder,
   valuePlaceholder,
   targetOptions,
+  stateLabels,
+  advancedMode = false,
   readOnly = false,
   onChange,
 }: StringMapEditorProps): React.JSX.Element {
@@ -463,6 +1513,8 @@ function StringMapEditor({
                 entryValue={v}
                 entries={entries}
                 targetOptions={targetOptions}
+                stateLabels={stateLabels}
+                advancedMode={advancedMode}
                 readOnly={readOnly}
                 onRenameKey={handleRenameKey}
                 onChangeValue={handleChangeValue}
@@ -491,6 +1543,8 @@ function StringMapEditor({
                 ariaLabel={`New ${title} target`}
                 value={newVal}
                 stateIds={targetOptions}
+                stateLabels={stateLabels}
+                advancedMode={advancedMode}
                 onChange={(nextTarget) => setNewVal(nextTarget ?? "")}
               />
             ) : (
@@ -523,7 +1577,1523 @@ function StringMapEditor({
 }
 
 // ============================================================================
-// Decision Table Spreadsheet Editor
+// Subflow Contract Helpers: SubflowInputMap & Child Version / Pin Diff Card
+// ============================================================================
+
+interface SubflowInputMapProps {
+  doc: LogicDocument;
+  state: SubflowStateNode;
+  childDoc: LogicDocument | undefined;
+  catalog: FactCatalog;
+  readOnly: boolean;
+  onChangeState: (patch: Partial<SubflowStateNode>) => void;
+}
+
+function checkLiteralTypeCompatibility(
+  literal: string,
+  expectedType: FactCatalog["facts"][string]["valueType"] | undefined,
+): string | null {
+  if (!expectedType) return null;
+  if (expectedType === "number") {
+    const parsed = Number(literal);
+    if (literal.trim() === "" || !Number.isFinite(parsed)) {
+      return "Expected number literal";
+    }
+  } else if (expectedType === "boolean") {
+    if (literal !== "true" && literal !== "false") {
+      return "Expected boolean literal (true/false)";
+    }
+  } else if (expectedType === "date") {
+    if (!/^\d{4}-\d{2}-\d{2}/.test(literal.trim())) {
+      return "Expected YYYY-MM-DD date literal";
+    }
+  }
+  return null;
+}
+
+function SubflowInputMap({
+  doc,
+  state,
+  childDoc,
+  catalog,
+  readOnly,
+  onChangeState,
+}: SubflowInputMapProps): React.JSX.Element {
+  const uid = React.useId();
+  const [newChildKey, setNewChildKey] = React.useState("");
+  const [newSourceVal, setNewSourceVal] = React.useState("");
+  const [addError, setAddError] = React.useState<string | null>(null);
+
+  const isolateInputs = Boolean(state.isolateInputs);
+  const rawInputMap = state.inputMap ?? {};
+
+  const parentDeclaredInputs = React.useMemo(
+    () =>
+      new Set([
+        ...doc.interface.inputs,
+        ...doc.logic.variables.db,
+        ...doc.logic.variables.req,
+        ...(doc.logic.variables.derived ?? []),
+      ]),
+    [doc.interface.inputs, doc.logic.variables],
+  );
+
+  const childExpectedInputs = React.useMemo(() => {
+    if (!childDoc) return Object.keys(rawInputMap);
+    return [
+      ...new Set([
+        ...childDoc.interface.inputs,
+        ...childDoc.logic.variables.db,
+        ...childDoc.logic.variables.req,
+      ]),
+    ];
+  }, [childDoc, rawInputMap]);
+
+  const {
+    inheritedInputs,
+    explicitMappings,
+    missingFromParent,
+    redundantIdentityKeys,
+  } = React.useMemo(() => {
+    const inherited: string[] = [];
+    const redundant: string[] = [];
+    const missing: string[] = [];
+    const overrides: Array<{
+      childKey: string;
+      sourceVal: string;
+      isLiteral: boolean;
+      typeMismatch: string | null;
+      missingSourceWarning: boolean;
+    }> = [];
+
+    const classifyMapping = (childKey: string, sourceVal: string) => {
+      const childDef = catalog.facts[childKey];
+      const sourceIsFactRef =
+        factNamespaceOf(sourceVal) !== null ||
+        Object.hasOwn(catalog.facts, sourceVal);
+      const sourceDef = sourceIsFactRef ? catalog.facts[sourceVal] : undefined;
+
+      let typeMismatch: string | null = null;
+      if (
+        sourceIsFactRef &&
+        childDef?.valueType &&
+        sourceDef?.valueType &&
+        childDef.valueType !== sourceDef.valueType
+      ) {
+        typeMismatch = `Type mismatch: child expects ${childDef.valueType}, parent supplies ${sourceDef.valueType}`;
+      } else if (!sourceIsFactRef) {
+        typeMismatch = checkLiteralTypeCompatibility(
+          sourceVal,
+          childDef?.valueType,
+        );
+      }
+
+      const missingSourceWarning =
+        sourceIsFactRef && !parentDeclaredInputs.has(sourceVal);
+
+      overrides.push({
+        childKey,
+        sourceVal,
+        isLiteral: !sourceIsFactRef,
+        typeMismatch,
+        missingSourceWarning,
+      });
+    };
+
+    for (const [childKey, sourceVal] of Object.entries(rawInputMap)) {
+      if (isForbiddenObjectKey(childKey)) continue;
+      if (!isolateInputs && sourceVal === childKey) {
+        redundant.push(childKey);
+        inherited.push(childKey);
+        if (!parentDeclaredInputs.has(childKey)) {
+          missing.push(childKey);
+        }
+        continue;
+      }
+      classifyMapping(childKey, sourceVal);
+    }
+
+    for (const childKey of childExpectedInputs) {
+      const hasExplicit = Object.hasOwn(rawInputMap, childKey);
+      if (hasExplicit) continue;
+      if (isolateInputs) {
+        missing.push(childKey);
+      } else if (parentDeclaredInputs.has(childKey)) {
+        inherited.push(childKey);
+      } else {
+        missing.push(childKey);
+      }
+    }
+
+    return {
+      inheritedInputs: inherited,
+      explicitMappings: overrides,
+      missingFromParent: [...new Set(missing)],
+      redundantIdentityKeys: redundant,
+    };
+  }, [
+    catalog.facts,
+    childExpectedInputs,
+    isolateInputs,
+    parentDeclaredInputs,
+    rawInputMap,
+  ]);
+
+  const setInputMapKey = (key: string, value: string) => {
+    if (readOnly || isForbiddenObjectKey(key)) return;
+    onChangeState({
+      inputMap: { ...rawInputMap, [key]: value },
+    });
+  };
+
+  const removeInputMapKey = (key: string) => {
+    if (readOnly) return;
+    const next: Record<string, string> = {};
+    for (const [k, v] of Object.entries(rawInputMap)) {
+      if (k !== key && !isForbiddenObjectKey(k)) {
+        next[k] = v;
+      }
+    }
+    onChangeState({
+      inputMap: Object.keys(next).length > 0 ? next : undefined,
+    });
+  };
+
+  const handleAddMapping = () => {
+    if (readOnly) return;
+    const k = newChildKey.trim();
+    if (!k) {
+      setAddError("Child input key cannot be empty.");
+      return;
+    }
+    if (isForbiddenObjectKey(k)) {
+      setAddError("Reserved key name is not allowed.");
+      return;
+    }
+    setAddError(null);
+    setInputMapKey(k, newSourceVal.trim());
+    setNewChildKey("");
+    setNewSourceVal("");
+  };
+
+  const simplifyRedundantMappings = () => {
+    if (readOnly || redundantIdentityKeys.length === 0) return;
+    const redundantSet = new Set(redundantIdentityKeys);
+    const next: Record<string, string> = {};
+    for (const [k, v] of Object.entries(rawInputMap)) {
+      if (!redundantSet.has(k) && !isForbiddenObjectKey(k)) {
+        next[k] = v;
+      }
+    }
+    onChangeState({
+      inputMap: Object.keys(next).length > 0 ? next : undefined,
+    });
+  };
+
+  return (
+    <Card className="shadow-none">
+      <CardHeader className="space-y-2 p-3 pb-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <CardTitle className="text-xs font-semibold">
+              Subflow Input Mapping (inputMap)
+            </CardTitle>
+            <CardDescription className="text-[11px]">
+              {isolateInputs
+                ? "Isolated mode: child receives only the explicit mappings below."
+                : "Parent inputs with matching names pass through automatically unless overridden."}
+            </CardDescription>
+          </div>
+          <div className="flex items-center gap-2">
+            <Switch
+              id={`${uid}-isolate`}
+              aria-label="Isolate child inputs"
+              checked={isolateInputs}
+              disabled={readOnly}
+              onCheckedChange={(checked) =>
+                onChangeState({ isolateInputs: checked ? true : undefined })
+              }
+            />
+            <Label htmlFor={`${uid}-isolate`} className="text-xs font-medium">
+              Isolate child inputs
+            </Label>
+          </div>
+        </div>
+      </CardHeader>
+
+      <CardContent className="space-y-3 p-3 pt-1">
+        {!isolateInputs && inheritedInputs.length > 0 && (
+          <Collapsible>
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/25 px-2.5 py-1.5">
+              <CollapsibleTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 gap-1.5 px-1.5 text-xs font-medium [&[data-state=open]>svg]:rotate-180"
+                >
+                  <ChevronDown aria-hidden="true" className="h-3.5 w-3.5" />
+                  <span>
+                    {pluralize(inheritedInputs.length, "input")} passed directly
+                    from parent
+                  </span>
+                </Button>
+              </CollapsibleTrigger>
+              {!readOnly && redundantIdentityKeys.length > 0 && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 px-2 text-[11px]"
+                  onClick={simplifyRedundantMappings}
+                >
+                  Simplify {redundantIdentityKeys.length} identity{" "}
+                  {redundantIdentityKeys.length === 1 ? "row" : "rows"}
+                </Button>
+              )}
+            </div>
+            <CollapsibleContent className="mt-2 rounded-md border border-border bg-card p-2">
+              <ul className="space-y-1 text-xs">
+                {inheritedInputs.map((fid) => (
+                  <li
+                    key={fid}
+                    className="flex flex-wrap items-center justify-between gap-2 border-b border-border/50 pb-1 last:border-b-0 last:pb-0"
+                  >
+                    <div className="min-w-0">
+                      <span className="font-medium">
+                        {formatFactLabel(fid, catalog)}
+                      </span>
+                      <span className="ml-1.5 font-mono text-[11px] text-muted-foreground">
+                        {fid}
+                      </span>
+                    </div>
+                    {!readOnly && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-6 px-2 text-[11px]"
+                        onClick={() => setInputMapKey(fid, "")}
+                      >
+                        Override
+                      </Button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </CollapsibleContent>
+          </Collapsible>
+        )}
+
+        {missingFromParent.length > 0 && (
+          <Alert variant="warning">
+            <AlertTriangle aria-hidden="true" />
+            <AlertTitle className="text-xs">
+              Missing from parent interface ({missingFromParent.length})
+            </AlertTitle>
+            <AlertDescription className="mt-1 space-y-1.5 text-xs">
+              <p>
+                {isolateInputs
+                  ? "These child inputs are omitted while input isolation is enabled:"
+                  : "Parent flow does not declare these child inputs:"}
+              </p>
+              <ul className="space-y-1">
+                {missingFromParent.map((fid) => (
+                  <li
+                    key={fid}
+                    className="flex flex-wrap items-center justify-between gap-2"
+                  >
+                    <span>
+                      {formatFactLabel(fid, catalog)}{" "}
+                      <span className="font-mono text-[11px] text-muted-foreground">
+                        ({fid})
+                      </span>
+                    </span>
+                    {!readOnly && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-6 px-2 text-[11px]"
+                        onClick={() =>
+                          setInputMapKey(
+                            fid,
+                            parentDeclaredInputs.has(fid) ? fid : "",
+                          )
+                        }
+                      >
+                        Map input
+                      </Button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </AlertDescription>
+          </Alert>
+        )}
+
+        <div className="space-y-1.5">
+          <div className="text-xs font-medium text-muted-foreground">
+            {isolateInputs
+              ? `Explicit input mappings (${explicitMappings.length})`
+              : `Overrides & literals (${explicitMappings.length})`}
+          </div>
+
+          {explicitMappings.length === 0 ? (
+            <p className="text-xs italic text-muted-foreground">
+              {isolateInputs
+                ? "No explicit mappings configured."
+                : "No overrides or literal bindings configured."}
+            </p>
+          ) : (
+            <div className="rounded-md border border-border">
+              <Table className="text-xs">
+                <TableHeader>
+                  <TableRow>
+                    <TableHead className="h-8 px-2 text-[11px]">
+                      Child Input
+                    </TableHead>
+                    <TableHead className="h-8 px-2 text-[11px]">
+                      Parent Source / Literal
+                    </TableHead>
+                    <TableHead className="h-8 px-2 text-[11px]">
+                      Checks
+                    </TableHead>
+                    {!readOnly && (
+                      <TableHead className="h-8 w-12 px-2 text-[11px]">
+                        Remove
+                      </TableHead>
+                    )}
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {explicitMappings.map((item) => (
+                    <TableRow key={item.childKey}>
+                      <TableCell className="p-2 align-top">
+                        <div className="font-medium">
+                          {formatFactLabel(item.childKey, catalog)}
+                        </div>
+                        <div className="font-mono text-[11px] text-muted-foreground">
+                          {item.childKey}
+                        </div>
+                      </TableCell>
+                      <TableCell className="p-2 align-top">
+                        <Input
+                          aria-label={`Source for ${item.childKey}`}
+                          value={item.sourceVal}
+                          disabled={readOnly}
+                          onChange={(e) =>
+                            setInputMapKey(item.childKey, e.target.value)
+                          }
+                          className="h-7 min-w-[10rem] font-mono text-xs"
+                        />
+                      </TableCell>
+                      <TableCell className="p-2 align-top">
+                        <div className="flex flex-wrap items-center gap-1">
+                          <Badge
+                            variant={item.isLiteral ? "secondary" : "outline"}
+                            className="text-[10px]"
+                          >
+                            {item.isLiteral ? "Literal" : "Override"}
+                          </Badge>
+                          {item.typeMismatch && (
+                            <Badge
+                              variant="destructive"
+                              className="text-[10px]"
+                            >
+                              {item.typeMismatch}
+                            </Badge>
+                          )}
+                          {item.missingSourceWarning && (
+                            <Badge variant="warning" className="text-[10px]">
+                              Missing from parent interface
+                            </Badge>
+                          )}
+                        </div>
+                      </TableCell>
+                      {!readOnly && (
+                        <TableCell className="p-2 align-top">
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            aria-label={`Remove ${item.childKey} mapping`}
+                            className="h-7 px-1.5 text-destructive"
+                            onClick={() => removeInputMapKey(item.childKey)}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </Button>
+                        </TableCell>
+                      )}
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </div>
+          )}
+        </div>
+
+        {!readOnly && (
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Input
+                aria-label="New child input key"
+                value={newChildKey}
+                placeholder="child.factId"
+                onChange={(e) => {
+                  setNewChildKey(e.target.value);
+                  if (addError) setAddError(null);
+                }}
+                className="h-7 w-44 font-mono text-xs"
+              />
+              <span className="text-xs text-muted-foreground">-&gt;</span>
+              <Input
+                aria-label="Parent input or literal value"
+                value={newSourceVal}
+                placeholder="parent.factId or literal"
+                onChange={(e) => setNewSourceVal(e.target.value)}
+                className="h-7 flex-1 font-mono text-xs"
+              />
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 px-2 text-xs"
+                onClick={handleAddMapping}
+              >
+                <Plus className="mr-1 h-3 w-3" />
+                Add override
+              </Button>
+            </div>
+            {addError && (
+              <span className="text-[10px] text-destructive">{addError}</span>
+            )}
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+interface SubflowVersionCardProps {
+  doc: LogicDocument;
+  stateId: string;
+  state: SubflowStateNode;
+  subflows?: LogicStudioProps["subflows"];
+  availableSubflows: NonNullable<LogicStudioProps["availableSubflows"]>;
+  readOnly: boolean;
+  onChangeDocument: (next: LogicDocument) => void;
+}
+
+function SubflowVersionCard({
+  doc,
+  stateId,
+  state,
+  subflows,
+  availableSubflows,
+  readOnly,
+  onChangeDocument,
+}: SubflowVersionCardProps): React.JSX.Element {
+  const uid = React.useId();
+  const [diffOpen, setDiffOpen] = React.useState(false);
+
+  const allChildVersions = React.useMemo(() => {
+    if (!subflows) return [];
+    const seen = new Set<LogicDocument>();
+    const out: LogicDocument[] = [];
+    for (const candidate of Object.values(subflows)) {
+      if (
+        candidate &&
+        candidate.id === state.flowRef.flowId &&
+        !seen.has(candidate)
+      ) {
+        seen.add(candidate);
+        out.push(candidate);
+      }
+    }
+    return out;
+  }, [subflows, state.flowRef.flowId]);
+
+  const latestChildDoc = React.useMemo(
+    () =>
+      subflows?.[`${state.flowRef.flowId}@latest`] ??
+      subflows?.[state.flowRef.flowId] ??
+      [...allChildVersions].sort(
+        (a, b) => (b.version ?? 0) - (a.version ?? 0),
+      )[0] ??
+      resolveSubflowDocument(state.flowRef, subflows),
+    [subflows, state.flowRef, allChildVersions],
+  );
+
+  const pinnedChildDoc = React.useMemo(() => {
+    if (!state.flowRef.pinnedLogicHash) return undefined;
+    return (
+      allChildVersions.find(
+        (candidate) =>
+          computeLogicHash(candidate.logic) === state.flowRef.pinnedLogicHash,
+      ) ?? resolveSubflowDocument(state.flowRef, subflows)
+    );
+  }, [allChildVersions, state.flowRef, subflows]);
+
+  const availableMeta = availableSubflows.find(
+    (item) => item.id === state.flowRef.flowId,
+  );
+  const actualHash = latestChildDoc
+    ? computeLogicHash(latestChildDoc.logic)
+    : availableMeta?.logicHash;
+  const pinnedHash = state.flowRef.pinnedLogicHash;
+  const isPinned = Boolean(pinnedHash);
+  const hasDrift = Boolean(isPinned && actualHash && pinnedHash !== actualHash);
+  const versionLabel =
+    state.flowRef.version ??
+    (latestChildDoc?.version !== undefined
+      ? String(latestChildDoc.version)
+      : availableMeta?.version !== undefined
+        ? String(availableMeta.version)
+        : "latest");
+
+  const diff = React.useMemo(() => {
+    if (!latestChildDoc) return null;
+    return diffLogicDocuments(pinnedChildDoc ?? latestChildDoc, latestChildDoc);
+  }, [pinnedChildDoc, latestChildDoc]);
+
+  const handleRepin = () => {
+    if (readOnly || !latestChildDoc) return;
+    onChangeDocument(pinSubflowReference(doc, stateId, latestChildDoc));
+    setDiffOpen(false);
+  };
+
+  return (
+    <Card className="shadow-none">
+      <CardContent className="space-y-2.5 p-3 text-xs">
+        {hasDrift ? (
+          <Alert variant="warning">
+            <AlertTriangle aria-hidden="true" />
+            <AlertTitle className="text-xs">
+              Child version mismatch (Pinned to v{versionLabel} · Differs from
+              latest)
+            </AlertTitle>
+            <AlertDescription className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span>
+                The current child flow logic differs from the version pinned on
+                this parent step.
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <Dialog open={diffOpen} onOpenChange={setDiffOpen}>
+                  <DialogTrigger asChild>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-8 gap-1.5 text-xs"
+                    >
+                      <GitCompare aria-hidden="true" className="h-3.5 w-3.5" />
+                      Review diff · Re-pin
+                    </Button>
+                  </DialogTrigger>
+                  <DialogContent className="max-w-2xl">
+                    <DialogHeader>
+                      <DialogTitle>
+                        Review child version diff —{" "}
+                        {latestChildDoc?.name ?? state.flowRef.flowId}
+                      </DialogTitle>
+                      <DialogDescription>
+                        Compare the pinned version (v{versionLabel}) with the
+                        current child flow before re-pinning.
+                      </DialogDescription>
+                    </DialogHeader>
+                    <div className="max-h-[55vh] space-y-3 overflow-y-auto text-xs">
+                      {!pinnedChildDoc && (
+                        <Alert variant="info">
+                          <AlertTitle className="text-xs">
+                            Pinned snapshot not loaded
+                          </AlertTitle>
+                          <AlertDescription className="text-xs">
+                            Only the pinned hash is present in workspace;
+                            compare the hashes below or inspect the current
+                            child flow before re-pinning.
+                          </AlertDescription>
+                        </Alert>
+                      )}
+                      {diff ? (
+                        <LogicDocumentDiff diff={diff} />
+                      ) : (
+                        <p className="text-muted-foreground">
+                          Child flow document is not loaded in this workspace.
+                        </p>
+                      )}
+                      <div className="rounded-md border border-border bg-muted/25 p-2.5 font-mono text-[11px] text-muted-foreground">
+                        <div>Pinned: {pinnedHash ?? "none"}</div>
+                        <div>Latest: {actualHash ?? "unknown"}</div>
+                      </div>
+                    </div>
+                    <DialogFooter>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        onClick={() => setDiffOpen(false)}
+                      >
+                        Close
+                      </Button>
+                      {!readOnly && latestChildDoc && (
+                        <Button type="button" onClick={handleRepin}>
+                          <Check className="mr-1.5 h-3.5 w-3.5" />
+                          Re-pin to current child
+                        </Button>
+                      )}
+                    </DialogFooter>
+                  </DialogContent>
+                </Dialog>
+
+                {!readOnly && latestChildDoc && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="h-8 text-xs"
+                    onClick={handleRepin}
+                  >
+                    Re-pin to current child
+                  </Button>
+                )}
+              </div>
+            </AlertDescription>
+          </Alert>
+        ) : (
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-semibold text-foreground">
+                Child version
+              </span>
+              {isPinned ? (
+                <Badge
+                  variant={actualHash ? "success" : "outline"}
+                  className="text-[11px]"
+                >
+                  Pinned to v{versionLabel} ·{" "}
+                  {actualHash ? "Matches latest ✓" : "Pinned"}
+                </Badge>
+              ) : (
+                <Badge variant="outline" className="text-[11px]">
+                  Follows v{versionLabel} (unpinned)
+                </Badge>
+              )}
+            </div>
+            {!isPinned && !readOnly && latestChildDoc && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 px-2.5 text-xs"
+                onClick={handleRepin}
+              >
+                Pin to current child
+              </Button>
+            )}
+          </div>
+        )}
+
+        <Collapsible>
+          <CollapsibleTrigger asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-7 gap-1 px-1.5 text-[11px] text-muted-foreground [&[data-state=open]>svg]:rotate-180"
+            >
+              <ChevronDown aria-hidden="true" className="h-3.5 w-3.5" />
+              Hash details (sha256)
+            </Button>
+          </CollapsibleTrigger>
+          <CollapsibleContent className="mt-2 space-y-2 rounded-md border border-border bg-muted/20 p-2.5">
+            <div className="flex flex-col gap-1">
+              <Label htmlFor={`${uid}-sf-hash`} className="text-[11px]">
+                Pinned Logic Hash
+              </Label>
+              <Input
+                id={`${uid}-sf-hash`}
+                value={state.flowRef.pinnedLogicHash ?? ""}
+                disabled={readOnly}
+                placeholder="sha256:..."
+                onChange={(e) =>
+                  onChangeDocument(
+                    updateState(doc, stateId, {
+                      ...state,
+                      flowRef: {
+                        ...state.flowRef,
+                        pinnedLogicHash: e.target.value || undefined,
+                      },
+                    }),
+                  )
+                }
+                className="h-8 font-mono text-xs"
+              />
+            </div>
+            {actualHash && (
+              <div className="font-mono text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
+                Current child hash: {actualHash}
+              </div>
+            )}
+          </CollapsibleContent>
+        </Collapsible>
+      </CardContent>
+    </Card>
+  );
+}
+
+// ============================================================================
+// Simple Mode Step Preview for `subflow` State
+// ============================================================================
+
+function SimpleSubflowStepView({
+  doc,
+  stateId,
+  state,
+  catalog,
+  subflows,
+  evaluationResult,
+  clock,
+  onOpenSubflow,
+}: {
+  doc: LogicDocument;
+  stateId: string;
+  state: SubflowStateNode;
+  catalog: FactCatalog;
+  subflows?: LogicStudioProps["subflows"];
+  evaluationResult?: EvaluationResult | null;
+  clock?: { nowIso: string; timezone: string };
+  onOpenSubflow?: LogicStudioProps["onOpenSubflow"];
+}): React.JSX.Element {
+  const childDoc = React.useMemo(
+    () => resolveSubflowDocument(state.flowRef, subflows),
+    [state.flowRef, subflows],
+  );
+
+  const summary = React.useMemo(
+    () => summarizeFlowContract(doc, catalog, subflows),
+    [doc, catalog, subflows],
+  );
+  const stepContract = summary.steps.find((s) => s.stateId === stateId);
+
+  const activeClock = React.useMemo(
+    () =>
+      clock ??
+      evaluationResult?.trace.clock ??
+      getRealTodayClock(doc.timezone ?? catalog.defaultTimezone),
+    [clock, evaluationResult?.trace.clock, doc.timezone, catalog],
+  );
+
+  const traceInfo = React.useMemo(
+    () => extractTraceChipsForState(evaluationResult?.trace, stateId, state),
+    [evaluationResult?.trace, stateId, state],
+  );
+
+  const childBranchOrTable = React.useMemo(() => {
+    if (!childDoc) return null;
+    for (const [cid, cstate] of Object.entries(childDoc.logic.states)) {
+      if (cstate.kind === "branch" || cstate.kind === "decisionTable") {
+        return { stateId: cid, state: cstate };
+      }
+    }
+    return null;
+  }, [childDoc]);
+
+  const visibleOutputKeys = stepContract?.primaryOutputKeys ?? [];
+
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/20 p-3">
+        <div className="min-w-0 space-y-0.5">
+          <div className="text-sm font-semibold text-foreground">
+            {state.label ?? childDoc?.name ?? humanizeIdentifier(stateId)}
+          </div>
+          {childDoc?.description && (
+            <p className="text-xs text-muted-foreground">
+              {childDoc.description}
+            </p>
+          )}
+        </div>
+        {onOpenSubflow && (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="h-8 gap-1.5 px-2.5 text-xs"
+            onClick={() =>
+              onOpenSubflow(state.flowRef.flowId, state.flowRef.version)
+            }
+          >
+            <span>Open step rules</span>
+            <ArrowUpRight aria-hidden="true" className="h-3.5 w-3.5" />
+          </Button>
+        )}
+      </div>
+
+      <RuleChipStrip chips={traceInfo.chips} advancedMode={false} />
+
+      {evaluationResult && visibleOutputKeys.length > 0 && (
+        <div className="grid gap-2 rounded-md border border-border bg-card p-3 sm:grid-cols-2">
+          {visibleOutputKeys.map((outKey) => {
+            const val = evaluationResult.outcome[outKey];
+            const countdown = formatDeadlineCountdown(val, activeClock);
+            return (
+              <div
+                key={outKey}
+                className="flex items-center justify-between gap-2 text-xs"
+              >
+                <span className="text-muted-foreground">
+                  {formatFactLabel(outKey, catalog)}
+                </span>
+                <span className="font-semibold text-foreground">
+                  {countdown
+                    ? `${countdown.formattedDate} (${countdown.relativeLabel})`
+                    : formatFactDisplayValue(
+                        val,
+                        outKey,
+                        catalog,
+                        activeClock.timezone,
+                      )}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {childDoc && childBranchOrTable ? (
+        <div className="space-y-2">
+          <div className="text-xs font-semibold text-foreground">
+            Rules in this step (
+            {childBranchOrTable.state.kind === "branch"
+              ? childBranchOrTable.state.rules.length
+              : childBranchOrTable.state.rows.length}
+            )
+          </div>
+          <div className="grid gap-2">
+            {childBranchOrTable.state.kind === "branch"
+              ? childBranchOrTable.state.rules.map((rule, idx) => {
+                  const outcomeInfo = describeRuleOutcome({
+                    doc: childDoc,
+                    catalog,
+                    staticOutput: rule.output,
+                    outputExpressions: rule.outputExpressions,
+                    targetStateId: rule.target,
+                    evaluationResult,
+                    clock: activeClock,
+                    advancedMode: false,
+                  });
+                  const isMatched = traceInfo.matchedId === rule.id;
+                  return (
+                    <div
+                      key={rule.id}
+                      className={cn(
+                        "rounded-md border border-border bg-card p-2.5 text-xs",
+                        rule.enabled === false && "opacity-50",
+                        isMatched && "border-success/50 bg-success/10",
+                      )}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-medium text-foreground">
+                          {idx + 1}. {rule.label ?? `Rule ${idx + 1}`}
+                        </span>
+                        {isMatched && (
+                          <Badge variant="success" className="text-[10px]">
+                            Matched
+                          </Badge>
+                        )}
+                      </div>
+                      <p className="mt-1 text-muted-foreground">
+                        When {describeConditionNode(rule.when, catalog)}
+                      </p>
+                      <p className="mt-0.5 font-medium text-foreground">
+                        {outcomeInfo.summarySentence}
+                      </p>
+                    </div>
+                  );
+                })
+              : childBranchOrTable.state.rows.map((row, idx) => {
+                  const cellsSummary =
+                    Object.values(row.cells)
+                      .map((cell) => describeConditionNode(cell, catalog))
+                      .join(" and ") || "Always";
+                  const outcomeInfo = describeRuleOutcome({
+                    doc: childDoc,
+                    catalog,
+                    staticOutput: row.output,
+                    outputExpressions: row.outputExpressions,
+                    targetStateId: row.target,
+                    evaluationResult,
+                    clock: activeClock,
+                    advancedMode: false,
+                  });
+                  const isMatched = traceInfo.matchedId === row.id;
+                  return (
+                    <div
+                      key={row.id}
+                      className={cn(
+                        "rounded-md border border-border bg-card p-2.5 text-xs",
+                        row.enabled === false && "opacity-50",
+                        isMatched && "border-success/50 bg-success/10",
+                      )}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-medium text-foreground">
+                          {idx + 1}. {row.label ?? `Rule ${idx + 1}`}
+                        </span>
+                        {isMatched && (
+                          <Badge variant="success" className="text-[10px]">
+                            Matched
+                          </Badge>
+                        )}
+                      </div>
+                      <p className="mt-1 text-muted-foreground">
+                        When {cellsSummary}
+                      </p>
+                      <p className="mt-0.5 font-medium text-foreground">
+                        {outcomeInfo.summarySentence}
+                      </p>
+                    </div>
+                  );
+                })}
+          </div>
+        </div>
+      ) : (
+        <Alert variant="info">
+          <AlertTitle className="text-xs">Step rules summary</AlertTitle>
+          <AlertDescription className="text-xs">
+            {stepContract
+              ? `Uses ${pluralize(stepContract.inputFactIds.length, "input")}. Detailed rules for this step are not loaded in this workspace.`
+              : "Detailed rules for this step are not loaded in this workspace."}
+          </AlertDescription>
+        </Alert>
+      )}
+    </div>
+  );
+}
+
+// ============================================================================
+// Composite Master Rules List (T3.4)
+// ============================================================================
+
+interface CompositeMasterRulesViewProps {
+  doc: LogicDocument;
+  catalog: FactCatalog;
+  subflows?: LogicStudioProps["subflows"];
+  evaluationResult?: EvaluationResult | null;
+  clock?: { nowIso: string; timezone: string };
+  advancedMode: boolean;
+  onOpenSubflow?: LogicStudioProps["onOpenSubflow"];
+  onSelectStep: (stateId: string) => void;
+  className?: string;
+}
+
+function CompositeMasterRulesView({
+  doc,
+  catalog,
+  subflows,
+  evaluationResult,
+  clock,
+  advancedMode,
+  onOpenSubflow,
+  onSelectStep,
+  className,
+}: CompositeMasterRulesViewProps): React.JSX.Element {
+  const summary = React.useMemo(
+    () => summarizeFlowContract(doc, catalog, subflows),
+    [doc, catalog, subflows],
+  );
+  const pipelineSteps = React.useMemo(
+    () => summary.steps.filter((s) => s.kind !== "terminal"),
+    [summary.steps],
+  );
+
+  const activeClock = React.useMemo(
+    () =>
+      clock ??
+      evaluationResult?.trace.clock ??
+      getRealTodayClock(doc.timezone ?? catalog.defaultTimezone),
+    [clock, evaluationResult?.trace.clock, doc.timezone, catalog],
+  );
+
+  const unifiedRowsByStateId = React.useMemo(() => {
+    const map = new Map<string, UnifiedStepRow>();
+    if (!evaluationResult) return map;
+    const rows = extractUnifiedStepRows({
+      doc,
+      catalog,
+      subflows,
+      snapshot: { db: {}, req: {} },
+      evaluationResult,
+      clock: activeClock,
+      contractSummary: summary,
+    });
+    for (const row of rows) {
+      map.set(row.stateId, row);
+    }
+    return map;
+  }, [doc, catalog, subflows, evaluationResult, activeClock, summary]);
+
+  const [openStepIds, setOpenStepIds] = React.useState<string[]>(() =>
+    pipelineSteps.slice(0, 3).map((s) => s.stateId),
+  );
+
+  const expandAll = () => setOpenStepIds(pipelineSteps.map((s) => s.stateId));
+  const collapseAll = () => setOpenStepIds([]);
+
+  const renderStepRulePreview = (step: StepContractSummary) => {
+    const state = doc.logic.states[step.stateId];
+    if (!state) return null;
+
+    if (state.kind === "subflow") {
+      const childDoc = resolveSubflowDocument(state.flowRef, subflows);
+      if (!childDoc) {
+        return (
+          <Alert variant="info">
+            <AlertTitle className="text-xs">Step rules not loaded</AlertTitle>
+            <AlertDescription className="text-xs">
+              {advancedMode
+                ? `Child flow "${state.flowRef.flowId}" is not loaded in workspace subflows.`
+                : "Detailed rules for this calculation step are not loaded in the current workspace."}
+            </AlertDescription>
+          </Alert>
+        );
+      }
+
+      const childStates = Object.entries(childDoc.logic.states).filter(
+        ([, s]) => s.kind === "branch" || s.kind === "decisionTable",
+      );
+
+      if (childStates.length === 0) {
+        return (
+          <p className="text-xs text-muted-foreground">
+            No branching rules in this calculation step.
+          </p>
+        );
+      }
+
+      const traceInfo = extractTraceChipsForState(
+        evaluationResult?.trace,
+        step.stateId,
+        state,
+      );
+
+      return (
+        <div className="space-y-2">
+          <RuleChipStrip chips={traceInfo.chips} advancedMode={advancedMode} />
+          {childStates.map(([cStateId, cState]) => {
+            if (cState.kind === "branch") {
+              return (
+                <div key={cStateId} className="space-y-1.5">
+                  {cState.rules.map((rule, rIdx) => {
+                    const outcome = describeRuleOutcome({
+                      doc: childDoc,
+                      catalog,
+                      staticOutput: rule.output,
+                      outputExpressions: rule.outputExpressions,
+                      targetStateId: rule.target,
+                      evaluationResult,
+                      clock: activeClock,
+                      advancedMode,
+                    });
+                    const isMatched = traceInfo.matchedId === rule.id;
+                    return (
+                      <div
+                        key={rule.id}
+                        className={cn(
+                          "rounded-md border border-border bg-card p-2.5 text-xs",
+                          rule.enabled === false && "opacity-50",
+                          isMatched && "border-success/50 bg-success/10",
+                        )}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-mono text-[11px] text-muted-foreground">
+                              {rIdx + 1}.
+                            </span>
+                            <span className="font-medium text-foreground">
+                              {rule.label ??
+                                (advancedMode ? rule.id : `Rule ${rIdx + 1}`)}
+                            </span>
+                            {advancedMode && rule.label && (
+                              <Badge
+                                variant="outline"
+                                className="font-mono text-[10px]"
+                              >
+                                {rule.id}
+                              </Badge>
+                            )}
+                          </div>
+                          {isMatched && (
+                            <Badge variant="success" className="text-[10px]">
+                              Matched ✓
+                            </Badge>
+                          )}
+                        </div>
+                        <p className="mt-1 text-muted-foreground">
+                          When {describeConditionNode(rule.when, catalog)}
+                        </p>
+                        <p className="mt-0.5 font-medium text-foreground">
+                          {outcome.summarySentence}
+                        </p>
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            }
+
+            if (cState.kind === "decisionTable") {
+              return (
+                <div key={cStateId} className="space-y-1.5">
+                  {cState.rows.map((row, rIdx) => {
+                    const condText =
+                      Object.values(row.cells)
+                        .map((c) => describeConditionNode(c, catalog))
+                        .join(" and ") || "Always";
+                    const outcome = describeRuleOutcome({
+                      doc: childDoc,
+                      catalog,
+                      staticOutput: row.output,
+                      outputExpressions: row.outputExpressions,
+                      targetStateId: row.target,
+                      evaluationResult,
+                      clock: activeClock,
+                      advancedMode,
+                    });
+                    const isMatched = traceInfo.matchedId === row.id;
+                    return (
+                      <div
+                        key={row.id}
+                        className={cn(
+                          "rounded-md border border-border bg-card p-2.5 text-xs",
+                          row.enabled === false && "opacity-50",
+                          isMatched && "border-success/50 bg-success/10",
+                        )}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-medium text-foreground">
+                            {rIdx + 1}.{" "}
+                            {row.label ??
+                              (advancedMode ? row.id : `Rule ${rIdx + 1}`)}
+                          </span>
+                          {isMatched && (
+                            <Badge variant="success" className="text-[10px]">
+                              Matched ✓
+                            </Badge>
+                          )}
+                        </div>
+                        <p className="mt-1 text-muted-foreground">
+                          When {condText}
+                        </p>
+                        <p className="mt-0.5 font-medium text-foreground">
+                          {outcome.summarySentence}
+                        </p>
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            }
+            return null;
+          })}
+        </div>
+      );
+    }
+
+    if (state.kind === "branch") {
+      const traceInfo = extractTraceChipsForState(
+        evaluationResult?.trace,
+        step.stateId,
+        state,
+      );
+      return (
+        <div className="space-y-2">
+          <RuleChipStrip chips={traceInfo.chips} advancedMode={advancedMode} />
+          {state.rules.map((rule, rIdx) => {
+            const outcome = describeRuleOutcome({
+              doc,
+              catalog,
+              staticOutput: rule.output,
+              outputExpressions: rule.outputExpressions,
+              targetStateId: rule.target,
+              evaluationResult,
+              clock: activeClock,
+              advancedMode,
+            });
+            const isMatched = traceInfo.matchedId === rule.id;
+            return (
+              <div
+                key={rule.id}
+                className={cn(
+                  "rounded-md border border-border bg-card p-2.5 text-xs",
+                  rule.enabled === false && "opacity-50",
+                  isMatched && "border-success/50 bg-success/10",
+                )}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-medium">
+                    {rIdx + 1}.{" "}
+                    {rule.label ??
+                      (advancedMode ? rule.id : `Rule ${rIdx + 1}`)}
+                  </span>
+                  {isMatched && (
+                    <Badge variant="success" className="text-[10px]">
+                      Matched ✓
+                    </Badge>
+                  )}
+                </div>
+                <p className="mt-1 text-muted-foreground">
+                  When {describeConditionNode(rule.when, catalog)}
+                </p>
+                <p className="mt-0.5 font-medium text-foreground">
+                  {outcome.summarySentence}
+                </p>
+              </div>
+            );
+          })}
+        </div>
+      );
+    }
+
+    if (state.kind === "decisionTable") {
+      const traceInfo = extractTraceChipsForState(
+        evaluationResult?.trace,
+        step.stateId,
+        state,
+      );
+      return (
+        <div className="space-y-2">
+          <RuleChipStrip chips={traceInfo.chips} advancedMode={advancedMode} />
+          {state.rows.map((row, rIdx) => {
+            const condText =
+              Object.values(row.cells)
+                .map((c) => describeConditionNode(c, catalog))
+                .join(" and ") || "Always";
+            const outcome = describeRuleOutcome({
+              doc,
+              catalog,
+              staticOutput: row.output,
+              outputExpressions: row.outputExpressions,
+              targetStateId: row.target,
+              evaluationResult,
+              clock: activeClock,
+              advancedMode,
+            });
+            const isMatched = traceInfo.matchedId === row.id;
+            return (
+              <div
+                key={row.id}
+                className={cn(
+                  "rounded-md border border-border bg-card p-2.5 text-xs",
+                  row.enabled === false && "opacity-50",
+                  isMatched && "border-success/50 bg-success/10",
+                )}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-medium">
+                    {rIdx + 1}.{" "}
+                    {row.label ?? (advancedMode ? row.id : `Rule ${rIdx + 1}`)}
+                  </span>
+                  {isMatched && (
+                    <Badge variant="success" className="text-[10px]">
+                      Matched ✓
+                    </Badge>
+                  )}
+                </div>
+                <p className="mt-1 text-muted-foreground">When {condText}</p>
+                <p className="mt-0.5 font-medium text-foreground">
+                  {outcome.summarySentence}
+                </p>
+              </div>
+            );
+          })}
+        </div>
+      );
+    }
+
+    if (state.kind === "compute") {
+      const computeMap = collectComputeExpressionMap(doc);
+      return (
+        <ul className="space-y-1 text-xs">
+          {state.assignments.map((a) => (
+            <li
+              key={a.id}
+              className="rounded border border-border bg-card px-2.5 py-1.5"
+            >
+              <span className="font-medium">
+                {formatFactLabel(a.key, catalog)}:
+              </span>{" "}
+              <span className="text-muted-foreground">
+                {describeDerivedExprPlain(a.expr, catalog, computeMap)}
+              </span>
+            </li>
+          ))}
+        </ul>
+      );
+    }
+
+    return null;
+  };
+
+  return (
+    <Card className={cn("overflow-hidden rounded-lg shadow-none", className)}>
+      <CardHeader className="border-b border-border bg-muted/25 px-3 py-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <CardTitle className="text-sm">
+              All calculation steps ({pipelineSteps.length})
+            </CardTitle>
+            {advancedMode && summary.hasAnyPinDrift && (
+              <Badge variant="warning" className="text-[11px]">
+                Pin Drift detected
+              </Badge>
+            )}
+          </div>
+          <div className="flex items-center gap-1.5">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-7 px-2 text-xs"
+              onClick={expandAll}
+            >
+              Expand all
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-7 px-2 text-xs"
+              onClick={collapseAll}
+            >
+              Collapse all
+            </Button>
+          </div>
+        </div>
+      </CardHeader>
+
+      <CardContent className="p-3">
+        {pipelineSteps.length === 0 ? (
+          <p className="text-xs text-muted-foreground">
+            No calculation steps in this flow.
+          </p>
+        ) : (
+          <Accordion
+            type="multiple"
+            value={openStepIds}
+            onValueChange={setOpenStepIds}
+            className="grid gap-2"
+          >
+            {pipelineSteps.map((step, idx) => {
+              const liveRow = unifiedRowsByStateId.get(step.stateId);
+              return (
+                <AccordionItem
+                  key={step.stateId}
+                  value={step.stateId}
+                  className="min-w-0 rounded-md border bg-card"
+                >
+                  <AccordionTrigger className="flex w-full items-center justify-between gap-2 rounded-md px-3 py-2.5 text-xs hover:bg-muted/40 hover:no-underline">
+                    <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                      <Badge
+                        variant="secondary"
+                        className="px-1.5 py-0 tabular-nums text-[11px]"
+                      >
+                        {idx + 1}
+                      </Badge>
+                      <span className="font-semibold text-foreground [overflow-wrap:anywhere]">
+                        {step.label}
+                      </span>
+                      <Badge variant="outline" className="text-[10px]">
+                        {pluralize(step.ruleCount, "rule")}
+                      </Badge>
+                      <Badge variant="outline" className="text-[10px]">
+                        Uses {pluralize(step.inputFactIds.length, "input")}
+                      </Badge>
+                      {liveRow?.matchedRuleId && (
+                        <Badge variant="success" className="text-[10px]">
+                          {liveRow.matchedRuleLabel}
+                          {liveRow.formattedPrimaryValue !== "—"
+                            ? ` · ${liveRow.formattedPrimaryValue}`
+                            : ""}
+                        </Badge>
+                      )}
+                      {advancedMode && step.pinStatus.hasDrift && (
+                        <Badge variant="warning" className="text-[10px]">
+                          Pin Drift
+                        </Badge>
+                      )}
+                    </div>
+                  </AccordionTrigger>
+
+                  <AccordionContent className="space-y-3 border-t p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+                        <span>
+                          Sets:{" "}
+                          {step.primaryOutputKeys.length > 0
+                            ? step.primaryOutputKeys
+                                .map((k) => formatFactLabel(k, catalog))
+                                .join(", ")
+                            : "Routing decision"}
+                        </span>
+                        {advancedMode && (
+                          <span className="font-mono text-[11px]">
+                            ({step.stateId}
+                            {step.childFlowId ? ` → ${step.childFlowId}` : ""})
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {step.kind === "subflow" &&
+                          step.childFlowId &&
+                          onOpenSubflow && (
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              className="h-7 gap-1 px-2.5 text-xs"
+                              onClick={() =>
+                                step.childFlowId &&
+                                onOpenSubflow(
+                                  step.childFlowId,
+                                  step.pinStatus.childVersion !== undefined
+                                    ? String(step.pinStatus.childVersion)
+                                    : undefined,
+                                )
+                              }
+                            >
+                              <span>Open step rules</span>
+                              <ArrowUpRight
+                                aria-hidden="true"
+                                className="h-3.5 w-3.5"
+                              />
+                            </Button>
+                          )}
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="h-7 px-2.5 text-xs"
+                          onClick={() => onSelectStep(step.stateId)}
+                        >
+                          Edit step
+                        </Button>
+                      </div>
+                    </div>
+
+                    {renderStepRulePreview(step)}
+                  </AccordionContent>
+                </AccordionItem>
+              );
+            })}
+          </Accordion>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+// ============================================================================
+// Decision Table Spreadsheet & Plain English Editor
 // ============================================================================
 
 interface DecisionTableViewProps {
@@ -532,8 +3102,12 @@ interface DecisionTableViewProps {
   table: DecisionTableStateNode;
   catalog: FactCatalog;
   stateIds: readonly string[];
+  stateLabels: Readonly<Record<string, string>>;
   diagnostics: readonly StaticDiagnostic[];
   coverage: CoverageReport | null;
+  evaluationResult?: EvaluationResult | null;
+  clock?: { nowIso: string; timezone: string };
+  advancedMode: boolean;
   readOnly: boolean;
   onChangeDocument: (next: LogicDocument) => void;
 }
@@ -544,12 +3118,18 @@ function DecisionTableView({
   table,
   catalog,
   stateIds,
+  stateLabels,
   diagnostics,
   coverage,
+  evaluationResult,
+  clock,
+  advancedMode,
   readOnly,
   onChangeDocument,
 }: DecisionTableViewProps): React.JSX.Element {
   const uid = React.useId();
+  const [viewMode, setViewMode] = React.useState<RuleViewMode>("table");
+  const effectiveMode: RuleViewMode = advancedMode ? viewMode : "plain";
   const [activeCell, setActiveCell] = React.useState<{
     rowId: string;
     colKey: string;
@@ -588,323 +3168,258 @@ function DecisionTableView({
   const gapDiagnostics = diagnostics.filter(
     (d) => d.stateId === stateId && d.gapSuggestion !== undefined,
   );
+  const traceInfo = React.useMemo(
+    () => extractTraceChipsForState(evaluationResult?.trace, stateId, table),
+    [evaluationResult?.trace, stateId, table],
+  );
 
   const hitPolicyId = `${uid}-hit-policy`;
   const defaultTargetId = `${uid}-default-target`;
   const addColId = `${uid}-add-col`;
+  const defaultDeclaredKeys = collectDeclaredOutputKeys(
+    doc,
+    table.defaultOutput,
+    table.defaultOutputExpressions,
+    table.defaultTarget ? doc.logic.states[table.defaultTarget] : undefined,
+  );
 
   return (
     <div className="flex flex-col gap-3">
-      <div className="flex flex-wrap items-end gap-3 rounded-md border border-border bg-muted/20 p-2.5">
-        <div className="flex flex-col gap-1">
-          <Label htmlFor={hitPolicyId} className="text-[11px]">
-            Hit Policy
-          </Label>
-          <Select
-            id={hitPolicyId}
-            value={table.hitPolicy}
-            disabled={readOnly}
-            onChange={(e) =>
-              onChangeDocument(
-                updateDecisionTableHitPolicy(
-                  doc,
-                  stateId,
-                  e.target.value as HitPolicy,
-                ),
-              )
-            }
-            className={SELECT_CLASS}
-          >
-            <option value="FIRST">FIRST</option>
-            <option value="UNIQUE">UNIQUE</option>
-            <option value="COLLECT">COLLECT</option>
-            <option value="PRIORITY">PRIORITY</option>
-          </Select>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-baseline gap-2 text-xs">
+          <span className="font-semibold">
+            {pluralize(table.rows.length, "rule")}
+          </span>
+          <span className="text-muted-foreground">
+            {table.hitPolicy === "FIRST"
+              ? "First matching rule wins"
+              : `Policy: ${table.hitPolicy}`}
+          </span>
         </div>
-
-        <div className="flex flex-col gap-1">
-          <Label htmlFor={defaultTargetId} className="text-[11px]">
-            Default Target
-          </Label>
-          <StateTargetSelect
-            id={defaultTargetId}
-            ariaLabel="Decision table default target"
-            value={table.defaultTarget}
-            stateIds={stateIds}
-            allowEmpty
-            readOnly={readOnly}
-            onChange={(target) =>
-              onChangeDocument(
-                updateState(doc, stateId, { ...table, defaultTarget: target }),
-              )
-            }
-          />
-        </div>
-
-        {!readOnly && (
-          <>
-            <div className="flex items-end gap-1.5">
-              <div className="flex flex-col gap-1">
-                <Label htmlFor={addColId} className="text-[11px]">
-                  Add Column Fact
-                </Label>
-                <Select
-                  id={addColId}
-                  value={newColumnFact}
-                  searchable
-                  searchPlaceholder="Search facts..."
-                  onChange={(e) => setNewColumnFact(e.target.value)}
-                  className={cn(SELECT_CLASS, "max-w-[220px]")}
-                >
-                  {availableColumnFacts.length === 0 ? (
-                    <option value="">All catalog facts added</option>
-                  ) : (
-                    (() => {
-                      const groups = new Map<string, string[]>();
-                      for (const factId of availableColumnFacts) {
-                        const parts = factId.split(".");
-                        const groupName =
-                          parts.length >= 2
-                            ? `${parts[0]}.${parts[1]}`
-                            : (parts[0] ?? "other");
-                        const arr = groups.get(groupName) ?? [];
-                        arr.push(factId);
-                        groups.set(groupName, arr);
-                      }
-                      return [...groups.entries()].map(([groupName, ids]) => (
-                        <optgroup key={groupName} label={groupName}>
-                          {ids.map((factId) => (
-                            <option key={factId} value={factId}>
-                              {catalog.facts[factId]?.label ?? factId} ({factId}
-                              )
-                            </option>
-                          ))}
-                        </optgroup>
-                      ));
-                    })()
-                  )}
-                </Select>
-              </div>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                className="h-8 px-2.5 text-xs"
-                disabled={!newColumnFact}
-                onClick={() =>
-                  newColumnFact &&
-                  onChangeDocument(
-                    addDecisionTableColumn(doc, stateId, newColumnFact),
-                  )
-                }
-              >
-                <Plus className="mr-1 h-3.5 w-3.5" />
-                Column
-              </Button>
-            </div>
-
-            <Button
-              type="button"
-              size="sm"
-              className="h-8 px-3 text-xs"
-              onClick={() =>
-                onChangeDocument(addDecisionTableRow(doc, stateId))
-              }
-            >
-              <Plus className="mr-1 h-3.5 w-3.5" />
-              Add Row
-            </Button>
-          </>
+        {advancedMode && (
+          <RuleViewerModeSwitch mode={viewMode} onChange={setViewMode} />
         )}
       </div>
 
+      <RuleChipStrip chips={traceInfo.chips} advancedMode={advancedMode} />
+
       {gapDiagnostics.length > 0 && (
-        <div className="flex flex-col gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5">
-          <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-800 dark:text-amber-300">
-            <Sparkles className="h-3.5 w-3.5" />
-            <span>
-              {gapDiagnostics.length} Uncovered Domain Gap
-              {gapDiagnostics.length === 1 ? "" : "s"} Detected
-            </span>
-          </div>
-          {gapDiagnostics.map((diag, idx) => (
-            <div
-              key={`${diag.code}-${idx}`}
-              className="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-500/30 bg-background/80 p-2 text-xs"
+        <Alert variant="warning" role="note">
+          <AlertTriangle aria-hidden="true" />
+          <Collapsible>
+            <CollapsibleTrigger asChild>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-auto gap-1 px-1 py-1 text-sm [&[data-state=open]>svg]:rotate-180"
+              >
+                <ChevronDown aria-hidden="true" />
+                {gapDiagnostics.length} uncovered{" "}
+                {advancedMode
+                  ? gapDiagnostics.length === 1
+                    ? "domain gap"
+                    : "domain gaps"
+                  : gapDiagnostics.length === 1
+                    ? "case"
+                    : "cases"}
+              </Button>
+            </CollapsibleTrigger>
+            <CollapsibleContent
+              forceMount
+              className="data-[state=closed]:hidden"
             >
-              <div className="flex flex-col gap-0.5">
-                <span>{diag.message}</span>
-                {diag.gapSuggestion && (
-                  <span className="font-mono text-[11px] text-muted-foreground">
-                    {Object.entries(diag.gapSuggestion)
-                      .map(
-                        ([col, pred]) =>
-                          `${col}: ${formatPredicateSummary(pred, catalog)}`,
-                      )
-                      .join(" | ")}
-                  </span>
-                )}
-              </div>
-              {!readOnly && (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  className="h-7 px-2.5 text-xs"
-                  onClick={() =>
-                    onChangeDocument(applyGapSuggestion(doc, diag))
-                  }
+              {gapDiagnostics.map((diag, idx) => (
+                <div
+                  key={`${diag.code}-${idx}`}
+                  className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded border border-border bg-background p-2 text-xs"
                 >
-                  <Sparkles className="mr-1 h-3 w-3" />
-                  Fill Gap Row
-                </Button>
-              )}
-            </div>
-          ))}
-        </div>
+                  <div className="flex flex-col gap-0.5">
+                    <span>{diag.message}</span>
+                    {diag.gapSuggestion && (
+                      <span
+                        className={cn(
+                          "text-[11px] text-muted-foreground",
+                          advancedMode && "font-mono",
+                        )}
+                      >
+                        {Object.entries(diag.gapSuggestion)
+                          .map(
+                            ([col, pred]) =>
+                              `${advancedMode ? col : formatFactLabel(col, catalog)}: ${formatPredicateSummary(pred, catalog)}`,
+                          )
+                          .join(" | ")}
+                      </span>
+                    )}
+                  </div>
+                  {!readOnly && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-7 px-2.5 text-xs"
+                      onClick={() =>
+                        onChangeDocument(applyGapSuggestion(doc, diag))
+                      }
+                    >
+                      <Sparkles className="mr-1 h-3 w-3" />
+                      Fill Gap Row
+                    </Button>
+                  )}
+                </div>
+              ))}
+            </CollapsibleContent>
+          </Collapsible>
+        </Alert>
       )}
 
-      <div className="overflow-x-auto rounded-md border border-border">
-        <table className="w-full border-collapse text-left text-xs">
-          <thead className="bg-muted/40 text-[11px] font-semibold">
-            <tr className="border-b border-border">
-              <th className="p-2">Row</th>
-              {table.hitPolicy === "PRIORITY" && (
-                <th className="p-2">Priority</th>
-              )}
-              {table.inputs.map((colKey, colIdx) => {
-                const def = catalog.facts[colKey];
-                return (
-                  <th key={colKey} className="min-w-[160px] p-2">
-                    <div className="flex items-center justify-between gap-1">
-                      <div className="flex flex-col">
-                        <span>{def?.label ?? colKey}</span>
-                        <span className="font-mono text-[10px] font-normal text-muted-foreground">
-                          {colKey}
-                        </span>
-                      </div>
-                      {!readOnly && (
-                        <div className="flex items-center gap-0.5">
-                          <button
-                            type="button"
-                            disabled={colIdx === 0}
-                            onClick={() =>
-                              onChangeDocument(
-                                reorderDecisionTableColumn(
-                                  doc,
-                                  stateId,
-                                  colIdx,
-                                  colIdx - 1,
-                                ),
-                              )
-                            }
-                            aria-label={`Move column ${colKey} left`}
-                            className="rounded p-0.5 hover:bg-accent disabled:opacity-30"
-                          >
-                            <ArrowLeft className="h-3 w-3" />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={colIdx === table.inputs.length - 1}
-                            onClick={() =>
-                              onChangeDocument(
-                                reorderDecisionTableColumn(
-                                  doc,
-                                  stateId,
-                                  colIdx,
-                                  colIdx + 1,
-                                ),
-                              )
-                            }
-                            aria-label={`Move column ${colKey} right`}
-                            className="rounded p-0.5 hover:bg-accent disabled:opacity-30"
-                          >
-                            <ArrowRight className="h-3 w-3" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onChangeDocument(
-                                removeDecisionTableColumn(doc, stateId, colKey),
-                              )
-                            }
-                            aria-label={`Remove column ${colKey}`}
-                            className="rounded p-0.5 text-destructive hover:bg-destructive/10"
-                          >
-                            <Trash2 className="h-3 w-3" />
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  </th>
+      {effectiveMode === "json" && advancedMode ? (
+        <div className="space-y-3">
+          <JsonRecordInput
+            label="Decision table rows JSON (read-only preview)"
+            value={{ rows: table.rows }}
+            readOnly
+            rows={12}
+            onChange={() => {}}
+          />
+          <JsonRecordInput
+            label="Decision Table defaultOutput"
+            value={table.defaultOutput}
+            readOnly={readOnly}
+            onChange={(defaultOutput) =>
+              onChangeDocument(
+                updateState(doc, stateId, { ...table, defaultOutput }),
+              )
+            }
+          />
+          {(!readOnly || table.defaultOutputExpressions) && (
+            <OutputExpressionsInput
+              label="Computed default output"
+              value={table.defaultOutputExpressions}
+              readOnly={readOnly}
+              onChange={(defaultOutputExpressions) =>
+                onChangeDocument(
+                  updateState(doc, stateId, {
+                    ...table,
+                    defaultOutputExpressions,
+                  }),
+                )
+              }
+            />
+          )}
+        </div>
+      ) : effectiveMode === "plain" ? (
+        <div className="flex flex-col gap-2">
+          {!readOnly && (
+            <div className="flex justify-end">
+              <Button
+                type="button"
+                size="sm"
+                className="h-8 px-3 text-xs"
+                onClick={() =>
+                  onChangeDocument(addDecisionTableRow(doc, stateId))
+                }
+              >
+                <Plus className="mr-1 h-3.5 w-3.5" />
+                Add Rule
+              </Button>
+            </div>
+          )}
+
+          {table.rows.length === 0 ? (
+            <p className="rounded-md border border-border p-4 text-center text-xs text-muted-foreground">
+              No rules yet.
+            </p>
+          ) : (
+            <Accordion type="multiple" className="grid gap-2">
+              {table.rows.map((row, rowIdx) => {
+                const cellsSummary =
+                  Object.values(row.cells)
+                    .map((cell) => describeConditionNode(cell, catalog))
+                    .join(" and ") || "Always";
+                const outcomeInfo = describeRuleOutcome({
+                  doc,
+                  catalog,
+                  staticOutput: row.output,
+                  outputExpressions: row.outputExpressions,
+                  targetStateId: row.target,
+                  evaluationResult,
+                  clock,
+                  advancedMode,
+                });
+                const isMatched = traceInfo.matchedId === row.id;
+                const declaredKeys = collectDeclaredOutputKeys(
+                  doc,
+                  row.output,
+                  row.outputExpressions,
+                  row.target ? doc.logic.states[row.target] : undefined,
                 );
-              })}
-              <th className="min-w-[130px] p-2">Target</th>
-              <th className="min-w-[160px] p-2">Output</th>
-              {coverage && <th className="min-w-[120px] p-2">Coverage</th>}
-              {!readOnly && <th className="p-2">Actions</th>}
-            </tr>
-          </thead>
-
-          <tbody>
-            {table.rows.length === 0 ? (
-              <tr>
-                <td
-                  colSpan={
-                    3 +
-                    table.inputs.length +
-                    (table.hitPolicy === "PRIORITY" ? 1 : 0) +
-                    (coverage ? 1 : 0) +
-                    (readOnly ? 0 : 1)
-                  }
-                  className="p-4 text-center text-xs text-muted-foreground"
-                >
-                  No rows yet. Add a row to define decision matrix rules.
-                </td>
-              </tr>
-            ) : (
-              table.rows.map((row, rowIdx) => {
-                const rowCov = lookupRowCoverage(coverage, stateId, row.id);
-                const activeRowCell =
-                  activeCell?.rowId === row.id ? activeCell.colKey : null;
-                const activePredicate: ConditionPredicate = activeRowCell
-                  ? (row.cells[activeRowCell] ?? {
-                      op: "any",
-                      fact: activeRowCell,
-                    })
-                  : { op: "any" };
 
                 return (
-                  <React.Fragment key={row.id}>
-                    <tr
-                      className={cn(
-                        "border-b border-border align-top",
-                        row.enabled === false && "opacity-50",
-                      )}
-                    >
-                      <td className="p-2">
-                        <div className="flex flex-col gap-1">
-                          <div className="flex items-center gap-1.5">
-                            <Switch
-                              aria-label={`Enable row ${row.id}`}
-                              checked={row.enabled !== false}
-                              disabled={readOnly}
-                              onCheckedChange={(checked) =>
-                                onChangeDocument(
-                                  updateDecisionTableRow(doc, stateId, row.id, {
-                                    enabled: checked,
-                                  }),
-                                )
-                              }
-                            />
-                            <span className="font-mono text-[11px] font-semibold">
+                  <AccordionItem
+                    key={row.id}
+                    value={row.id}
+                    className={cn(
+                      "min-w-0 rounded-md border bg-card",
+                      row.enabled === false && "opacity-50",
+                      isMatched && "border-success/50 bg-success/5",
+                    )}
+                  >
+                    <AccordionTrigger className="grid w-full min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-2 rounded-md px-3 py-2.5 text-xs hover:bg-muted/50 hover:no-underline">
+                      <span className="pt-0.5 font-mono tabular-nums text-muted-foreground">
+                        {rowIdx + 1}
+                      </span>
+                      <div className="min-w-0 space-y-0.5 text-left">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-medium text-foreground">
+                            {row.label ??
+                              (advancedMode ? row.id : `Rule ${rowIdx + 1}`)}
+                          </span>
+                          {advancedMode && row.label && (
+                            <Badge
+                              variant="outline"
+                              className="font-mono text-[10px]"
+                            >
                               {row.id}
-                            </span>
-                          </div>
+                            </Badge>
+                          )}
+                          {row.enabled === false && (
+                            <Badge variant="secondary" className="text-[10px]">
+                              Disabled
+                            </Badge>
+                          )}
+                          {isMatched && (
+                            <Badge variant="success" className="text-[10px]">
+                              Matched ✓
+                            </Badge>
+                          )}
+                        </div>
+                        <p className="text-muted-foreground">
+                          When {cellsSummary}
+                        </p>
+                        <p className="font-medium text-foreground">
+                          {outcomeInfo.summarySentence}
+                        </p>
+                      </div>
+                    </AccordionTrigger>
+                    <AccordionContent className="space-y-3 border-t p-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Switch
+                            aria-label={`Enable rule ${rowIdx + 1}`}
+                            checked={row.enabled !== false}
+                            disabled={readOnly}
+                            onCheckedChange={(checked) =>
+                              onChangeDocument(
+                                updateDecisionTableRow(doc, stateId, row.id, {
+                                  enabled: checked,
+                                }),
+                              )
+                            }
+                          />
                           <Input
-                            aria-label={`Row ${row.id} label`}
+                            aria-label={`Rule ${rowIdx + 1} label`}
                             value={row.label ?? ""}
-                            placeholder="Row label"
+                            placeholder="Rule label"
                             disabled={readOnly}
                             onChange={(e) =>
                               onChangeDocument(
@@ -913,139 +3428,30 @@ function DecisionTableView({
                                 }),
                               )
                             }
-                            className="h-6 w-28 text-[11px]"
+                            className="h-7 w-44 text-xs"
                           />
-                        </div>
-                      </td>
-
-                      {table.hitPolicy === "PRIORITY" && (
-                        <td className="p-2">
-                          <Input
-                            type="number"
-                            aria-label={`Row ${row.id} priority`}
-                            value={row.priority ?? 0}
-                            disabled={readOnly}
-                            onChange={(e) => {
-                              const n = Number(e.target.value);
-                              onChangeDocument(
-                                updateDecisionTableRow(doc, stateId, row.id, {
-                                  priority: Number.isFinite(n) ? n : 0,
-                                }),
-                              );
-                            }}
-                            className="h-7 w-16 text-xs"
-                          />
-                        </td>
-                      )}
-
-                      {table.inputs.map((colKey) => {
-                        const cell: ConditionPredicate = Object.hasOwn(
-                          row.cells,
-                          colKey,
-                        )
-                          ? (row.cells[colKey] ?? { op: "any", fact: colKey })
-                          : { op: "any", fact: colKey };
-                        const isOpen =
-                          activeCell?.rowId === row.id &&
-                          activeCell.colKey === colKey;
-
-                        return (
-                          <td key={colKey} className="p-2">
-                            <button
-                              type="button"
-                              aria-expanded={isOpen}
-                              onClick={() =>
-                                setActiveCell(
-                                  isOpen ? null : { rowId: row.id, colKey },
-                                )
-                              }
-                              className={cn(
-                                "w-full rounded-md border px-2 py-1 text-left text-[11px] transition-colors",
-                                isOpen
-                                  ? "border-primary bg-primary/10 font-medium"
-                                  : "border-border bg-background hover:bg-accent",
-                              )}
-                            >
-                              {formatPredicateSummary(cell, catalog)}
-                            </button>
-                          </td>
-                        );
-                      })}
-
-                      <td className="p-2">
-                        <StateTargetSelect
-                          ariaLabel={`Target for row ${row.id}`}
-                          value={row.target}
-                          stateIds={stateIds}
-                          allowEmpty
-                          readOnly={readOnly}
-                          onChange={(target) =>
-                            onChangeDocument(
-                              updateDecisionTableRow(doc, stateId, row.id, {
-                                target,
-                              }),
-                            )
-                          }
-                        />
-                      </td>
-
-                      <td className="p-2">
-                        <JsonRecordInput
-                          label={`Row ${row.id} output`}
-                          value={row.output}
-                          readOnly={readOnly}
-                          rows={2}
-                          onChange={(output) =>
-                            onChangeDocument(
-                              updateDecisionTableRow(doc, stateId, row.id, {
-                                output,
-                              }),
-                            )
-                          }
-                        />
-                        {(!readOnly || row.outputExpressions) && (
-                          <OutputExpressionsInput
-                            label="Computed output"
-                            value={row.outputExpressions}
+                          <StateTargetSelect
+                            ariaLabel={`Next step for rule ${rowIdx + 1}`}
+                            value={row.target}
+                            stateIds={stateIds}
+                            stateLabels={stateLabels}
+                            advancedMode={advancedMode}
+                            allowEmpty
                             readOnly={readOnly}
-                            onChange={(outputExpressions) =>
+                            onChange={(target) =>
                               onChangeDocument(
                                 updateDecisionTableRow(doc, stateId, row.id, {
-                                  outputExpressions,
+                                  target,
                                 }),
                               )
                             }
                           />
-                        )}
-                      </td>
-
-                      {coverage && (
-                        <td className="p-2">
-                          <div className="flex flex-col gap-1">
-                            <Badge
-                              variant={rowCov.isDead ? "warning" : "success"}
-                              className="w-fit text-[10px]"
-                            >
-                              {rowCov.isDead
-                                ? "0 hits (Dead)"
-                                : `${rowCov.hits} hits`}
-                            </Badge>
-                            {rowCov.nearMisses > 0 && (
-                              <Badge
-                                variant="warning"
-                                className="w-fit text-[10px]"
-                              >
-                                {rowCov.nearMisses} near-miss
-                              </Badge>
-                            )}
-                          </div>
-                        </td>
-                      )}
-
-                      {!readOnly && (
-                        <td className="p-2">
-                          <div className="flex items-center gap-0.5">
-                            <button
+                        </div>
+                        {!readOnly && (
+                          <div className="flex items-center gap-1">
+                            <Button
+                              variant="ghost"
+                              size="sm"
                               type="button"
                               disabled={rowIdx === 0}
                               onClick={() =>
@@ -1058,12 +3464,14 @@ function DecisionTableView({
                                   ),
                                 )
                               }
-                              aria-label={`Move row ${row.id} up`}
-                              className="rounded p-1 hover:bg-accent disabled:opacity-30"
+                              aria-label={`Move rule ${rowIdx + 1} up`}
+                              className="h-7 px-1.5"
                             >
                               <ArrowUp className="h-3.5 w-3.5" />
-                            </button>
-                            <button
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="sm"
                               type="button"
                               disabled={rowIdx === table.rows.length - 1}
                               onClick={() =>
@@ -1076,108 +3484,752 @@ function DecisionTableView({
                                   ),
                                 )
                               }
-                              aria-label={`Move row ${row.id} down`}
-                              className="rounded p-1 hover:bg-accent disabled:opacity-30"
+                              aria-label={`Move rule ${rowIdx + 1} down`}
+                              className="h-7 px-1.5"
                             >
                               <ArrowDown className="h-3.5 w-3.5" />
-                            </button>
-                            <button
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="sm"
                               type="button"
                               onClick={() =>
                                 onChangeDocument(
                                   removeDecisionTableRow(doc, stateId, row.id),
                                 )
                               }
-                              aria-label={`Delete row ${row.id}`}
-                              className="rounded p-1 text-destructive hover:bg-destructive/10"
+                              aria-label={`Delete rule ${rowIdx + 1}`}
+                              className="h-7 px-1.5 text-destructive"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
-                            </button>
+                            </Button>
                           </div>
-                        </td>
-                      )}
-                    </tr>
+                        )}
+                      </div>
 
-                    {activeRowCell && (
-                      <tr className="border-b border-border bg-muted/25">
-                        <td
-                          colSpan={
-                            3 +
-                            table.inputs.length +
-                            (table.hitPolicy === "PRIORITY" ? 1 : 0) +
-                            (coverage ? 1 : 0) +
-                            (readOnly ? 0 : 1)
-                          }
-                          className="p-3"
-                        >
-                          <div className="flex flex-col gap-2 rounded-lg border border-primary/40 bg-card p-3 shadow-sm">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-xs font-semibold">
-                                Cell Editor — {row.id} /{" "}
-                                {catalog.facts[activeRowCell]?.label ??
-                                  activeRowCell}
-                              </span>
-                              <Button
-                                type="button"
-                                size="sm"
-                                variant="outline"
-                                className="h-6 px-2 text-xs"
-                                onClick={() => setActiveCell(null)}
-                              >
-                                Done
-                              </Button>
+                      <div className="space-y-2">
+                        {table.inputs.map((colKey) => {
+                          const cell: ConditionPredicate = Object.hasOwn(
+                            row.cells,
+                            colKey,
+                          )
+                            ? (row.cells[colKey] ?? { op: "any", fact: colKey })
+                            : { op: "any", fact: colKey };
+                          return (
+                            <div
+                              key={colKey}
+                              className="space-y-1 rounded-md border border-border bg-muted/20 p-2"
+                            >
+                              <div className="text-[11px] font-medium text-muted-foreground">
+                                {formatFactLabel(colKey, catalog)}
+                                {advancedMode && (
+                                  <span className="ml-1 font-mono">
+                                    ({colKey})
+                                  </span>
+                                )}
+                              </div>
+                              <PredicateEditor
+                                value={cell}
+                                fixedFact={colKey}
+                                catalog={catalog}
+                                derivedFacts={doc.logic.variables.derived}
+                                advancedMode={advancedMode}
+                                readOnly={readOnly}
+                                onChange={(nextPred) =>
+                                  onChangeDocument(
+                                    updateDecisionTableCell(
+                                      doc,
+                                      stateId,
+                                      row.id,
+                                      colKey,
+                                      nextPred,
+                                    ),
+                                  )
+                                }
+                              />
                             </div>
-                            <PredicateEditor
-                              value={activePredicate}
-                              fixedFact={activeRowCell}
-                              catalog={catalog}
-                              derivedFacts={doc.logic.variables.derived}
-                              readOnly={readOnly}
-                              onChange={(nextPred) =>
+                          );
+                        })}
+                      </div>
+
+                      <SchemaBackedOutputEditor
+                        title="Rule outcome"
+                        doc={doc}
+                        catalog={catalog}
+                        declaredKeys={declaredKeys}
+                        output={row.output}
+                        outputExpressions={row.outputExpressions}
+                        advancedMode={advancedMode}
+                        readOnly={readOnly}
+                        onChangeOutput={(output) =>
+                          onChangeDocument(
+                            updateDecisionTableRow(doc, stateId, row.id, {
+                              output,
+                            }),
+                          )
+                        }
+                        onChangeOutputExpressions={(outputExpressions) =>
+                          onChangeDocument(
+                            updateDecisionTableRow(doc, stateId, row.id, {
+                              outputExpressions,
+                            }),
+                          )
+                        }
+                      />
+                    </AccordionContent>
+                  </AccordionItem>
+                );
+              })}
+            </Accordion>
+          )}
+
+          <div className="space-y-2 rounded-md border border-border bg-muted/20 p-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <Label htmlFor={defaultTargetId} className="text-[11px]">
+                Otherwise use
+              </Label>
+              <StateTargetSelect
+                id={defaultTargetId}
+                ariaLabel="Default next step"
+                value={table.defaultTarget}
+                stateIds={stateIds}
+                stateLabels={stateLabels}
+                advancedMode={advancedMode}
+                allowEmpty
+                readOnly={readOnly}
+                onChange={(target) =>
+                  onChangeDocument(
+                    updateState(doc, stateId, {
+                      ...table,
+                      defaultTarget: target,
+                    }),
+                  )
+                }
+              />
+            </div>
+            <SchemaBackedOutputEditor
+              title="Fallback output"
+              doc={doc}
+              catalog={catalog}
+              declaredKeys={defaultDeclaredKeys}
+              output={table.defaultOutput}
+              outputExpressions={table.defaultOutputExpressions}
+              advancedMode={advancedMode}
+              readOnly={readOnly}
+              onChangeOutput={(defaultOutput) =>
+                onChangeDocument(
+                  updateState(doc, stateId, { ...table, defaultOutput }),
+                )
+              }
+              onChangeOutputExpressions={(defaultOutputExpressions) =>
+                onChangeDocument(
+                  updateState(doc, stateId, {
+                    ...table,
+                    defaultOutputExpressions,
+                  }),
+                )
+              }
+            />
+          </div>
+        </div>
+      ) : (
+        <>
+          <div className="flex flex-wrap items-end gap-3 rounded-md border border-border bg-muted/20 p-2.5">
+            <div className="flex flex-col gap-1">
+              <Label htmlFor={hitPolicyId} className="text-[11px]">
+                Hit Policy
+              </Label>
+              <Select
+                id={hitPolicyId}
+                value={table.hitPolicy}
+                disabled={readOnly}
+                onChange={(e) =>
+                  onChangeDocument(
+                    updateDecisionTableHitPolicy(
+                      doc,
+                      stateId,
+                      e.target.value as HitPolicy,
+                    ),
+                  )
+                }
+                className={SELECT_CLASS}
+              >
+                <option value="FIRST">FIRST</option>
+                <option value="UNIQUE">UNIQUE</option>
+                <option value="COLLECT">COLLECT</option>
+                <option value="PRIORITY">PRIORITY</option>
+              </Select>
+            </div>
+
+            <div className="flex flex-col gap-1">
+              <Label htmlFor={defaultTargetId} className="text-[11px]">
+                Otherwise use
+              </Label>
+              <StateTargetSelect
+                id={defaultTargetId}
+                ariaLabel="Decision table default target"
+                value={table.defaultTarget}
+                stateIds={stateIds}
+                stateLabels={stateLabels}
+                advancedMode={advancedMode}
+                allowEmpty
+                readOnly={readOnly}
+                onChange={(target) =>
+                  onChangeDocument(
+                    updateState(doc, stateId, {
+                      ...table,
+                      defaultTarget: target,
+                    }),
+                  )
+                }
+              />
+            </div>
+
+            {!readOnly && (
+              <>
+                <div className="flex items-end gap-1.5">
+                  <div className="flex flex-col gap-1">
+                    <Label htmlFor={addColId} className="text-[11px]">
+                      Add Column Input
+                    </Label>
+                    <Select
+                      id={addColId}
+                      value={newColumnFact}
+                      searchable
+                      searchPlaceholder="Search inputs..."
+                      onChange={(e) => setNewColumnFact(e.target.value)}
+                      className={cn(SELECT_CLASS, "max-w-[220px]")}
+                    >
+                      {availableColumnFacts.length === 0 ? (
+                        <option value="">All catalog inputs added</option>
+                      ) : (
+                        (() => {
+                          const groups = new Map<string, string[]>();
+                          for (const factId of availableColumnFacts) {
+                            const parts = factId.split(".");
+                            const groupName =
+                              parts.length >= 2
+                                ? `${parts[0]}.${parts[1]}`
+                                : (parts[0] ?? "other");
+                            const arr = groups.get(groupName) ?? [];
+                            arr.push(factId);
+                            groups.set(groupName, arr);
+                          }
+                          return [...groups.entries()].map(
+                            ([groupName, ids]) => (
+                              <optgroup key={groupName} label={groupName}>
+                                {ids.map((factId) => (
+                                  <option key={factId} value={factId}>
+                                    {formatFactLabel(factId, catalog)} ({factId}
+                                    )
+                                  </option>
+                                ))}
+                              </optgroup>
+                            ),
+                          );
+                        })()
+                      )}
+                    </Select>
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-8 px-2.5 text-xs"
+                    disabled={!newColumnFact}
+                    onClick={() =>
+                      newColumnFact &&
+                      onChangeDocument(
+                        addDecisionTableColumn(doc, stateId, newColumnFact),
+                      )
+                    }
+                  >
+                    <Plus className="mr-1 h-3.5 w-3.5" />
+                    Column
+                  </Button>
+                </div>
+
+                <Button
+                  type="button"
+                  size="sm"
+                  className="h-8 px-3 text-xs"
+                  onClick={() =>
+                    onChangeDocument(addDecisionTableRow(doc, stateId))
+                  }
+                >
+                  <Plus className="mr-1 h-3.5 w-3.5" />
+                  Add Row
+                </Button>
+              </>
+            )}
+          </div>
+
+          <div className="rounded-md border">
+            <Table className="w-full border-collapse text-left text-xs">
+              <TableHeader className="bg-muted/40 text-[11px] font-semibold">
+                <TableRow className="border-b border-border">
+                  <TableHead className="p-2">Row</TableHead>
+                  {table.hitPolicy === "PRIORITY" && (
+                    <TableHead className="p-2">Priority</TableHead>
+                  )}
+                  {table.inputs.map((colKey, colIdx) => (
+                    <TableHead key={colKey} className="min-w-[160px] p-2">
+                      <div className="flex items-center justify-between gap-1">
+                        <div className="flex flex-col">
+                          <span>{formatFactLabel(colKey, catalog)}</span>
+                          <span className="font-mono text-[10px] font-normal text-muted-foreground">
+                            {colKey}
+                          </span>
+                        </div>
+                        {!readOnly && (
+                          <div className="flex items-center gap-0.5">
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              type="button"
+                              disabled={colIdx === 0}
+                              onClick={() =>
                                 onChangeDocument(
-                                  updateDecisionTableCell(
+                                  reorderDecisionTableColumn(
                                     doc,
                                     stateId,
-                                    row.id,
-                                    activeRowCell,
-                                    nextPred,
+                                    colIdx,
+                                    colIdx - 1,
                                   ),
                                 )
                               }
-                            />
+                              aria-label={`Move column ${colKey} left`}
+                              className="h-auto rounded p-0.5 hover:bg-accent disabled:opacity-30"
+                            >
+                              <ArrowLeft className="h-3 w-3" />
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              type="button"
+                              disabled={colIdx === table.inputs.length - 1}
+                              onClick={() =>
+                                onChangeDocument(
+                                  reorderDecisionTableColumn(
+                                    doc,
+                                    stateId,
+                                    colIdx,
+                                    colIdx + 1,
+                                  ),
+                                )
+                              }
+                              aria-label={`Move column ${colKey} right`}
+                              className="h-auto rounded p-0.5 hover:bg-accent disabled:opacity-30"
+                            >
+                              <ArrowRight className="h-3 w-3" />
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              type="button"
+                              onClick={() =>
+                                onChangeDocument(
+                                  removeDecisionTableColumn(
+                                    doc,
+                                    stateId,
+                                    colKey,
+                                  ),
+                                )
+                              }
+                              aria-label={`Remove column ${colKey}`}
+                              className="h-auto rounded p-0.5 text-destructive hover:bg-destructive/10"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </Button>
                           </div>
-                        </td>
-                      </tr>
-                    )}
-                  </React.Fragment>
-                );
-              })
-            )}
-          </tbody>
-        </table>
-      </div>
+                        )}
+                      </div>
+                    </TableHead>
+                  ))}
+                  <TableHead className="min-w-[130px] p-2">Target</TableHead>
+                  <TableHead className="min-w-[200px] p-2">Output</TableHead>
+                  {coverage && (
+                    <TableHead className="min-w-[120px] p-2">
+                      Coverage
+                    </TableHead>
+                  )}
+                  {!readOnly && <TableHead className="p-2">Actions</TableHead>}
+                </TableRow>
+              </TableHeader>
 
-      <JsonRecordInput
-        label="Decision Table defaultOutput"
-        value={table.defaultOutput}
-        readOnly={readOnly}
-        onChange={(defaultOutput) =>
-          onChangeDocument(
-            updateState(doc, stateId, { ...table, defaultOutput }),
-          )
-        }
-      />
-      {(!readOnly || table.defaultOutputExpressions) && (
-        <OutputExpressionsInput
-          label="Computed default output"
-          value={table.defaultOutputExpressions}
-          readOnly={readOnly}
-          onChange={(defaultOutputExpressions) =>
-            onChangeDocument(
-              updateState(doc, stateId, { ...table, defaultOutputExpressions }),
-            )
-          }
-        />
+              <TableBody>
+                {table.rows.length === 0 ? (
+                  <TableRow>
+                    <TableCell
+                      colSpan={
+                        3 +
+                        table.inputs.length +
+                        (table.hitPolicy === "PRIORITY" ? 1 : 0) +
+                        (coverage ? 1 : 0) +
+                        (readOnly ? 0 : 1)
+                      }
+                      className="p-4 text-center text-xs text-muted-foreground"
+                    >
+                      No rows yet. Add a row to define decision matrix rules.
+                    </TableCell>
+                  </TableRow>
+                ) : (
+                  table.rows.map((row, rowIdx) => {
+                    const rowCov = lookupRowCoverage(coverage, stateId, row.id);
+                    const activeRowCell =
+                      activeCell?.rowId === row.id ? activeCell.colKey : null;
+                    const activePredicate: ConditionPredicate = activeRowCell
+                      ? (row.cells[activeRowCell] ?? {
+                          op: "any",
+                          fact: activeRowCell,
+                        })
+                      : { op: "any" };
+                    const rowDeclaredKeys = collectDeclaredOutputKeys(
+                      doc,
+                      row.output,
+                      row.outputExpressions,
+                      row.target ? doc.logic.states[row.target] : undefined,
+                    );
+
+                    return (
+                      <React.Fragment key={row.id}>
+                        <TableRow
+                          className={cn(
+                            "border-b border-border align-top",
+                            row.enabled === false && "opacity-50",
+                            traceInfo.matchedId === row.id && "bg-success/10",
+                          )}
+                        >
+                          <TableCell className="p-2">
+                            <div className="flex flex-col gap-1">
+                              <div className="flex items-center gap-1.5">
+                                <Switch
+                                  aria-label={`Enable row ${row.id}`}
+                                  checked={row.enabled !== false}
+                                  disabled={readOnly}
+                                  onCheckedChange={(checked) =>
+                                    onChangeDocument(
+                                      updateDecisionTableRow(
+                                        doc,
+                                        stateId,
+                                        row.id,
+                                        {
+                                          enabled: checked,
+                                        },
+                                      ),
+                                    )
+                                  }
+                                />
+                                <span className="font-mono text-[11px] font-semibold">
+                                  {row.id}
+                                </span>
+                              </div>
+                              <Input
+                                aria-label={`Row ${row.id} label`}
+                                value={row.label ?? ""}
+                                placeholder="Row label"
+                                disabled={readOnly}
+                                onChange={(e) =>
+                                  onChangeDocument(
+                                    updateDecisionTableRow(
+                                      doc,
+                                      stateId,
+                                      row.id,
+                                      {
+                                        label: e.target.value || undefined,
+                                      },
+                                    ),
+                                  )
+                                }
+                                className="h-6 w-28 text-[11px]"
+                              />
+                            </div>
+                          </TableCell>
+
+                          {table.hitPolicy === "PRIORITY" && (
+                            <TableCell className="p-2">
+                              <Input
+                                type="number"
+                                aria-label={`Row ${row.id} priority`}
+                                value={row.priority ?? 0}
+                                disabled={readOnly}
+                                onChange={(e) => {
+                                  const n = Number(e.target.value);
+                                  onChangeDocument(
+                                    updateDecisionTableRow(
+                                      doc,
+                                      stateId,
+                                      row.id,
+                                      {
+                                        priority: Number.isFinite(n) ? n : 0,
+                                      },
+                                    ),
+                                  );
+                                }}
+                                className="h-7 w-16 text-xs"
+                              />
+                            </TableCell>
+                          )}
+
+                          {table.inputs.map((colKey) => {
+                            const cell: ConditionPredicate = Object.hasOwn(
+                              row.cells,
+                              colKey,
+                            )
+                              ? (row.cells[colKey] ?? {
+                                  op: "any",
+                                  fact: colKey,
+                                })
+                              : { op: "any", fact: colKey };
+                            const isOpen =
+                              activeCell?.rowId === row.id &&
+                              activeCell.colKey === colKey;
+
+                            return (
+                              <TableCell key={colKey} className="p-2">
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  type="button"
+                                  aria-expanded={isOpen}
+                                  onClick={() =>
+                                    setActiveCell(
+                                      isOpen ? null : { rowId: row.id, colKey },
+                                    )
+                                  }
+                                  className={cn(
+                                    "h-auto w-full rounded-md border px-2 py-1 text-left text-[11px] transition-colors",
+                                    isOpen
+                                      ? "border-primary bg-primary/10 font-medium"
+                                      : "border-border bg-background hover:bg-accent",
+                                  )}
+                                >
+                                  {formatPredicateSummary(cell, catalog)}
+                                </Button>
+                              </TableCell>
+                            );
+                          })}
+
+                          <TableCell className="p-2">
+                            <StateTargetSelect
+                              ariaLabel={`Target for row ${row.id}`}
+                              value={row.target}
+                              stateIds={stateIds}
+                              stateLabels={stateLabels}
+                              advancedMode={advancedMode}
+                              allowEmpty
+                              readOnly={readOnly}
+                              onChange={(target) =>
+                                onChangeDocument(
+                                  updateDecisionTableRow(doc, stateId, row.id, {
+                                    target,
+                                  }),
+                                )
+                              }
+                            />
+                          </TableCell>
+
+                          <TableCell className="p-2">
+                            <SchemaBackedOutputEditor
+                              title={`Row ${row.id} output`}
+                              doc={doc}
+                              catalog={catalog}
+                              declaredKeys={rowDeclaredKeys}
+                              output={row.output}
+                              outputExpressions={row.outputExpressions}
+                              advancedMode={advancedMode}
+                              readOnly={readOnly}
+                              onChangeOutput={(output) =>
+                                onChangeDocument(
+                                  updateDecisionTableRow(doc, stateId, row.id, {
+                                    output,
+                                  }),
+                                )
+                              }
+                              onChangeOutputExpressions={(outputExpressions) =>
+                                onChangeDocument(
+                                  updateDecisionTableRow(doc, stateId, row.id, {
+                                    outputExpressions,
+                                  }),
+                                )
+                              }
+                            />
+                          </TableCell>
+
+                          {coverage && (
+                            <TableCell className="p-2">
+                              <div className="flex flex-col gap-1">
+                                <Badge
+                                  variant={
+                                    rowCov.isDead ? "warning" : "success"
+                                  }
+                                  className="w-fit text-[10px]"
+                                >
+                                  {rowCov.isDead
+                                    ? "0 hits (Dead)"
+                                    : `${rowCov.hits} hits`}
+                                </Badge>
+                                {rowCov.nearMisses > 0 && (
+                                  <Badge
+                                    variant="warning"
+                                    className="w-fit text-[10px]"
+                                  >
+                                    {rowCov.nearMisses} near-miss
+                                  </Badge>
+                                )}
+                              </div>
+                            </TableCell>
+                          )}
+
+                          {!readOnly && (
+                            <TableCell className="p-2">
+                              <div className="flex items-center gap-0.5">
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  type="button"
+                                  disabled={rowIdx === 0}
+                                  onClick={() =>
+                                    onChangeDocument(
+                                      moveDecisionTableRow(
+                                        doc,
+                                        stateId,
+                                        rowIdx,
+                                        rowIdx - 1,
+                                      ),
+                                    )
+                                  }
+                                  aria-label={`Move row ${row.id} up`}
+                                  className="h-auto rounded p-1 hover:bg-accent disabled:opacity-30"
+                                >
+                                  <ArrowUp className="h-3.5 w-3.5" />
+                                </Button>
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  type="button"
+                                  disabled={rowIdx === table.rows.length - 1}
+                                  onClick={() =>
+                                    onChangeDocument(
+                                      moveDecisionTableRow(
+                                        doc,
+                                        stateId,
+                                        rowIdx,
+                                        rowIdx + 1,
+                                      ),
+                                    )
+                                  }
+                                  aria-label={`Move row ${row.id} down`}
+                                  className="h-auto rounded p-1 hover:bg-accent disabled:opacity-30"
+                                >
+                                  <ArrowDown className="h-3.5 w-3.5" />
+                                </Button>
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  type="button"
+                                  onClick={() =>
+                                    onChangeDocument(
+                                      removeDecisionTableRow(
+                                        doc,
+                                        stateId,
+                                        row.id,
+                                      ),
+                                    )
+                                  }
+                                  aria-label={`Delete row ${row.id}`}
+                                  className="h-auto rounded p-1 text-destructive hover:bg-destructive/10"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </Button>
+                              </div>
+                            </TableCell>
+                          )}
+                        </TableRow>
+
+                        {activeRowCell && (
+                          <TableRow className="border-b border-border bg-muted/25">
+                            <TableCell
+                              colSpan={
+                                3 +
+                                table.inputs.length +
+                                (table.hitPolicy === "PRIORITY" ? 1 : 0) +
+                                (coverage ? 1 : 0) +
+                                (readOnly ? 0 : 1)
+                              }
+                              className="p-3"
+                            >
+                              <div className="flex flex-col gap-2 rounded-lg border border-primary/40 bg-card p-3 shadow-sm">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-xs font-semibold">
+                                    Cell Editor — {row.id} /{" "}
+                                    {formatFactLabel(activeRowCell, catalog)}
+                                  </span>
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="outline"
+                                    className="h-6 px-2 text-xs"
+                                    onClick={() => setActiveCell(null)}
+                                  >
+                                    Done
+                                  </Button>
+                                </div>
+                                <PredicateEditor
+                                  value={activePredicate}
+                                  fixedFact={activeRowCell}
+                                  catalog={catalog}
+                                  derivedFacts={doc.logic.variables.derived}
+                                  advancedMode={advancedMode}
+                                  readOnly={readOnly}
+                                  onChange={(nextPred) =>
+                                    onChangeDocument(
+                                      updateDecisionTableCell(
+                                        doc,
+                                        stateId,
+                                        row.id,
+                                        activeRowCell,
+                                        nextPred,
+                                      ),
+                                    )
+                                  }
+                                />
+                              </div>
+                            </TableCell>
+                          </TableRow>
+                        )}
+                      </React.Fragment>
+                    );
+                  })
+                )}
+              </TableBody>
+            </Table>
+          </div>
+
+          <SchemaBackedOutputEditor
+            title="Decision Table defaultOutput"
+            doc={doc}
+            catalog={catalog}
+            declaredKeys={defaultDeclaredKeys}
+            output={table.defaultOutput}
+            outputExpressions={table.defaultOutputExpressions}
+            advancedMode={advancedMode}
+            readOnly={readOnly}
+            onChangeOutput={(defaultOutput) =>
+              onChangeDocument(
+                updateState(doc, stateId, { ...table, defaultOutput }),
+              )
+            }
+            onChangeOutputExpressions={(defaultOutputExpressions) =>
+              onChangeDocument(
+                updateState(doc, stateId, {
+                  ...table,
+                  defaultOutputExpressions,
+                }),
+              )
+            }
+          />
+        </>
       )}
     </div>
   );
@@ -1230,6 +4282,15 @@ function defaultDerivedExpr(
         kind: "dateAdd",
         fact: fallbackFact,
         days: { kind: "const", value: 0 },
+      };
+    case "nextWeekday":
+      return { kind: "nextWeekday", fact: fallbackFact, weekday: 5 };
+    case "dateBoundary":
+      return {
+        kind: "dateBoundary",
+        fact: fallbackFact,
+        unit: "week",
+        boundary: "start",
       };
     case "dateDiff":
       return {
@@ -1324,6 +4385,546 @@ function DerivedExprJsonInput({
 }
 
 // ============================================================================
+// Branch State 3-Mode View
+// ============================================================================
+
+function BranchStateView({
+  doc,
+  stateId,
+  state,
+  catalog,
+  stateIds,
+  stateLabels,
+  evaluationResult,
+  clock,
+  advancedMode,
+  readOnly,
+  onChangeDocument,
+}: {
+  doc: LogicDocument;
+  stateId: string;
+  state: BranchStateNode;
+  catalog: FactCatalog;
+  stateIds: readonly string[];
+  stateLabels: Readonly<Record<string, string>>;
+  evaluationResult?: EvaluationResult | null;
+  clock?: { nowIso: string; timezone: string };
+  advancedMode: boolean;
+  readOnly: boolean;
+  onChangeDocument: (next: LogicDocument) => void;
+}): React.JSX.Element {
+  const uid = React.useId();
+  const [viewMode, setViewMode] = React.useState<RuleViewMode>("plain");
+  const effectiveMode: RuleViewMode = advancedMode ? viewMode : "plain";
+  const pendingBranchRule = React.useRef<string | undefined>(undefined);
+  const [openBranchRules, setOpenBranchRules] = React.useState<{
+    stateId: string;
+    ruleIds: string[];
+  } | null>(null);
+
+  const openRuleIds =
+    openBranchRules?.stateId === stateId ? openBranchRules.ruleIds : [];
+  const traceInfo = React.useMemo(
+    () => extractTraceChipsForState(evaluationResult?.trace, stateId, state),
+    [evaluationResult?.trace, stateId, state],
+  );
+
+  const defaultTargetNode = doc.logic.states[state.defaultTarget];
+  const defaultDeclaredKeys = collectDeclaredOutputKeys(
+    doc,
+    state.defaultOutput,
+    state.defaultOutputExpressions,
+    defaultTargetNode,
+  );
+
+  return (
+    <div key={stateId} className="flex flex-col gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-xs">
+          <span className="font-semibold">
+            {pluralize(state.rules.length, "rule")}
+          </span>
+          <span className="text-muted-foreground">
+            First matching rule wins
+          </span>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {advancedMode && (
+            <RuleViewerModeSwitch mode={viewMode} onChange={setViewMode} />
+          )}
+          {!readOnly && (
+            <Button
+              type="button"
+              size="sm"
+              className="h-7 px-2.5 text-xs"
+              onClick={() => {
+                const nextDocument = addBranchRule(doc, stateId);
+                const nextState = nextDocument.logic.states[stateId];
+                const ruleId =
+                  nextState?.kind === "branch"
+                    ? nextState.rules.at(-1)?.id
+                    : undefined;
+                if (ruleId) {
+                  pendingBranchRule.current = ruleId;
+                  setOpenBranchRules({
+                    stateId,
+                    ruleIds: [...openRuleIds, ruleId],
+                  });
+                }
+                onChangeDocument(nextDocument);
+              }}
+            >
+              <Plus className="mr-1 h-3.5 w-3.5" />
+              Add Rule
+            </Button>
+          )}
+        </div>
+      </div>
+
+      <RuleChipStrip chips={traceInfo.chips} advancedMode={advancedMode} />
+
+      {effectiveMode === "json" && advancedMode ? (
+        <div className="space-y-3">
+          <JsonRecordInput
+            label="Branch rules JSON (read-only preview)"
+            value={{ rules: state.rules, defaultTarget: state.defaultTarget }}
+            readOnly
+            rows={12}
+            onChange={() => {}}
+          />
+          <JsonRecordInput
+            label="Default Output"
+            value={state.defaultOutput}
+            readOnly={readOnly}
+            onChange={(defaultOutput) =>
+              onChangeDocument(
+                updateState(doc, stateId, { ...state, defaultOutput }),
+              )
+            }
+          />
+          {(!readOnly || state.defaultOutputExpressions) && (
+            <OutputExpressionsInput
+              label="Computed default output"
+              value={state.defaultOutputExpressions}
+              readOnly={readOnly}
+              onChange={(defaultOutputExpressions) =>
+                onChangeDocument(
+                  updateState(doc, stateId, {
+                    ...state,
+                    defaultOutputExpressions,
+                  }),
+                )
+              }
+            />
+          )}
+        </div>
+      ) : effectiveMode === "table" && advancedMode ? (
+        <div className="rounded-md border border-border">
+          <Table className="text-xs">
+            <TableHeader>
+              <TableRow>
+                <TableHead className="w-10 px-2">#</TableHead>
+                <TableHead className="px-2">Rule</TableHead>
+                <TableHead className="px-2">Status</TableHead>
+                <TableHead className="px-2">Condition (When)</TableHead>
+                <TableHead className="px-2">Outcome & Formula</TableHead>
+                <TableHead className="px-2">Target</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {state.rules.map((rule: BranchRule, idx) => {
+                const outcome = describeRuleOutcome({
+                  doc,
+                  catalog,
+                  staticOutput: rule.output,
+                  outputExpressions: rule.outputExpressions,
+                  targetStateId: rule.target,
+                  evaluationResult,
+                  clock,
+                  advancedMode,
+                });
+                const chip = traceInfo.chips.find((c) => c.id === rule.id);
+                return (
+                  <TableRow
+                    key={rule.id}
+                    className={cn(
+                      rule.enabled === false && "opacity-50",
+                      chip?.status === "matched" && "bg-success/10",
+                    )}
+                  >
+                    <TableCell className="p-2 align-top font-mono tabular-nums text-muted-foreground">
+                      {idx + 1}
+                    </TableCell>
+                    <TableCell className="p-2 align-top">
+                      <div className="font-medium">{rule.label ?? rule.id}</div>
+                      {rule.label && (
+                        <div className="font-mono text-[10px] text-muted-foreground">
+                          {rule.id}
+                        </div>
+                      )}
+                    </TableCell>
+                    <TableCell className="p-2 align-top">
+                      <Badge
+                        variant={
+                          chip?.status === "matched"
+                            ? "success"
+                            : rule.enabled === false
+                              ? "secondary"
+                              : "outline"
+                        }
+                        className="text-[10px]"
+                      >
+                        {chip
+                          ? chip.status === "matched"
+                            ? "Matched ✓"
+                            : chip.status === "skipped"
+                              ? "Skipped"
+                              : chip.status === "disabled"
+                                ? "Disabled"
+                                : "Not matched"
+                          : rule.enabled === false
+                            ? "Disabled"
+                            : "Enabled"}
+                      </Badge>
+                    </TableCell>
+                    <TableCell className="p-2 align-top [overflow-wrap:anywhere]">
+                      {describeConditionNode(rule.when, catalog)}
+                    </TableCell>
+                    <TableCell className="p-2 align-top [overflow-wrap:anywhere]">
+                      {outcome.summarySentence}
+                    </TableCell>
+                    <TableCell className="p-2 align-top font-mono text-[11px]">
+                      {rule.target}
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
+              <TableRow>
+                <TableCell className="p-2 align-top text-muted-foreground">
+                  —
+                </TableCell>
+                <TableCell className="p-2 align-top font-medium">
+                  Fallback
+                </TableCell>
+                <TableCell className="p-2 align-top">
+                  <Badge variant="outline" className="text-[10px]">
+                    Default
+                  </Badge>
+                </TableCell>
+                <TableCell className="p-2 align-top text-muted-foreground">
+                  Otherwise
+                </TableCell>
+                <TableCell className="p-2 align-top [overflow-wrap:anywhere]">
+                  {
+                    describeRuleOutcome({
+                      doc,
+                      catalog,
+                      staticOutput: state.defaultOutput,
+                      outputExpressions: state.defaultOutputExpressions,
+                      targetStateId: state.defaultTarget,
+                      evaluationResult,
+                      clock,
+                      advancedMode,
+                    }).summarySentence
+                  }
+                </TableCell>
+                <TableCell className="p-2 align-top font-mono text-[11px]">
+                  {state.defaultTarget}
+                </TableCell>
+              </TableRow>
+            </TableBody>
+          </Table>
+        </div>
+      ) : (
+        <Accordion
+          type="multiple"
+          value={openRuleIds}
+          onValueChange={(ruleIds) => setOpenBranchRules({ stateId, ruleIds })}
+          className="grid gap-2"
+        >
+          {state.rules.map((rule, index) => {
+            const outcomeInfo = describeRuleOutcome({
+              doc,
+              catalog,
+              staticOutput: rule.output,
+              outputExpressions: rule.outputExpressions,
+              targetStateId: rule.target,
+              evaluationResult,
+              clock,
+              advancedMode,
+            });
+            const isMatched = traceInfo.matchedId === rule.id;
+            const ruleTargetNode = doc.logic.states[rule.target];
+            const declaredKeys = collectDeclaredOutputKeys(
+              doc,
+              rule.output,
+              rule.outputExpressions,
+              ruleTargetNode,
+            );
+            const whyItems = outcomeInfo.items.filter((i) => i.whyText);
+
+            return (
+              <AccordionItem
+                key={rule.id}
+                value={rule.id}
+                className={cn(
+                  "min-w-0 rounded-md border bg-card",
+                  rule.enabled === false && "opacity-50",
+                  isMatched && "border-success/50 bg-success/5",
+                )}
+              >
+                <AccordionTrigger
+                  ref={(element) => {
+                    if (element && rule.id === pendingBranchRule.current) {
+                      pendingBranchRule.current = undefined;
+                      element.focus();
+                    }
+                  }}
+                  className="grid w-full min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-2 rounded-md px-3 py-2.5 text-xs hover:bg-muted/50 hover:no-underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:grid-cols-[2rem_minmax(0,1fr)_minmax(10rem,1fr)_auto] [&>svg]:col-start-3 [&>svg]:row-start-1 sm:[&>svg]:col-start-4"
+                >
+                  <span
+                    aria-label={`Priority ${index + 1}`}
+                    className="pt-0.5 font-mono tabular-nums text-muted-foreground"
+                  >
+                    {index + 1}
+                  </span>
+                  <span className="min-w-0 break-words">
+                    <span className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-medium text-foreground">
+                        {rule.label ??
+                          (advancedMode ? rule.id : `Rule ${index + 1}`)}
+                      </span>
+                      {advancedMode && rule.label && (
+                        <Badge
+                          variant="outline"
+                          className="font-mono text-[10px]"
+                        >
+                          {rule.id}
+                        </Badge>
+                      )}
+                      {rule.enabled === false && (
+                        <Badge variant="secondary" className="text-[10px]">
+                          Disabled
+                        </Badge>
+                      )}
+                      {isMatched && (
+                        <Badge variant="success" className="text-[10px]">
+                          Matched ✓
+                        </Badge>
+                      )}
+                    </span>
+                    <span className="mt-0.5 block text-muted-foreground">
+                      When {describeConditionNode(rule.when, catalog)}
+                    </span>
+                  </span>
+                  <span className="col-start-2 row-start-2 min-w-0 break-words text-muted-foreground sm:col-start-3 sm:row-start-1 sm:pt-0.5">
+                    <span className="font-medium text-foreground">
+                      {outcomeInfo.summarySentence}
+                    </span>
+                    {whyItems.length > 0 && (
+                      <span className="mt-0.5 block text-[11px] text-muted-foreground">
+                        {whyItems.every((i) => i.isDateExpr)
+                          ? "Why this date"
+                          : "How this is calculated"}
+                        : {whyItems.map((i) => i.whyText).join("; ")}
+                      </span>
+                    )}
+                  </span>
+                </AccordionTrigger>
+
+                <AccordionContent
+                  forceMount
+                  style={
+                    openRuleIds.includes(rule.id)
+                      ? undefined
+                      : { display: "none" }
+                  }
+                  className="flex flex-col gap-2.5 border-t p-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Switch
+                        aria-label={`Enable rule ${advancedMode ? rule.id : index + 1}`}
+                        checked={rule.enabled !== false}
+                        disabled={readOnly}
+                        onCheckedChange={(checked) =>
+                          onChangeDocument(
+                            updateBranchRule(doc, stateId, rule.id, {
+                              enabled: checked,
+                            }),
+                          )
+                        }
+                      />
+                      {advancedMode && (
+                        <Badge
+                          variant="outline"
+                          className="font-mono text-[11px]"
+                        >
+                          {rule.id}
+                        </Badge>
+                      )}
+                      <Input
+                        aria-label={`Rule ${advancedMode ? rule.id : index + 1} label`}
+                        value={rule.label ?? ""}
+                        placeholder="Rule label"
+                        disabled={readOnly}
+                        onChange={(e) =>
+                          onChangeDocument(
+                            updateBranchRule(doc, stateId, rule.id, {
+                              label: e.target.value || undefined,
+                            }),
+                          )
+                        }
+                        className="h-7 w-44 text-xs"
+                      />
+                      <span className="text-xs text-muted-foreground">
+                        -&gt;
+                      </span>
+                      <StateTargetSelect
+                        ariaLabel={`Target for rule ${advancedMode ? rule.id : index + 1}`}
+                        value={rule.target}
+                        stateIds={stateIds}
+                        stateLabels={stateLabels}
+                        advancedMode={advancedMode}
+                        readOnly={readOnly}
+                        onChange={(target) => {
+                          if (!target) return;
+                          onChangeDocument(
+                            updateBranchRule(doc, stateId, rule.id, { target }),
+                          );
+                        }}
+                      />
+                    </div>
+                    {!readOnly && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        className="h-7 px-1.5 text-destructive"
+                        aria-label={`Delete rule ${advancedMode ? rule.id : index + 1}`}
+                        onClick={() =>
+                          onChangeDocument(
+                            removeBranchRule(doc, stateId, rule.id),
+                          )
+                        }
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </Button>
+                    )}
+                  </div>
+
+                  <ConditionBuilder
+                    value={rule.when}
+                    catalog={catalog}
+                    derivedFacts={doc.logic.variables.derived}
+                    advancedMode={advancedMode}
+                    readOnly={readOnly}
+                    onChange={(when) =>
+                      onChangeDocument(
+                        updateBranchRule(doc, stateId, rule.id, { when }),
+                      )
+                    }
+                  />
+
+                  <SchemaBackedOutputEditor
+                    title="Rule outcome"
+                    doc={doc}
+                    catalog={catalog}
+                    declaredKeys={declaredKeys}
+                    output={rule.output}
+                    outputExpressions={rule.outputExpressions}
+                    advancedMode={advancedMode}
+                    readOnly={readOnly}
+                    onChangeOutput={(output) =>
+                      onChangeDocument(
+                        updateBranchRule(doc, stateId, rule.id, { output }),
+                      )
+                    }
+                    onChangeOutputExpressions={(outputExpressions) =>
+                      onChangeDocument(
+                        updateBranchRule(doc, stateId, rule.id, {
+                          outputExpressions,
+                        }),
+                      )
+                    }
+                  />
+                </AccordionContent>
+              </AccordionItem>
+            );
+          })}
+        </Accordion>
+      )}
+
+      <div className="flex flex-col gap-2 rounded-md border border-border bg-muted/20 p-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <Label htmlFor={`${uid}-branch-default`} className="text-[11px]">
+            Otherwise use
+          </Label>
+          <StateTargetSelect
+            id={`${uid}-branch-default`}
+            value={state.defaultTarget}
+            stateIds={stateIds}
+            stateLabels={stateLabels}
+            advancedMode={advancedMode}
+            readOnly={readOnly}
+            onChange={(defaultTarget) => {
+              if (!defaultTarget) return;
+              onChangeDocument(
+                updateState(doc, stateId, { ...state, defaultTarget }),
+              );
+            }}
+          />
+        </div>
+        {(!readOnly ||
+          state.defaultOutput ||
+          state.defaultOutputExpressions) && (
+          <Collapsible>
+            <CollapsibleTrigger asChild>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-auto gap-1 px-1 py-1 text-xs [&[data-state=open]>svg]:rotate-180"
+              >
+                <ChevronDown aria-hidden="true" />
+                Fallback output
+              </Button>
+            </CollapsibleTrigger>
+            <CollapsibleContent
+              forceMount
+              className="mt-2 data-[state=closed]:hidden"
+            >
+              <SchemaBackedOutputEditor
+                title="Fallback output"
+                doc={doc}
+                catalog={catalog}
+                declaredKeys={defaultDeclaredKeys}
+                output={state.defaultOutput}
+                outputExpressions={state.defaultOutputExpressions}
+                advancedMode={advancedMode}
+                readOnly={readOnly}
+                onChangeOutput={(defaultOutput) =>
+                  onChangeDocument(
+                    updateState(doc, stateId, { ...state, defaultOutput }),
+                  )
+                }
+                onChangeOutputExpressions={(defaultOutputExpressions) =>
+                  onChangeDocument(
+                    updateState(doc, stateId, {
+                      ...state,
+                      defaultOutputExpressions,
+                    }),
+                  )
+                }
+              />
+            </CollapsibleContent>
+          </Collapsible>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ============================================================================
 // Main RuleMatrixEditor Component
 // ============================================================================
 
@@ -1335,6 +4936,10 @@ export interface RuleMatrixEditorProps {
   diagnostics?: readonly StaticDiagnostic[];
   coverage?: CoverageReport | null;
   availableSubflows?: LogicStudioProps["availableSubflows"];
+  subflows?: LogicStudioProps["subflows"];
+  evaluationResult?: EvaluationResult | null;
+  clock?: { nowIso: string; timezone: string };
+  advancedMode?: boolean;
   onOpenSubflow?: LogicStudioProps["onOpenSubflow"];
   onSelectState?: (stateId: string) => void;
   readOnly?: boolean;
@@ -1342,9 +4947,9 @@ export interface RuleMatrixEditorProps {
 }
 
 /**
- * Inspector & editor for the currently selected state node:
- * supports N-dimensional `decisionTable`, `branch`, `compute`, `step`,
- * `subflow`, and `terminal` nodes.
+ * Inspector & editor for flow rules and states:
+ * supports composite master step overview, Plain English / Compact Table / Raw JSON
+ * modes, schema-backed output forms, `SubflowInputMap`, and child version diffing.
  */
 export function RuleMatrixEditor({
   doc,
@@ -1354,13 +4959,61 @@ export function RuleMatrixEditor({
   diagnostics = [],
   coverage = null,
   availableSubflows = [],
+  subflows,
+  evaluationResult = null,
+  clock,
+  advancedMode = false,
   onOpenSubflow,
   onSelectState,
   readOnly = false,
   className,
 }: RuleMatrixEditorProps): React.JSX.Element {
   const uid = React.useId();
+  const [deleteOpen, setDeleteOpen] = React.useState(false);
+  const cancelDeleteRef = React.useRef<HTMLButtonElement>(null);
+  const currentScopeKey = `${doc.id}::${stateId ?? ""}`;
+  const [allStepsScopeKey, setAllStepsScopeKey] = React.useState<string | null>(
+    null,
+  );
+  const forceAllSteps = allStepsScopeKey === currentScopeKey;
+
+  const contractSummary = React.useMemo(
+    () => summarizeFlowContract(doc, catalog, subflows),
+    [doc, catalog, subflows],
+  );
+
   const stateIds = Object.keys(doc.logic.states);
+  const stateLabels = React.useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const [sid, s] of Object.entries(doc.logic.states)) {
+      map[sid] = s.label?.trim() || humanizeIdentifier(sid);
+    }
+    return map;
+  }, [doc.logic.states]);
+
+  // Show composite master rules list when composite and stateId === null (or user toggled "View all steps")
+  const showCompositeOverview =
+    contractSummary.isComposite && (stateId === null || forceAllSteps);
+
+  if (showCompositeOverview) {
+    return (
+      <CompositeMasterRulesView
+        doc={doc}
+        catalog={catalog}
+        subflows={subflows}
+        evaluationResult={evaluationResult}
+        clock={clock}
+        advancedMode={advancedMode}
+        onOpenSubflow={onOpenSubflow}
+        onSelectStep={(sid) => {
+          setAllStepsScopeKey(null);
+          onSelectState?.(sid);
+        }}
+        className={className}
+      />
+    );
+  }
+
   const resolvedStateId =
     stateId && Object.hasOwn(doc.logic.states, stateId)
       ? stateId
@@ -1371,7 +5024,7 @@ export function RuleMatrixEditor({
     return (
       <Card className={className}>
         <CardContent className="p-4 text-xs text-muted-foreground">
-          Select a state node to inspect and edit its rules.
+          Select a calculation step to inspect its rules.
         </CardContent>
       </Card>
     );
@@ -1379,6 +5032,7 @@ export function RuleMatrixEditor({
 
   const catalogFactIds = Object.keys(catalog.facts).sort();
   const firstFact = catalogFactIds[0] ?? "req.value";
+  const computeMap = collectComputeExpressionMap(doc);
 
   const renderStateSpecificBody = () => {
     switch (state.kind) {
@@ -1390,8 +5044,12 @@ export function RuleMatrixEditor({
             table={state}
             catalog={catalog}
             stateIds={stateIds}
+            stateLabels={stateLabels}
             diagnostics={diagnostics}
             coverage={coverage}
+            evaluationResult={evaluationResult}
+            clock={clock}
+            advancedMode={advancedMode}
             readOnly={readOnly}
             onChangeDocument={onChangeDocument}
           />
@@ -1399,191 +5057,19 @@ export function RuleMatrixEditor({
 
       case "branch":
         return (
-          <div className="flex flex-col gap-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs font-semibold">
-                Branch Rules ({state.rules.length})
-              </span>
-              {!readOnly && (
-                <Button
-                  type="button"
-                  size="sm"
-                  className="h-7 px-2.5 text-xs"
-                  onClick={() =>
-                    onChangeDocument(addBranchRule(doc, resolvedStateId))
-                  }
-                >
-                  <Plus className="mr-1 h-3.5 w-3.5" />
-                  Add Rule
-                </Button>
-              )}
-            </div>
-
-            {state.rules.map((rule) => (
-              <div
-                key={rule.id}
-                className="flex flex-col gap-2 rounded-lg border border-border bg-muted/15 p-3"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Switch
-                      aria-label={`Enable rule ${rule.id}`}
-                      checked={rule.enabled !== false}
-                      disabled={readOnly}
-                      onCheckedChange={(checked) =>
-                        onChangeDocument(
-                          updateBranchRule(doc, resolvedStateId, rule.id, {
-                            enabled: checked,
-                          }),
-                        )
-                      }
-                    />
-                    <Badge variant="outline" className="font-mono text-[11px]">
-                      {rule.id}
-                    </Badge>
-                    <Input
-                      aria-label={`Rule ${rule.id} label`}
-                      value={rule.label ?? ""}
-                      placeholder="Rule label"
-                      disabled={readOnly}
-                      onChange={(e) =>
-                        onChangeDocument(
-                          updateBranchRule(doc, resolvedStateId, rule.id, {
-                            label: e.target.value || undefined,
-                          }),
-                        )
-                      }
-                      className="h-7 w-44 text-xs"
-                    />
-                    <span className="text-xs text-muted-foreground">-&gt;</span>
-                    <StateTargetSelect
-                      ariaLabel={`Target for rule ${rule.id}`}
-                      value={rule.target}
-                      stateIds={stateIds}
-                      readOnly={readOnly}
-                      onChange={(target) => {
-                        if (!target) return;
-                        onChangeDocument(
-                          updateBranchRule(doc, resolvedStateId, rule.id, {
-                            target,
-                          }),
-                        );
-                      }}
-                    />
-                  </div>
-                  {!readOnly && (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      className="h-7 px-1.5 text-destructive"
-                      aria-label={`Delete rule ${rule.id}`}
-                      onClick={() =>
-                        onChangeDocument(
-                          removeBranchRule(doc, resolvedStateId, rule.id),
-                        )
-                      }
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </Button>
-                  )}
-                </div>
-
-                <ConditionBuilder
-                  value={rule.when}
-                  catalog={catalog}
-                  derivedFacts={doc.logic.variables.derived}
-                  readOnly={readOnly}
-                  onChange={(when) =>
-                    onChangeDocument(
-                      updateBranchRule(doc, resolvedStateId, rule.id, { when }),
-                    )
-                  }
-                />
-
-                <JsonRecordInput
-                  label={`Rule ${rule.id} output`}
-                  value={rule.output}
-                  readOnly={readOnly}
-                  onChange={(output) =>
-                    onChangeDocument(
-                      updateBranchRule(doc, resolvedStateId, rule.id, {
-                        output,
-                      }),
-                    )
-                  }
-                />
-                {(!readOnly || rule.outputExpressions) && (
-                  <OutputExpressionsInput
-                    label="Computed output"
-                    value={rule.outputExpressions}
-                    readOnly={readOnly}
-                    onChange={(outputExpressions) =>
-                      onChangeDocument(
-                        updateBranchRule(doc, resolvedStateId, rule.id, {
-                          outputExpressions,
-                        }),
-                      )
-                    }
-                  />
-                )}
-              </div>
-            ))}
-
-            <div className="grid gap-3 rounded-md border border-border bg-muted/20 p-2.5 md:grid-cols-2">
-              <div className="flex flex-col gap-1">
-                <Label
-                  htmlFor={`${uid}-branch-default`}
-                  className="text-[11px]"
-                >
-                  Default Target
-                </Label>
-                <StateTargetSelect
-                  id={`${uid}-branch-default`}
-                  value={state.defaultTarget}
-                  stateIds={stateIds}
-                  readOnly={readOnly}
-                  onChange={(defaultTarget) => {
-                    if (!defaultTarget) return;
-                    onChangeDocument(
-                      updateState(doc, resolvedStateId, {
-                        ...state,
-                        defaultTarget,
-                      }),
-                    );
-                  }}
-                />
-              </div>
-              <JsonRecordInput
-                label="Default Output"
-                value={state.defaultOutput}
-                readOnly={readOnly}
-                onChange={(defaultOutput) =>
-                  onChangeDocument(
-                    updateState(doc, resolvedStateId, {
-                      ...state,
-                      defaultOutput,
-                    }),
-                  )
-                }
-              />
-              {(!readOnly || state.defaultOutputExpressions) && (
-                <OutputExpressionsInput
-                  label="Computed default output"
-                  value={state.defaultOutputExpressions}
-                  readOnly={readOnly}
-                  onChange={(defaultOutputExpressions) =>
-                    onChangeDocument(
-                      updateState(doc, resolvedStateId, {
-                        ...state,
-                        defaultOutputExpressions,
-                      }),
-                    )
-                  }
-                />
-              )}
-            </div>
-          </div>
+          <BranchStateView
+            doc={doc}
+            stateId={resolvedStateId}
+            state={state}
+            catalog={catalog}
+            stateIds={stateIds}
+            stateLabels={stateLabels}
+            evaluationResult={evaluationResult}
+            clock={clock}
+            advancedMode={advancedMode}
+            readOnly={readOnly}
+            onChangeDocument={onChangeDocument}
+          />
         );
 
       case "compute":
@@ -1591,9 +5077,11 @@ export function RuleMatrixEditor({
           <div className="flex flex-col gap-3">
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-semibold">
-                Derived Assignments ({state.assignments.length})
+                {advancedMode
+                  ? `Derived Assignments (${state.assignments.length})`
+                  : `Helper calculations (${state.assignments.length})`}
               </span>
-              {!readOnly && (
+              {!readOnly && advancedMode && (
                 <Button
                   type="button"
                   size="sm"
@@ -1624,72 +5112,79 @@ export function RuleMatrixEditor({
               )}
             </div>
 
-            {state.assignments.map((assign) => (
-              <div
-                key={assign.id}
-                className="flex flex-col gap-2 rounded-md border border-border p-2.5"
-              >
-                <div className="flex flex-wrap items-center gap-2">
-                  <Badge variant="outline" className="font-mono text-[11px]">
-                    {assign.id}
-                  </Badge>
-                  <Input
-                    aria-label={`Assignment ${assign.id} key`}
-                    value={assign.key}
-                    disabled={readOnly}
-                    onChange={(e) =>
-                      onChangeDocument(
-                        updateState(doc, resolvedStateId, {
-                          ...state,
-                          assignments: state.assignments.map((a) =>
-                            a.id === assign.id
-                              ? { ...a, key: e.target.value }
-                              : a,
-                          ),
-                        }),
-                      )
-                    }
-                    className="h-7 w-48 font-mono text-xs"
-                  />
-                  <Select
-                    aria-label={`Assignment ${assign.id} expression kind`}
-                    value={assign.expr.kind}
-                    disabled={readOnly}
-                    onChange={(e) =>
-                      onChangeDocument(
-                        updateState(doc, resolvedStateId, {
-                          ...state,
-                          assignments: state.assignments.map((a) =>
-                            a.id === assign.id
-                              ? {
-                                  ...a,
-                                  expr: defaultDerivedExpr(
-                                    e.target.value as DerivedExpr["kind"],
-                                    firstFact,
-                                  ),
-                                }
-                              : a,
-                          ),
-                        }),
-                      )
-                    }
-                    className={SELECT_CLASS}
-                  >
-                    <option value="fact">fact</option>
-                    <option value="const">const</option>
-                    <option value="sum">sum</option>
-                    <option value="weightedSum">weightedSum</option>
-                    <option value="clamp">clamp</option>
-                    <option value="coalesce">coalesce</option>
-                    <option value="mapValue">mapValue</option>
-                    <option value="dateDiff">dateDiff</option>
-                    <option value="dateAdd">dateAdd</option>
-                  </Select>
+            {state.assignments.map((assign, assignIdx) => {
+              const plainLabel = formatFactLabel(assign.key, catalog);
+              const plainFormula = describeDerivedExprPlain(
+                assign.expr,
+                catalog,
+                computeMap,
+              );
+              const liveVal =
+                evaluationResult?.derivedValues?.[assign.key] ??
+                evaluationResult?.derivedValues?.[
+                  assign.key.replace(/^derived\./, "")
+                ];
 
-                  {assign.expr.kind === "fact" && (
+              if (!advancedMode) {
+                return (
+                  <div
+                    key={assign.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-card p-2.5 text-xs"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="font-medium text-foreground">
+                        {assignIdx + 1}. {plainLabel}
+                      </div>
+                      <div className="text-muted-foreground">
+                        Formula: {plainFormula}
+                      </div>
+                    </div>
+                    {liveVal !== undefined && (
+                      <Badge variant="outline" className="text-[11px]">
+                        {formatFactDisplayValue(
+                          liveVal,
+                          assign.key,
+                          catalog,
+                          clock?.timezone ??
+                            doc.timezone ??
+                            catalog.defaultTimezone,
+                        )}
+                      </Badge>
+                    )}
+                  </div>
+                );
+              }
+
+              return (
+                <div
+                  key={assign.id}
+                  className="flex flex-col gap-2 rounded-md border border-border p-2.5"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Badge variant="outline" className="font-mono text-[11px]">
+                      {assign.id}
+                    </Badge>
                     <Input
-                      aria-label={`Assignment ${assign.id} fact`}
-                      value={assign.expr.fact}
+                      aria-label={`Assignment ${assign.id} key`}
+                      value={assign.key}
+                      disabled={readOnly}
+                      onChange={(e) =>
+                        onChangeDocument(
+                          updateState(doc, resolvedStateId, {
+                            ...state,
+                            assignments: state.assignments.map((a) =>
+                              a.id === assign.id
+                                ? { ...a, key: e.target.value }
+                                : a,
+                            ),
+                          }),
+                        )
+                      }
+                      className="h-7 w-48 font-mono text-xs"
+                    />
+                    <Select
+                      aria-label={`Assignment ${assign.id} expression kind`}
+                      value={assign.expr.kind}
                       disabled={readOnly}
                       onChange={(e) =>
                         onChangeDocument(
@@ -1699,55 +5194,143 @@ export function RuleMatrixEditor({
                               a.id === assign.id
                                 ? {
                                     ...a,
-                                    expr: {
-                                      kind: "fact",
-                                      fact: e.target.value,
-                                    },
+                                    expr: defaultDerivedExpr(
+                                      e.target.value as DerivedExpr["kind"],
+                                      firstFact,
+                                    ),
                                   }
                                 : a,
                             ),
                           }),
                         )
                       }
-                      className="h-7 w-48 font-mono text-xs"
-                    />
-                  )}
+                      className={SELECT_CLASS}
+                    >
+                      <option value="fact">fact</option>
+                      <option value="const">const</option>
+                      <option value="sum">sum</option>
+                      <option value="weightedSum">weightedSum</option>
+                      <option value="clamp">clamp</option>
+                      <option value="coalesce">coalesce</option>
+                      <option value="mapValue">mapValue</option>
+                      <option value="dateDiff">dateDiff</option>
+                      <option value="dateAdd">dateAdd</option>
+                      <option value="nextWeekday">nextWeekday</option>
+                      <option value="dateBoundary">dateBoundary</option>
+                    </Select>
 
-                  {assign.expr.kind === "dateDiff" && (
-                    <>
+                    {assign.expr.kind === "fact" && (
                       <Input
-                        aria-label={`Assignment ${assign.id} date fact`}
+                        aria-label={`Assignment ${assign.id} fact`}
                         value={assign.expr.fact}
                         disabled={readOnly}
-                        onChange={(e) => {
-                          if (assign.expr.kind !== "dateDiff") return;
-                          const nextExpr: DerivedExpr = {
-                            ...assign.expr,
-                            fact: e.target.value,
-                          };
+                        onChange={(e) =>
                           onChangeDocument(
                             updateState(doc, resolvedStateId, {
                               ...state,
                               assignments: state.assignments.map((a) =>
                                 a.id === assign.id
-                                  ? { ...a, expr: nextExpr }
+                                  ? {
+                                      ...a,
+                                      expr: {
+                                        kind: "fact",
+                                        fact: e.target.value,
+                                      },
+                                    }
                                   : a,
                               ),
                             }),
-                          );
-                        }}
-                        className="h-7 w-44 font-mono text-xs"
+                          )
+                        }
+                        className="h-7 w-48 font-mono text-xs"
                       />
-                      <Select
-                        aria-label={`Assignment ${assign.id} date unit`}
-                        value={assign.expr.unit}
-                        disabled={readOnly}
-                        onChange={(e) => {
-                          if (assign.expr.kind !== "dateDiff") return;
-                          const nextExpr: DerivedExpr = {
-                            ...assign.expr,
-                            unit: e.target.value as DateOffsetUnit,
-                          };
+                    )}
+
+                    {assign.expr.kind === "dateDiff" && (
+                      <>
+                        <Input
+                          aria-label={`Assignment ${assign.id} date fact`}
+                          value={assign.expr.fact}
+                          disabled={readOnly}
+                          onChange={(e) => {
+                            if (assign.expr.kind !== "dateDiff") return;
+                            const nextExpr: DerivedExpr = {
+                              ...assign.expr,
+                              fact: e.target.value,
+                            };
+                            onChangeDocument(
+                              updateState(doc, resolvedStateId, {
+                                ...state,
+                                assignments: state.assignments.map((a) =>
+                                  a.id === assign.id
+                                    ? { ...a, expr: nextExpr }
+                                    : a,
+                                ),
+                              }),
+                            );
+                          }}
+                          className="h-7 w-44 font-mono text-xs"
+                        />
+                        <Select
+                          aria-label={`Assignment ${assign.id} date unit`}
+                          value={assign.expr.unit}
+                          disabled={readOnly}
+                          onChange={(e) => {
+                            if (assign.expr.kind !== "dateDiff") return;
+                            const nextExpr: DerivedExpr = {
+                              ...assign.expr,
+                              unit: e.target.value as DateOffsetUnit,
+                            };
+                            onChangeDocument(
+                              updateState(doc, resolvedStateId, {
+                                ...state,
+                                assignments: state.assignments.map((a) =>
+                                  a.id === assign.id
+                                    ? { ...a, expr: nextExpr }
+                                    : a,
+                                ),
+                              }),
+                            );
+                          }}
+                          className={SELECT_CLASS}
+                        >
+                          <option value="calendarDays">calendarDays</option>
+                          <option value="days">days</option>
+                          <option value="hours">hours</option>
+                        </Select>
+                      </>
+                    )}
+
+                    {!readOnly && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        className="ml-auto h-7 px-1.5 text-destructive"
+                        aria-label={`Remove assignment ${assign.id}`}
+                        onClick={() =>
+                          onChangeDocument(
+                            updateState(doc, resolvedStateId, {
+                              ...state,
+                              assignments: state.assignments.filter(
+                                (a) => a.id !== assign.id,
+                              ),
+                            }),
+                          )
+                        }
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </Button>
+                    )}
+                  </div>
+
+                  {assign.expr.kind !== "fact" &&
+                    assign.expr.kind !== "dateDiff" && (
+                      <DerivedExprJsonInput
+                        ariaLabel={`Assignment ${assign.id} JSON`}
+                        value={assign.expr}
+                        readOnly={readOnly}
+                        onChange={(nextExpr) =>
                           onChangeDocument(
                             updateState(doc, resolvedStateId, {
                               ...state,
@@ -1757,69 +5340,24 @@ export function RuleMatrixEditor({
                                   : a,
                               ),
                             }),
-                          );
-                        }}
-                        className={SELECT_CLASS}
-                      >
-                        <option value="calendarDays">calendarDays</option>
-                        <option value="days">days</option>
-                        <option value="hours">hours</option>
-                      </Select>
-                    </>
-                  )}
-
-                  {!readOnly && (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      className="ml-auto h-7 px-1.5 text-destructive"
-                      aria-label={`Remove assignment ${assign.id}`}
-                      onClick={() =>
-                        onChangeDocument(
-                          updateState(doc, resolvedStateId, {
-                            ...state,
-                            assignments: state.assignments.filter(
-                              (a) => a.id !== assign.id,
-                            ),
-                          }),
-                        )
-                      }
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </Button>
-                  )}
+                          )
+                        }
+                      />
+                    )}
                 </div>
-
-                {assign.expr.kind !== "fact" &&
-                  assign.expr.kind !== "dateDiff" && (
-                    <DerivedExprJsonInput
-                      ariaLabel={`Assignment ${assign.id} JSON`}
-                      value={assign.expr}
-                      readOnly={readOnly}
-                      onChange={(nextExpr) =>
-                        onChangeDocument(
-                          updateState(doc, resolvedStateId, {
-                            ...state,
-                            assignments: state.assignments.map((a) =>
-                              a.id === assign.id ? { ...a, expr: nextExpr } : a,
-                            ),
-                          }),
-                        )
-                      }
-                    />
-                  )}
-              </div>
-            ))}
+              );
+            })}
 
             <div className="flex items-center gap-2">
               <Label htmlFor={`${uid}-compute-next`} className="text-[11px]">
-                Next State
+                {advancedMode ? "Next State" : "Next step"}
               </Label>
               <StateTargetSelect
                 id={`${uid}-compute-next`}
                 value={state.next}
                 stateIds={stateIds}
+                stateLabels={stateLabels}
+                advancedMode={advancedMode}
                 readOnly={readOnly}
                 onChange={(next) => {
                   if (!next) return;
@@ -1832,146 +5370,204 @@ export function RuleMatrixEditor({
           </div>
         );
 
-      case "step":
+      case "step": {
+        const defaultDeclaredKeys = collectDeclaredOutputKeys(
+          doc,
+          state.defaultOutput,
+          state.defaultOutputExpressions,
+        );
         return (
           <div className="flex flex-col gap-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Label htmlFor={`${uid}-step-screen`} className="text-[11px]">
-                  Screen ID
-                </Label>
-                <Input
-                  id={`${uid}-step-screen`}
-                  value={state.screen ?? ""}
-                  disabled={readOnly}
-                  placeholder="screen_name"
-                  onChange={(e) =>
-                    onChangeDocument(
-                      updateState(doc, resolvedStateId, {
-                        ...state,
-                        screen: e.target.value || undefined,
-                      }),
-                    )
-                  }
-                  className="h-8 w-56 text-xs"
-                />
-              </div>
-              {!readOnly && (
-                <Button
-                  type="button"
-                  size="sm"
-                  className="h-7 px-2.5 text-xs"
-                  onClick={() =>
-                    onChangeDocument(addStepTransition(doc, resolvedStateId))
-                  }
-                >
-                  <Plus className="mr-1 h-3.5 w-3.5" />
-                  Add Transition
-                </Button>
-              )}
-            </div>
-
-            {state.transitions.map((tr) => (
-              <div
-                key={tr.id}
-                className="flex flex-col gap-2 rounded-lg border border-border bg-muted/15 p-3"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Badge variant="outline" className="font-mono text-[11px]">
-                      {tr.id}
-                    </Badge>
-                    <Input
-                      aria-label={`Transition ${tr.id} event`}
-                      value={tr.event}
-                      disabled={readOnly}
-                      placeholder="EVENT_NAME"
-                      onChange={(e) =>
-                        onChangeDocument(
-                          updateStepTransition(doc, resolvedStateId, tr.id, {
-                            event: e.target.value,
-                          }),
-                        )
-                      }
-                      className="h-7 w-36 font-mono text-xs"
-                    />
-                    <span className="text-xs text-muted-foreground">-&gt;</span>
-                    <StateTargetSelect
-                      ariaLabel={`Transition ${tr.id} target`}
-                      value={tr.target}
-                      stateIds={stateIds}
-                      readOnly={readOnly}
-                      onChange={(target) => {
-                        if (!target) return;
-                        onChangeDocument(
-                          updateStepTransition(doc, resolvedStateId, tr.id, {
-                            target,
-                          }),
-                        );
-                      }}
-                    />
-                    <div className="flex items-center gap-1">
-                      <Switch
-                        aria-label={`Guard condition for ${tr.id}`}
-                        checked={Boolean(tr.when)}
-                        disabled={readOnly}
-                        onCheckedChange={(checked) =>
-                          onChangeDocument(
-                            updateStepTransition(doc, resolvedStateId, tr.id, {
-                              when: checked
-                                ? {
-                                    op: "isSet",
-                                    fact: firstFact,
-                                  }
-                                : undefined,
-                            }),
-                          )
-                        }
-                      />
-                      <span className="text-[11px] text-muted-foreground">
-                        Guard
-                      </span>
-                    </div>
-                  </div>
-                  {!readOnly && (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      className="h-7 px-1.5 text-destructive"
-                      aria-label={`Delete transition ${tr.id}`}
-                      onClick={() =>
-                        onChangeDocument(
-                          removeStepTransition(doc, resolvedStateId, tr.id),
-                        )
-                      }
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </Button>
-                  )}
-                </div>
-
-                {tr.when && (
-                  <ConditionBuilder
-                    value={tr.when}
-                    catalog={catalog}
-                    derivedFacts={doc.logic.variables.derived}
-                    readOnly={readOnly}
-                    onChange={(when) =>
+            {advancedMode && (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Label htmlFor={`${uid}-step-screen`} className="text-[11px]">
+                    Screen ID
+                  </Label>
+                  <Input
+                    id={`${uid}-step-screen`}
+                    value={state.screen ?? ""}
+                    disabled={readOnly}
+                    placeholder="screen_name"
+                    onChange={(e) =>
                       onChangeDocument(
-                        updateStepTransition(doc, resolvedStateId, tr.id, {
-                          when,
+                        updateState(doc, resolvedStateId, {
+                          ...state,
+                          screen: e.target.value || undefined,
                         }),
                       )
                     }
+                    className="h-8 w-56 text-xs"
                   />
+                </div>
+                {!readOnly && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="h-7 px-2.5 text-xs"
+                    onClick={() =>
+                      onChangeDocument(addStepTransition(doc, resolvedStateId))
+                    }
+                  >
+                    <Plus className="mr-1 h-3.5 w-3.5" />
+                    Add Transition
+                  </Button>
                 )}
-                {(!readOnly || tr.outputExpressions) && (
-                  <OutputExpressionsInput
-                    label="Computed output"
-                    value={tr.outputExpressions}
+              </div>
+            )}
+
+            {state.transitions.map((tr) => {
+              const trDeclaredKeys = collectDeclaredOutputKeys(
+                doc,
+                tr.output,
+                tr.outputExpressions,
+                doc.logic.states[tr.target],
+              );
+              if (!advancedMode) {
+                return (
+                  <div
+                    key={tr.id}
+                    className="flex flex-col gap-1.5 rounded-md border border-border bg-card p-3 text-xs"
+                  >
+                    <div className="font-medium text-foreground">
+                      {tr.label ?? humanizeIdentifier(tr.event)}
+                    </div>
+                    {tr.when && (
+                      <div className="text-muted-foreground">
+                        When {describeConditionNode(tr.when, catalog)}
+                      </div>
+                    )}
+                    <div className="text-muted-foreground">
+                      Next step:{" "}
+                      <span className="font-medium text-foreground">
+                        {getStateDisplayLabel(doc, tr.target, false)}
+                      </span>
+                    </div>
+                  </div>
+                );
+              }
+              return (
+                <div
+                  key={tr.id}
+                  className="flex flex-col gap-2 rounded-lg border border-border bg-muted/15 p-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Badge
+                        variant="outline"
+                        className="font-mono text-[11px]"
+                      >
+                        {tr.id}
+                      </Badge>
+                      <Input
+                        aria-label={`Transition ${tr.id} event`}
+                        value={tr.event}
+                        disabled={readOnly}
+                        placeholder="EVENT_NAME"
+                        onChange={(e) =>
+                          onChangeDocument(
+                            updateStepTransition(doc, resolvedStateId, tr.id, {
+                              event: e.target.value,
+                            }),
+                          )
+                        }
+                        className="h-7 w-36 font-mono text-xs"
+                      />
+                      <span className="text-xs text-muted-foreground">
+                        -&gt;
+                      </span>
+                      <StateTargetSelect
+                        ariaLabel={`Transition ${tr.id} target`}
+                        value={tr.target}
+                        stateIds={stateIds}
+                        stateLabels={stateLabels}
+                        advancedMode={advancedMode}
+                        readOnly={readOnly}
+                        onChange={(target) => {
+                          if (!target) return;
+                          onChangeDocument(
+                            updateStepTransition(doc, resolvedStateId, tr.id, {
+                              target,
+                            }),
+                          );
+                        }}
+                      />
+                      <div className="flex items-center gap-1">
+                        <Switch
+                          aria-label={`Guard condition for ${tr.id}`}
+                          checked={Boolean(tr.when)}
+                          disabled={readOnly}
+                          onCheckedChange={(checked) =>
+                            onChangeDocument(
+                              updateStepTransition(
+                                doc,
+                                resolvedStateId,
+                                tr.id,
+                                {
+                                  when: checked
+                                    ? { op: "isSet", fact: firstFact }
+                                    : undefined,
+                                },
+                              ),
+                            )
+                          }
+                        />
+                        <span className="text-[11px] text-muted-foreground">
+                          Guard
+                        </span>
+                      </div>
+                    </div>
+                    {!readOnly && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        className="h-7 px-1.5 text-destructive"
+                        aria-label={`Delete transition ${tr.id}`}
+                        onClick={() =>
+                          onChangeDocument(
+                            removeStepTransition(doc, resolvedStateId, tr.id),
+                          )
+                        }
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </Button>
+                    )}
+                  </div>
+
+                  {tr.when && (
+                    <ConditionBuilder
+                      value={tr.when}
+                      catalog={catalog}
+                      derivedFacts={doc.logic.variables.derived}
+                      advancedMode={advancedMode}
+                      readOnly={readOnly}
+                      onChange={(when) =>
+                        onChangeDocument(
+                          updateStepTransition(doc, resolvedStateId, tr.id, {
+                            when,
+                          }),
+                        )
+                      }
+                    />
+                  )}
+                  <SchemaBackedOutputEditor
+                    title="Transition output"
+                    doc={doc}
+                    catalog={catalog}
+                    declaredKeys={trDeclaredKeys}
+                    output={tr.output}
+                    outputExpressions={tr.outputExpressions}
+                    advancedMode={advancedMode}
                     readOnly={readOnly}
-                    onChange={(outputExpressions) =>
+                    onChangeOutput={(output) =>
+                      onChangeDocument(
+                        updateStepTransition(doc, resolvedStateId, tr.id, {
+                          output,
+                        }),
+                      )
+                    }
+                    onChangeOutputExpressions={(outputExpressions) =>
                       onChangeDocument(
                         updateStepTransition(doc, resolvedStateId, tr.id, {
                           outputExpressions,
@@ -1979,29 +5575,29 @@ export function RuleMatrixEditor({
                       )
                     }
                   />
-                )}
-              </div>
-            ))}
+                </div>
+              );
+            })}
 
-            <JsonRecordInput
-              label="Step defaultOutput"
-              value={state.defaultOutput}
-              readOnly={readOnly}
-              onChange={(defaultOutput) =>
-                onChangeDocument(
-                  updateState(doc, resolvedStateId, {
-                    ...state,
-                    defaultOutput,
-                  }),
-                )
-              }
-            />
-            {(!readOnly || state.defaultOutputExpressions) && (
-              <OutputExpressionsInput
-                label="Computed default output"
-                value={state.defaultOutputExpressions}
+            {advancedMode && (
+              <SchemaBackedOutputEditor
+                title="Step defaultOutput"
+                doc={doc}
+                catalog={catalog}
+                declaredKeys={defaultDeclaredKeys}
+                output={state.defaultOutput}
+                outputExpressions={state.defaultOutputExpressions}
+                advancedMode={advancedMode}
                 readOnly={readOnly}
-                onChange={(defaultOutputExpressions) =>
+                onChangeOutput={(defaultOutput) =>
+                  onChangeDocument(
+                    updateState(doc, resolvedStateId, {
+                      ...state,
+                      defaultOutput,
+                    }),
+                  )
+                }
+                onChangeOutputExpressions={(defaultOutputExpressions) =>
                   onChangeDocument(
                     updateState(doc, resolvedStateId, {
                       ...state,
@@ -2013,9 +5609,26 @@ export function RuleMatrixEditor({
             )}
           </div>
         );
+      }
 
       case "subflow": {
+        if (!advancedMode) {
+          return (
+            <SimpleSubflowStepView
+              doc={doc}
+              stateId={resolvedStateId}
+              state={state}
+              catalog={catalog}
+              subflows={subflows}
+              evaluationResult={evaluationResult}
+              clock={clock}
+              onOpenSubflow={onOpenSubflow}
+            />
+          );
+        }
+
         const selectSfId = `${uid}-subflow-pick`;
+        const childDoc = resolveSubflowDocument(state.flowRef, subflows);
         return (
           <div className="flex flex-col gap-3">
             <div className="grid gap-2 rounded-md border border-border bg-muted/20 p-3 md:grid-cols-2">
@@ -2062,8 +5675,8 @@ export function RuleMatrixEditor({
                 </div>
               )}
 
-              <div className="flex items-end gap-2">
-                <div className="flex flex-1 flex-col gap-1">
+              <div className="flex flex-wrap items-end gap-2">
+                <div className="flex min-w-[10rem] flex-1 flex-col gap-1">
                   <Label htmlFor={`${uid}-sf-flowid`} className="text-[11px]">
                     flowId
                   </Label>
@@ -2116,45 +5729,31 @@ export function RuleMatrixEditor({
                     }
                   >
                     <ExternalLink className="mr-1 h-3.5 w-3.5" />
-                    Open Subflow
+                    Open step rules
                   </Button>
                 )}
               </div>
-
-              <div className="flex flex-col gap-1 md:col-span-2">
-                <Label htmlFor={`${uid}-sf-hash`} className="text-[11px]">
-                  Pinned Logic Hash
-                </Label>
-                <Input
-                  id={`${uid}-sf-hash`}
-                  value={state.flowRef.pinnedLogicHash ?? ""}
-                  disabled={readOnly}
-                  placeholder="sha256:..."
-                  onChange={(e) =>
-                    onChangeDocument(
-                      updateState(doc, resolvedStateId, {
-                        ...state,
-                        flowRef: {
-                          ...state.flowRef,
-                          pinnedLogicHash: e.target.value || undefined,
-                        },
-                      }),
-                    )
-                  }
-                  className="h-8 font-mono text-xs"
-                />
-              </div>
             </div>
 
-            <StringMapEditor
-              title="inputMap (childFactId -> parentFactId / literal)"
-              entries={state.inputMap ?? {}}
-              keyPlaceholder="child.factId"
-              valuePlaceholder="parent.factId"
+            <SubflowVersionCard
+              doc={doc}
+              stateId={resolvedStateId}
+              state={state}
+              subflows={subflows}
+              availableSubflows={availableSubflows}
               readOnly={readOnly}
-              onChange={(inputMap) =>
+              onChangeDocument={onChangeDocument}
+            />
+
+            <SubflowInputMap
+              doc={doc}
+              state={state}
+              childDoc={childDoc}
+              catalog={catalog}
+              readOnly={readOnly}
+              onChangeState={(patch) =>
                 onChangeDocument(
-                  updateState(doc, resolvedStateId, { ...state, inputMap }),
+                  updateState(doc, resolvedStateId, { ...state, ...patch }),
                 )
               }
             />
@@ -2165,6 +5764,8 @@ export function RuleMatrixEditor({
               keyPlaceholder="EXIT_PORT"
               valuePlaceholder="target_state"
               targetOptions={stateIds}
+              stateLabels={stateLabels}
+              advancedMode={advancedMode}
               readOnly={readOnly}
               onChange={(outputRoutes) =>
                 onChangeDocument(
@@ -2181,6 +5782,8 @@ export function RuleMatrixEditor({
                 id={`${uid}-sf-default`}
                 value={state.defaultTarget}
                 stateIds={stateIds}
+                stateLabels={stateLabels}
+                advancedMode={advancedMode}
                 allowEmpty
                 readOnly={readOnly}
                 onChange={(defaultTarget) =>
@@ -2265,132 +5868,196 @@ export function RuleMatrixEditor({
         );
       }
 
-      case "terminal":
+      case "terminal": {
+        const declaredKeys = collectDeclaredOutputKeys(
+          doc,
+          state.output,
+          state.outputExpressions,
+          state,
+        );
         return (
           <div className="flex flex-col gap-3">
-            <div className="flex flex-col gap-1">
-              <Label htmlFor={`${uid}-term-port`} className="text-[11px]">
-                Exit Port
-              </Label>
-              <Input
-                id={`${uid}-term-port`}
-                value={state.exitPort}
-                disabled={readOnly}
-                onChange={(e) =>
-                  onChangeDocument(
-                    updateState(doc, resolvedStateId, {
-                      ...state,
-                      exitPort: e.target.value,
-                    }),
-                  )
-                }
-                className="h-8 max-w-xs font-mono text-xs"
-              />
-            </div>
+            {advancedMode && (
+              <div className="flex flex-col gap-1">
+                <Label htmlFor={`${uid}-term-port`} className="text-[11px]">
+                  Exit Port
+                </Label>
+                <Input
+                  id={`${uid}-term-port`}
+                  value={state.exitPort}
+                  disabled={readOnly}
+                  onChange={(e) =>
+                    onChangeDocument(
+                      updateState(doc, resolvedStateId, {
+                        ...state,
+                        exitPort: e.target.value,
+                      }),
+                    )
+                  }
+                  className="h-8 max-w-xs font-mono text-xs"
+                />
+              </div>
+            )}
 
-            <JsonRecordInput
-              label="Terminal Output"
-              value={state.output}
+            <SchemaBackedOutputEditor
+              title={advancedMode ? "Terminal Output" : "Final outcome values"}
+              doc={doc}
+              catalog={catalog}
+              declaredKeys={declaredKeys}
+              output={state.output}
+              outputExpressions={state.outputExpressions}
+              advancedMode={advancedMode}
               readOnly={readOnly}
-              rows={3}
-              onChange={(output) =>
+              onChangeOutput={(output) =>
                 onChangeDocument(
                   updateState(doc, resolvedStateId, { ...state, output }),
                 )
               }
+              onChangeOutputExpressions={(outputExpressions) =>
+                onChangeDocument(
+                  updateState(doc, resolvedStateId, {
+                    ...state,
+                    outputExpressions,
+                  }),
+                )
+              }
             />
-            {(!readOnly || state.outputExpressions) && (
-              <OutputExpressionsInput
-                label="Computed output"
-                value={state.outputExpressions}
-                readOnly={readOnly}
-                onChange={(outputExpressions) =>
-                  onChangeDocument(
-                    updateState(doc, resolvedStateId, {
-                      ...state,
-                      outputExpressions,
-                    }),
-                  )
-                }
-              />
-            )}
           </div>
         );
+      }
     }
   };
 
   return (
-    <Card className={cn("overflow-hidden", className)}>
-      <CardHeader className="border-b border-border bg-muted/25 px-4 py-3">
+    <Card className={cn("overflow-hidden rounded-lg shadow-none", className)}>
+      <CardHeader className="border-b border-border bg-muted/25 px-3 py-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
             <CardTitle className="text-sm">
-              {state.label ?? resolvedStateId}
+              {getStateDisplayLabel(doc, resolvedStateId, advancedMode)}
             </CardTitle>
-            <Badge variant="outline" className="font-mono text-[11px]">
-              {resolvedStateId}
-            </Badge>
+            {advancedMode && (
+              <Badge variant="outline" className="font-mono text-[11px]">
+                {resolvedStateId}
+              </Badge>
+            )}
             <Badge variant="secondary" className="text-[11px]">
-              {state.kind}
+              {formatStateKindLabel(state.kind, advancedMode)}
             </Badge>
             {doc.logic.initialState === resolvedStateId && (
               <Badge variant="default" className="text-[11px]">
-                Initial State
+                {advancedMode ? "Initial State" : "Starting step"}
               </Badge>
             )}
           </div>
 
-          {!readOnly && (
-            <div className="flex flex-wrap items-center gap-1.5">
-              <Input
-                aria-label="State label"
-                value={state.label ?? ""}
-                placeholder="Display label"
-                onChange={(e) =>
-                  onChangeDocument(
-                    updateState(doc, resolvedStateId, {
-                      ...state,
-                      label: e.target.value || undefined,
-                    }),
-                  )
-                }
-                className="h-7 w-44 text-xs"
-              />
-              {doc.logic.initialState !== resolvedStateId && (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  className="h-7 px-2 text-xs"
-                  onClick={() =>
-                    onChangeDocument(setInitialState(doc, resolvedStateId))
+          <div className="flex flex-wrap items-center gap-2">
+            {contractSummary.isComposite && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-8 gap-1 px-2.5 text-xs"
+                onClick={() => setAllStepsScopeKey(currentScopeKey)}
+              >
+                <Layers aria-hidden="true" className="h-3.5 w-3.5" />
+                View all steps
+              </Button>
+            )}
+
+            {!readOnly && (
+              <>
+                <Input
+                  aria-label="Step display label"
+                  value={state.label ?? ""}
+                  placeholder="Display label"
+                  onChange={(e) =>
+                    onChangeDocument(
+                      updateState(doc, resolvedStateId, {
+                        ...state,
+                        label: e.target.value || undefined,
+                      }),
+                    )
                   }
-                >
-                  Set Initial
-                </Button>
-              )}
-              {stateIds.length > 1 && (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  className="h-7 px-2 text-xs text-destructive"
-                  onClick={() => {
-                    const nextDoc = removeState(doc, resolvedStateId);
-                    onChangeDocument(nextDoc);
-                    onSelectState?.(nextDoc.logic.initialState);
-                  }}
-                >
-                  <Trash2 className="mr-1 h-3.5 w-3.5" />
-                  Delete State
-                </Button>
-              )}
-            </div>
-          )}
+                  className="h-8 w-44 max-w-full text-xs"
+                />
+                {doc.logic.initialState !== resolvedStateId && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-8 px-2.5 text-xs"
+                    onClick={() =>
+                      onChangeDocument(setInitialState(doc, resolvedStateId))
+                    }
+                  >
+                    {advancedMode ? "Set Initial" : "Set as first step"}
+                  </Button>
+                )}
+                {stateIds.length > 1 && (
+                  <Dialog open={deleteOpen} onOpenChange={setDeleteOpen}>
+                    <DialogTrigger asChild>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-8 border-danger/40 bg-danger/10 px-2.5 text-xs text-danger-foreground hover:bg-danger/20 hover:text-danger-foreground"
+                      >
+                        <Trash2 className="mr-1 h-3.5 w-3.5" />
+                        {advancedMode ? "Delete State" : "Delete Step"}
+                      </Button>
+                    </DialogTrigger>
+                    <DialogContent
+                      onOpenAutoFocus={(event) => {
+                        event.preventDefault();
+                        cancelDeleteRef.current?.focus();
+                      }}
+                    >
+                      <DialogHeader>
+                        <DialogTitle>
+                          {advancedMode ? "Delete state?" : "Delete step?"}
+                        </DialogTitle>
+                        <DialogDescription>
+                          Delete{" "}
+                          {getStateDisplayLabel(
+                            doc,
+                            resolvedStateId,
+                            advancedMode,
+                          )}{" "}
+                          from this flow?
+                        </DialogDescription>
+                      </DialogHeader>
+                      <DialogFooter>
+                        <Button
+                          ref={cancelDeleteRef}
+                          variant="outline"
+                          onClick={() => setDeleteOpen(false)}
+                        >
+                          Cancel
+                        </Button>
+                        <Button
+                          variant="outline"
+                          className="border-danger/40 bg-danger/10 text-danger-foreground hover:bg-danger/20 hover:text-danger-foreground"
+                          onClick={() => {
+                            const nextDoc = removeState(doc, resolvedStateId);
+                            setDeleteOpen(false);
+                            onChangeDocument(nextDoc);
+                            onSelectState?.(nextDoc.logic.initialState);
+                          }}
+                        >
+                          {advancedMode ? "Delete State" : "Delete Step"}
+                        </Button>
+                      </DialogFooter>
+                    </DialogContent>
+                  </Dialog>
+                )}
+              </>
+            )}
+          </div>
         </div>
       </CardHeader>
 
-      <CardContent className="p-4">{renderStateSpecificBody()}</CardContent>
+      <CardContent className="p-3">{renderStateSpecificBody()}</CardContent>
     </Card>
   );
 }

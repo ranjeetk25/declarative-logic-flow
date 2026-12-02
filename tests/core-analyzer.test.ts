@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import {
+  type BranchStateNode,
+  type ConditionNode,
+  analyzeBranchStateRules,
   analyzeLogicDocument,
   createLogicDocument,
   defineFactCatalog,
@@ -363,5 +366,243 @@ describe("core static analyzer, subflow extraction, and mermaid export", () => {
     expect(codes).toContain("DEPRECATED_FACT");
     expect(codes).toContain("UNKNOWN_FACT");
     expect(codes).toContain("SUBFLOW_CYCLE");
+  });
+
+  test("analyzeBranchStateRules detects BRANCH_UNREACHABLE_RULE and BRANCH_SHADOWED_RULE across boolean, numeric, set, and relativeOffset trees", () => {
+    const state: BranchStateNode = {
+      kind: "branch",
+      rules: [
+        {
+          id: "contradiction",
+          when: {
+            op: "all",
+            conditions: [
+              { op: "gt", fact: "db.profile.score", value: 80 },
+              { op: "lte", fact: "db.profile.score", value: 50 },
+            ],
+          },
+          target: "done",
+        },
+        {
+          id: "tier_broad",
+          when: {
+            op: "anyGroup",
+            conditions: [
+              { op: "eq", fact: "db.profile.tier", value: "tier-a" },
+              { op: "eq", fact: "db.profile.tier", value: "tier-b" },
+            ],
+          },
+          target: "done",
+        },
+        {
+          id: "tier_narrow",
+          when: {
+            op: "all",
+            conditions: [
+              { op: "eq", fact: "db.profile.tier", value: "tier-a" },
+              { op: "gte", fact: "db.profile.score", value: 60 },
+            ],
+          },
+          target: "done",
+        },
+        {
+          id: "window_broad",
+          when: {
+            op: "relativeOffset",
+            fact: "req.slotAt",
+            min: -10,
+            max: 0,
+            unit: "calendarDays",
+          },
+          target: "done",
+        },
+        {
+          id: "window_narrow",
+          when: {
+            op: "relativeOffset",
+            fact: "req.slotAt",
+            min: -5,
+            max: -3,
+            unit: "calendarDays",
+          },
+          target: "done",
+        },
+        {
+          id: "truthy_gate",
+          when: { op: "truthy", fact: "req.discount" },
+          target: "done",
+        },
+        {
+          id: "gt_zero_shadowed",
+          when: { op: "gt", fact: "req.discount", value: 0 },
+          target: "done",
+        },
+        {
+          id: "gte_zero_not_shadowed",
+          when: { op: "gte", fact: "req.other", value: 0 },
+          target: "done",
+        },
+        {
+          id: "catch_all",
+          when: { op: "any" },
+          target: "done",
+        },
+        {
+          id: "after_catch_all",
+          when: { op: "isSet", fact: "req.later" },
+          target: "done",
+        },
+      ],
+      defaultTarget: "done",
+    };
+
+    const diags = analyzeBranchStateRules("branch_check", state);
+    expect(diags).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          severity: "warn",
+          code: "BRANCH_UNREACHABLE_RULE",
+          stateId: "branch_check",
+          ruleId: "contradiction",
+        }),
+        expect.objectContaining({
+          severity: "warn",
+          code: "BRANCH_SHADOWED_RULE",
+          stateId: "branch_check",
+          ruleId: "tier_narrow",
+        }),
+        expect.objectContaining({
+          severity: "warn",
+          code: "BRANCH_SHADOWED_RULE",
+          stateId: "branch_check",
+          ruleId: "window_narrow",
+        }),
+        expect.objectContaining({
+          severity: "warn",
+          code: "BRANCH_SHADOWED_RULE",
+          stateId: "branch_check",
+          ruleId: "gt_zero_shadowed",
+        }),
+        expect.objectContaining({
+          severity: "warn",
+          code: "BRANCH_UNREACHABLE_RULE",
+          stateId: "branch_check",
+          ruleId: "after_catch_all",
+        }),
+      ]),
+    );
+    expect(diags.some((d) => d.ruleId === "gte_zero_not_shadowed")).toBe(false);
+
+    // analyzeLogicDocument invokes branch analysis too
+    const doc = createLogicDocument({
+      id: "branch_doc",
+      name: "Branch Doc",
+      factCatalogVersion: catalog.version,
+      logic: {
+        initialState: "branch_check",
+        variables: { db: ["db.profile.tier", "db.profile.score"], req: [] },
+        states: {
+          branch_check: {
+            kind: "branch",
+            rules: [
+              {
+                id: "r_set",
+                when: { op: "isSet", fact: "db.profile.tier" },
+                target: "done",
+              },
+              {
+                id: "r_include_missing",
+                when: {
+                  op: "eq",
+                  fact: "db.profile.tier",
+                  value: "tier-a",
+                  missingPolicy: "includeMissing",
+                },
+                target: "done",
+              },
+              {
+                id: "r_strict_eq",
+                when: { op: "eq", fact: "db.profile.tier", value: "tier-b" },
+                target: "done",
+              },
+            ],
+            defaultTarget: "done",
+          },
+          done: { kind: "terminal", exitPort: "DONE" },
+        },
+      },
+    });
+    const docDiags = analyzeLogicDocument(doc, catalog);
+    expect(
+      docDiags.some(
+        (d) => d.code === "BRANCH_SHADOWED_RULE" && d.ruleId === "r_strict_eq",
+      ),
+    ).toBe(true);
+    expect(docDiags.some((d) => d.ruleId === "r_include_missing")).toBe(false);
+  });
+
+  test("analyzeBranchStateRules emits BRANCH_ANALYSIS_BOUNDED when rules > 64, depth > 8, or clause checks > 2500", () => {
+    const manyRulesState: BranchStateNode = {
+      kind: "branch",
+      rules: Array.from({ length: 65 }, (_, i) => ({
+        id: `r_${i}`,
+        when: { op: "eq", fact: "req.code", value: i },
+        target: "done",
+      })),
+      defaultTarget: "done",
+    };
+    expect(analyzeBranchStateRules("many", manyRulesState)).toEqual([
+      expect.objectContaining({
+        severity: "info",
+        code: "BRANCH_ANALYSIS_BOUNDED",
+        stateId: "many",
+      }),
+    ]);
+
+    let deepCond: ConditionNode = { op: "eq", fact: "req.x", value: 1 };
+    for (let i = 0; i < 9; i++) {
+      deepCond = { op: "not", condition: deepCond };
+    }
+    const deepState: BranchStateNode = {
+      kind: "branch",
+      rules: [{ id: "deep", when: deepCond, target: "done" }],
+      defaultTarget: "done",
+    };
+    expect(analyzeBranchStateRules("deep_state", deepState)).toEqual([
+      expect.objectContaining({
+        severity: "info",
+        code: "BRANCH_ANALYSIS_BOUNDED",
+        stateId: "deep_state",
+      }),
+    ]);
+
+    // 12 independent anyGroups of 2 clauses -> 2^12 = 4096 DNF clauses > 2500 budget
+    const dnfBoomState: BranchStateNode = {
+      kind: "branch",
+      rules: [
+        {
+          id: "dnf_boom",
+          when: {
+            op: "all",
+            conditions: Array.from({ length: 12 }, (_, i) => ({
+              op: "anyGroup" as const,
+              conditions: [
+                { op: "eq" as const, fact: `req.f${i}`, value: "a" },
+                { op: "eq" as const, fact: `req.f${i}`, value: "b" },
+              ],
+            })),
+          },
+          target: "done",
+        },
+      ],
+      defaultTarget: "done",
+    };
+    expect(analyzeBranchStateRules("boom_state", dnfBoomState)).toEqual([
+      expect.objectContaining({
+        severity: "info",
+        code: "BRANCH_ANALYSIS_BOUNDED",
+        stateId: "boom_state",
+      }),
+    ]);
   });
 });

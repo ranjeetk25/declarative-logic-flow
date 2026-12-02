@@ -10,6 +10,7 @@ import type {
   SaveDraftOptions,
 } from "../core/ports";
 import type {
+  EvaluationInput,
   EvaluationResult,
   LogicDocument,
   StaticDiagnostic,
@@ -45,6 +46,8 @@ export interface LogicStudioProps {
     version: number;
     logicHash: string;
   }>;
+  /** Optional documents for resolving subflow calls during Playground evaluation. */
+  subflows?: EvaluationInput["subflows"];
   onOpenSubflow?: (flowId: string, version?: string) => void;
   onCreateSubflow?: (extracted: LogicDocument) => Promise<void> | void;
   /** Optional host integration hooks for live DB snapshots and 3-tier parity checks. */
@@ -60,6 +63,10 @@ export interface LogicStudioProps {
   readOnly?: boolean;
   /** UI capability; host endpoints must enforce authorization independently. Defaults to legacy authoring behavior. */
   capability?: FlowCapability;
+  /** Default view complexity mode. Defaults to false (Simple mode for ops/product users). */
+  defaultAdvancedMode?: boolean;
+  advancedMode?: boolean;
+  onAdvancedModeChange?: (advanced: boolean) => void;
   className?: string;
 }
 

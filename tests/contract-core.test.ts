@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { generateExampleSnapshot } from "../src";
 import {
   canonicalizeJson,
   computeLogicHash,
@@ -188,5 +189,143 @@ describe("shared contract primitives", () => {
         unit: "calendarDays",
       }),
     ).toEqual({ matched: true, offset: 4 });
+  });
+
+  test("generateExampleSnapshot defaults clock to Today and seeds from catalog examples, allowedValues, and AST defaults across subflows", () => {
+    const catalog = defineFactCatalog({
+      version: "1.0.0",
+      defaultTimezone: "Asia/Kolkata",
+      sources: {
+        profile: {
+          table: "profile",
+          primaryKey: "id",
+          entityIdKey: "profileId",
+          rowStrategy: "singleByPk",
+        },
+      },
+      facts: {
+        "db.profile.plan": {
+          namespace: "db",
+          label: "Plan",
+          valueType: "enum",
+          sourceId: "profile",
+          column: "plan",
+          allowedValues: [
+            { value: "deprecated_v0", label: "Legacy", deprecated: true },
+            { value: "pro", label: "Pro" },
+          ],
+        },
+        "db.profile.secretPhone": {
+          namespace: "db",
+          label: "Phone",
+          valueType: "string",
+          pii: true,
+          example: "+91-9999999999",
+          sourceId: "profile",
+          column: "phone",
+        },
+        "req.submittedAt": {
+          namespace: "req",
+          label: "Submitted at",
+          valueType: "date",
+          storedTimezone: "Asia/Kolkata",
+        },
+        "req.seatCount": {
+          namespace: "req",
+          label: "Seat count",
+          valueType: "number",
+          example: 5,
+        },
+        "req.tags": {
+          namespace: "req",
+          label: "Tags",
+          valueType: "string[]",
+          example: ["priority", "annual"],
+        },
+      },
+    });
+
+    const child = createLogicDocument({
+      id: "seat_child",
+      name: "Seat Child",
+      factCatalogVersion: catalog.version,
+      logic: {
+        initialState: "check",
+        variables: {
+          db: ["db.profile.secretPhone"],
+          req: ["req.seatCount", "req.tags"],
+        },
+        states: {
+          check: {
+            kind: "branch",
+            rules: [
+              {
+                id: "large_team",
+                when: { op: "gte", fact: "req.seatCount", value: 3 },
+                target: "done",
+              },
+            ],
+            defaultTarget: "done",
+          },
+          done: { kind: "terminal", exitPort: "OK" },
+        },
+      },
+    });
+
+    const parent = createLogicDocument({
+      id: "quote_master",
+      name: "Quote Master",
+      factCatalogVersion: catalog.version,
+      timezone: "Asia/Kolkata",
+      logic: {
+        initialState: "check_date",
+        variables: {
+          db: ["db.profile.plan"],
+          req: ["req.submittedAt"],
+        },
+        states: {
+          check_date: {
+            kind: "branch",
+            rules: [
+              {
+                id: "recent",
+                when: {
+                  op: "relativeOffset",
+                  fact: "req.submittedAt",
+                  min: -7,
+                  max: 7,
+                  unit: "calendarDays",
+                },
+                target: "sub",
+              },
+            ],
+            defaultTarget: "sub",
+          },
+          sub: {
+            kind: "subflow",
+            flowRef: { flowId: "seat_child" },
+            outputRoutes: { OK: "done" },
+          },
+          done: { kind: "terminal", exitPort: "DONE" },
+        },
+      },
+    });
+
+    const todayBefore = new Date().toISOString().slice(0, 10);
+    const { snapshot, clock } = generateExampleSnapshot(parent, catalog, {
+      subflows: { seat_child: child },
+    });
+    const todayAfter = new Date().toISOString().slice(0, 10);
+
+    expect(
+      clock.nowIso.slice(0, 10) === todayBefore ||
+        clock.nowIso.slice(0, 10) === todayAfter,
+    ).toBe(true);
+    expect(clock.timezone).toBe("Asia/Kolkata");
+    expect(snapshot.db["db.profile.plan"]).toBe("pro");
+    expect(snapshot.db["db.profile.secretPhone"]).toBe("[REDACTED]");
+    expect(snapshot.req["req.seatCount"]).toBe(5);
+    expect(snapshot.req["req.tags"]).toEqual(["priority", "annual"]);
+    expect(typeof snapshot.req["req.submittedAt"]).toBe("string");
   });
 });

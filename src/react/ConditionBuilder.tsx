@@ -12,12 +12,15 @@ import {
   type MissingPolicy,
   NOT_SET_SENTINEL,
   type ScalarPrimitive,
+  formatFactLabel,
+  humanizeIdentifier,
 } from "../core";
 import {
   DATE_OFFSET_PRESETS,
   buildDateOffsetPreset,
   detectDateOffsetPreset,
 } from "./studioState";
+import { Alert, AlertDescription, AlertTitle } from "./ui/alert";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { cn } from "./ui/cn";
@@ -96,20 +99,66 @@ const OPERATOR_GROUPS: ReadonlyArray<{
 
 // Shared SELECT_CLASS imported from ./ui/select
 
+interface CatalogFactOption {
+  id: string;
+  label: string;
+  humanGroup: string;
+  techGroup: string;
+  def?: FactDef;
+}
+
+function resolveHumanFactGroup(id: string, def?: FactDef): string {
+  if (def?.group) return def.group;
+  const parts = id.split(".");
+  if (parts[0] === "db") {
+    return parts.length >= 3 && parts[1]
+      ? humanizeIdentifier(parts[1])
+      : "Saved profile & cohort data";
+  }
+  if (parts[0] === "req") {
+    return parts.length >= 3 && parts[1]
+      ? humanizeIdentifier(parts[1])
+      : "Scenario inputs";
+  }
+  if (parts[0] === "derived") {
+    return "Calculated values";
+  }
+  return "Inputs";
+}
+
 function getCatalogFactList(
   catalog: FactCatalog,
   derivedFacts?: readonly string[],
-): Array<{ id: string; label: string; def?: FactDef }> {
-  const list: Array<{ id: string; label: string; def?: FactDef }> = [];
+): CatalogFactOption[] {
+  const list: CatalogFactOption[] = [];
   for (const def of Object.values(catalog.facts)) {
-    list.push({ id: def.id, label: def.label, def });
+    const parts = def.id.split(".");
+    const techGroup =
+      parts.length >= 2 ? `${parts[0]}.${parts[1]}` : (parts[0] ?? "other");
+    list.push({
+      id: def.id,
+      label: formatFactLabel(def.id, catalog),
+      humanGroup: resolveHumanFactGroup(def.id, def),
+      techGroup,
+      def,
+    });
   }
   for (const derivedId of derivedFacts ?? []) {
     if (!Object.hasOwn(catalog.facts, derivedId)) {
-      list.push({ id: derivedId, label: derivedId });
+      const normalizedId = derivedId.startsWith("derived.")
+        ? derivedId
+        : `derived.${derivedId}`;
+      list.push({
+        id: derivedId,
+        label: formatFactLabel(normalizedId, catalog),
+        humanGroup: "Calculated values",
+        techGroup: "derived",
+      });
     }
   }
-  list.sort((a, b) => a.id.localeCompare(b.id));
+  list.sort(
+    (a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id),
+  );
   return list;
 }
 
@@ -455,6 +504,7 @@ export interface PredicateEditorProps {
   catalog: FactCatalog;
   fixedFact?: string;
   derivedFacts?: readonly string[];
+  advancedMode?: boolean;
   readOnly?: boolean;
   compact?: boolean;
   className?: string;
@@ -467,6 +517,7 @@ export function PredicateEditor({
   catalog,
   fixedFact,
   derivedFacts,
+  advancedMode = false,
   readOnly = false,
   compact = false,
   className,
@@ -583,14 +634,16 @@ export function PredicateEditor({
             {factDef.allowedValues.map((opt) => {
               const active = items.includes(opt.value);
               return (
-                <button
+                <Button
+                  variant="ghost"
+                  size="sm"
                   key={opt.value}
                   type="button"
                   disabled={readOnly}
                   aria-pressed={active}
                   onClick={() => toggleItem(opt.value)}
                   className={cn(
-                    "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors",
+                    "h-auto p-0 inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors",
                     active
                       ? "border-primary bg-primary text-primary-foreground"
                       : "border-border bg-background text-foreground hover:bg-accent",
@@ -600,7 +653,7 @@ export function PredicateEditor({
                   {opt.deprecated && (
                     <span className="text-[10px] opacity-75">(dep)</span>
                   )}
-                </button>
+                </Button>
               );
             })}
           </div>
@@ -608,37 +661,41 @@ export function PredicateEditor({
 
         <div className="flex flex-wrap items-center gap-1">
           {allowNotSet && (
-            <button
+            <Button
+              variant="ghost"
+              size="sm"
               type="button"
               disabled={readOnly}
               aria-pressed={hasNotSet}
               onClick={() => toggleItem(NOT_SET_SENTINEL)}
               className={cn(
-                "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors",
+                "h-auto p-0 inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors",
                 hasNotSet
-                  ? "border-amber-500 bg-amber-500/20 text-amber-800 dark:text-amber-200"
+                  ? "border-border bg-accent text-accent-foreground"
                   : "border-dashed border-border text-muted-foreground hover:bg-accent",
               )}
             >
               {NOT_SET_SENTINEL}
-            </button>
+            </Button>
           )}
           {items.map((item) => (
             <Badge
               key={scalarKey(item)}
-              variant={item === NOT_SET_SENTINEL ? "warning" : "secondary"}
+              variant={item === NOT_SET_SENTINEL ? "outline" : "secondary"}
               className="gap-1 pr-1 text-[11px]"
             >
               <span>{String(item)}</span>
               {!readOnly && (
-                <button
+                <Button
+                  variant="ghost"
+                  size="sm"
                   type="button"
                   aria-label={`Remove ${String(item)}`}
                   onClick={() => toggleItem(item)}
-                  className="ml-0.5 rounded px-1 text-xs hover:bg-black/10"
+                  className="h-auto p-0 ml-0.5 rounded px-1 text-xs hover:bg-background/50"
                 >
                   ×
-                </button>
+                </Button>
               )}
             </Badge>
           ))}
@@ -682,7 +739,7 @@ export function PredicateEditor({
     return (
       <div className="flex items-center gap-1.5">
         <Label htmlFor={policyId} className="text-[11px] text-muted-foreground">
-          Missing
+          {advancedMode ? "Missing" : "If empty"}
         </Label>
         <Select
           id={policyId}
@@ -691,8 +748,14 @@ export function PredicateEditor({
           onChange={(e) => onPolicyChange(e.target.value as MissingPolicy)}
           className={SELECT_CLASS}
         >
-          <option value="failClosed">failClosed</option>
-          <option value="includeMissing">includeMissing</option>
+          <option value="failClosed">
+            {advancedMode ? "Do not match (failClosed)" : "Do not match"}
+          </option>
+          <option value="includeMissing">
+            {advancedMode
+              ? "Also match if empty (includeMissing)"
+              : "Also match if empty"}
+          </option>
         </Select>
       </div>
     );
@@ -810,7 +873,9 @@ export function PredicateEditor({
               />
             )}
 
-            <button
+            <Button
+              variant="ghost"
+              size="sm"
               type="button"
               disabled={readOnly}
               aria-pressed={isNotSet}
@@ -821,14 +886,14 @@ export function PredicateEditor({
                 })
               }
               className={cn(
-                "rounded-full border px-2 py-0.5 text-[11px] font-medium",
+                "h-auto p-0 rounded-full border px-2 py-0.5 text-[11px] font-medium",
                 isNotSet
-                  ? "border-amber-500 bg-amber-500/20 text-amber-800 dark:text-amber-200"
+                  ? "border-border bg-accent text-accent-foreground"
                   : "border-dashed border-border text-muted-foreground hover:bg-accent",
               )}
             >
               {NOT_SET_SENTINEL}
-            </button>
+            </Button>
 
             {renderMissingPolicy(value.missingPolicy, (missingPolicy) =>
               onChange({ ...value, missingPolicy }),
@@ -969,7 +1034,9 @@ export function PredicateEditor({
                 Date Presets:
               </span>
               {DATE_OFFSET_PRESETS.map((preset) => (
-                <button
+                <Button
+                  variant="ghost"
+                  size="sm"
                   key={preset.id}
                   type="button"
                   disabled={readOnly}
@@ -985,14 +1052,14 @@ export function PredicateEditor({
                     )
                   }
                   className={cn(
-                    "rounded border px-2 py-0.5 text-[11px] font-medium transition-colors",
+                    "h-auto p-0 rounded border px-2 py-0.5 text-[11px] font-medium transition-colors",
                     activePreset === preset.id
                       ? "border-primary bg-primary text-primary-foreground"
                       : "border-border bg-background hover:bg-accent",
                   )}
                 >
                   {preset.label}
-                </button>
+                </Button>
               ))}
             </div>
 
@@ -1152,14 +1219,14 @@ export function PredicateEditor({
       {showFactSelector && (
         <div className="flex items-center gap-1">
           <Label htmlFor={factSelectId} className="sr-only">
-            Fact
+            Input
           </Label>
           <Select
             id={factSelectId}
             value={value.fact ?? ""}
             disabled={readOnly}
             searchable
-            searchPlaceholder="Search facts..."
+            searchPlaceholder="Search inputs..."
             onChange={(e) => handleFactChange(e.target.value)}
             className={cn(SELECT_CLASS, "max-w-[220px]")}
           >
@@ -1168,16 +1235,14 @@ export function PredicateEditor({
               value.op === "beforeDate" ||
               value.op === "afterDate" ||
               value.op === "dateBetween") && (
-              <option value="">(clock.now / any)</option>
+              <option value="">
+                {advancedMode ? "(clock.now / any)" : "(Current date / any)"}
+              </option>
             )}
             {(() => {
-              const groups = new Map<string, typeof factList>();
+              const groups = new Map<string, CatalogFactOption[]>();
               for (const f of factList) {
-                const parts = f.id.split(".");
-                const groupName =
-                  parts.length >= 2
-                    ? `${parts[0]}.${parts[1]}`
-                    : (parts[0] ?? "other");
+                const groupName = advancedMode ? f.techGroup : f.humanGroup;
                 const arr = groups.get(groupName) ?? [];
                 arr.push(f);
                 groups.set(groupName, arr);
@@ -1186,15 +1251,23 @@ export function PredicateEditor({
                 <optgroup key={groupName} label={groupName}>
                   {items.map((f) => (
                     <option key={f.id} value={f.id}>
-                      {f.label !== f.id ? `${f.label} (${f.id})` : f.id}
-                      {f.def?.deprecated ? " [deprecated]" : ""}
+                      {advancedMode
+                        ? f.label !== f.id
+                          ? `${f.label} (${f.id})`
+                          : f.id
+                        : f.label}
+                      {f.def?.deprecated ? " (deprecated)" : ""}
                     </option>
                   ))}
                 </optgroup>
               ));
             })()}
             {currentFactUnknown && value.fact && (
-              <option value={value.fact}>{value.fact} (unregistered)</option>
+              <option value={value.fact}>
+                {advancedMode
+                  ? `${formatFactLabel(value.fact, catalog)} (${value.fact} · unregistered)`
+                  : `${formatFactLabel(value.fact, catalog)} (unlisted)`}
+              </option>
             )}
           </Select>
         </div>
@@ -1226,8 +1299,8 @@ export function PredicateEditor({
       </div>
 
       {factDef?.deprecated && (
-        <Badge variant="warning" className="text-[10px]">
-          Deprecated Fact
+        <Badge variant="secondary" className="text-[10px]">
+          Deprecated input
         </Badge>
       )}
 
@@ -1245,6 +1318,7 @@ export interface ConditionBuilderProps {
   onChange: (next: ConditionNode) => void;
   catalog: FactCatalog;
   derivedFacts?: readonly string[];
+  advancedMode?: boolean;
   readOnly?: boolean;
   depth?: number;
   onRemove?: () => void;
@@ -1257,6 +1331,7 @@ export function ConditionBuilder({
   onChange,
   catalog,
   derivedFacts,
+  advancedMode = false,
   readOnly = false,
   depth = 1,
   onRemove,
@@ -1321,7 +1396,7 @@ export function ConditionBuilder({
               type="button"
               size="sm"
               variant={isAll ? "default" : "outline"}
-              className="h-6 px-2 text-[11px]"
+              className="h-7 px-2.5 text-[11px]"
               disabled={readOnly}
               onClick={() =>
                 onChange({ op: "all", conditions: value.conditions })
@@ -1333,7 +1408,7 @@ export function ConditionBuilder({
               type="button"
               size="sm"
               variant={!isAll ? "default" : "outline"}
-              className="h-6 px-2 text-[11px]"
+              className="h-7 px-2.5 text-[11px]"
               disabled={readOnly}
               onClick={() =>
                 onChange({ op: "anyGroup", conditions: value.conditions })
@@ -1342,7 +1417,8 @@ export function ConditionBuilder({
               ANY (OR)
             </Button>
             <Badge variant="outline" className="text-[10px]">
-              {value.conditions.length} items
+              {value.conditions.length}{" "}
+              {value.conditions.length === 1 ? "item" : "items"}
             </Badge>
           </div>
 
@@ -1352,7 +1428,7 @@ export function ConditionBuilder({
                 type="button"
                 size="sm"
                 variant="outline"
-                className="h-6 px-2 text-[11px]"
+                className="h-7 px-2 text-[11px]"
                 onClick={addCondition}
               >
                 <Plus className="mr-1 h-3 w-3" />
@@ -1362,7 +1438,7 @@ export function ConditionBuilder({
                 type="button"
                 size="sm"
                 variant="outline"
-                className="h-6 px-2 text-[11px]"
+                className="h-7 px-2 text-[11px]"
                 disabled={atDepthLimit}
                 onClick={addGroup}
               >
@@ -1373,7 +1449,7 @@ export function ConditionBuilder({
                 type="button"
                 size="sm"
                 variant="outline"
-                className="h-6 px-2 text-[11px]"
+                className="h-7 px-2 text-[11px]"
                 disabled={atDepthLimit}
                 onClick={() => onChange({ op: "not", condition: value })}
               >
@@ -1384,7 +1460,7 @@ export function ConditionBuilder({
                   type="button"
                   size="sm"
                   variant="ghost"
-                  className="h-6 px-1.5 text-destructive"
+                  className="h-7 px-1.5 text-destructive"
                   onClick={onRemove}
                   aria-label="Remove group"
                 >
@@ -1396,12 +1472,13 @@ export function ConditionBuilder({
         </div>
 
         {atDepthLimit && (
-          <div className="flex items-center gap-1 text-[11px] text-amber-700 dark:text-amber-300">
-            <ShieldAlert className="h-3.5 w-3.5" />
-            <span>
+          <Alert variant="warning" role="note">
+            <ShieldAlert aria-hidden="true" />
+            <AlertTitle>Condition nesting limit reached</AlertTitle>
+            <AlertDescription>
               Maximum condition nesting depth ({MAX_CONDITION_DEPTH}) reached.
-            </span>
-          </div>
+            </AlertDescription>
+          </Alert>
         )}
 
         <div className="flex flex-col gap-2 border-l-2 border-border pl-3">
@@ -1417,6 +1494,7 @@ export function ConditionBuilder({
                 onChange={(nextChild) => updateChild(idx, nextChild)}
                 catalog={catalog}
                 derivedFacts={derivedFacts}
+                advancedMode={advancedMode}
                 readOnly={readOnly}
                 depth={depth + 1}
                 onRemove={() => removeChild(idx)}
@@ -1432,12 +1510,12 @@ export function ConditionBuilder({
     return (
       <div
         className={cn(
-          "flex flex-col gap-2 rounded-lg border border-amber-500/40 bg-amber-500/5 p-2.5",
+          "flex flex-col gap-2 rounded-lg border border-border bg-muted/50 p-2.5",
           className,
         )}
       >
         <div className="flex items-center justify-between gap-2">
-          <Badge variant="warning" className="text-[11px]">
+          <Badge variant="secondary" className="text-[11px]">
             NOT (Negate)
           </Badge>
           {!readOnly && (
@@ -1446,7 +1524,7 @@ export function ConditionBuilder({
                 type="button"
                 size="sm"
                 variant="outline"
-                className="h-6 px-2 text-[11px]"
+                className="h-7 px-2 text-[11px]"
                 onClick={() => onChange(value.condition)}
               >
                 Unwrap
@@ -1456,7 +1534,7 @@ export function ConditionBuilder({
                   type="button"
                   size="sm"
                   variant="ghost"
-                  className="h-6 px-1.5 text-destructive"
+                  className="h-7 px-1.5 text-destructive"
                   onClick={onRemove}
                   aria-label="Remove NOT group"
                 >
@@ -1473,6 +1551,7 @@ export function ConditionBuilder({
           }
           catalog={catalog}
           derivedFacts={derivedFacts}
+          advancedMode={advancedMode}
           readOnly={readOnly}
           depth={depth + 1}
         />
@@ -1488,6 +1567,7 @@ export function ConditionBuilder({
           onChange={onChange}
           catalog={catalog}
           derivedFacts={derivedFacts}
+          advancedMode={advancedMode}
           readOnly={readOnly}
           className="min-w-0 flex-[1_1_14rem]"
         />
@@ -1499,7 +1579,7 @@ export function ConditionBuilder({
                   type="button"
                   size="sm"
                   variant="outline"
-                  className="h-6 px-1.5 text-[10px]"
+                  className="h-7 px-2 text-[10px]"
                   onClick={() => onChange({ op: "all", conditions: [value] })}
                 >
                   +ALL
@@ -1508,7 +1588,7 @@ export function ConditionBuilder({
                   type="button"
                   size="sm"
                   variant="outline"
-                  className="h-6 px-1.5 text-[10px]"
+                  className="h-7 px-2 text-[10px]"
                   onClick={() =>
                     onChange({ op: "anyGroup", conditions: [value] })
                   }
@@ -1519,7 +1599,7 @@ export function ConditionBuilder({
                   type="button"
                   size="sm"
                   variant="outline"
-                  className="h-6 px-1.5 text-[10px]"
+                  className="h-7 px-2 text-[10px]"
                   onClick={() => onChange({ op: "not", condition: value })}
                 >
                   NOT
@@ -1531,7 +1611,7 @@ export function ConditionBuilder({
                 type="button"
                 size="sm"
                 variant="ghost"
-                className="h-6 px-1.5 text-destructive"
+                className="h-7 px-1.5 text-destructive"
                 onClick={onRemove}
                 aria-label="Remove condition"
               >

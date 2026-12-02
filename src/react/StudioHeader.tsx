@@ -1,17 +1,25 @@
 import {
+  ArrowLeft,
   Check,
+  ChevronDown,
+  ChevronRight,
+  CircleAlert,
+  CircleCheck,
   Download,
   Globe,
+  Info,
   LayoutGrid,
   Link2,
   Lock,
   Redo2,
   Rocket,
   Save,
+  Search,
   Undo2,
   Upload,
 } from "lucide-react";
 import * as React from "react";
+import { toast } from "sonner";
 import {
   type FactCatalog,
   type LogicDocument,
@@ -21,15 +29,33 @@ import { type QaAutomationPack, generateQaAutomationPack } from "../qa";
 import {
   decodeStudioHashUrl,
   encodeStudioHashUrl,
+  pluralize,
   syncLogicDocument,
   updateDocumentMeta,
 } from "./studioState";
+import { Alert, AlertDescription, AlertTitle } from "./ui/alert";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { cn } from "./ui/cn";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "./ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "./ui/dropdown-menu";
 import { Input } from "./ui/input";
 import { Label } from "./ui/label";
 import { Select } from "./ui/select";
+import { Switch } from "./ui/switch";
+import { Textarea } from "./ui/textarea";
 
 const HEADER_TIMEZONES = [
   "UTC",
@@ -53,12 +79,23 @@ export interface StudioHeaderProps {
   onExportQaPack?: (pack: QaAutomationPack) => void;
   onSave?: (doc: LogicDocument) => Promise<void> | void;
   onPublish?: (doc: LogicDocument) => Promise<void> | void;
+  advancedMode?: boolean;
+  onAdvancedModeChange?: (next: boolean) => void;
+  breadcrumbs?: ReadonlyArray<{
+    id: string;
+    label: string;
+    onClick?: () => void;
+  }>;
+  onBack?: () => void;
+  invalidInputCount?: number;
+  onOpenCommandPalette?: () => void;
   className?: string;
 }
 
 /**
- * Studio top toolbar providing title/timezone controls, undo/redo,
- * auto-layout, `#pako:` URL sharing, QA Automation Pack export, and save/publish hooks.
+ * Studio top toolbar providing semantic `<h1>` title, breadcrumb navigation,
+ * invalid-input alert badge, `Cmd+K` search trigger, Simple/Advanced mode switch,
+ * undo/redo, share/export overflow menu, and save/publish actions.
  */
 export function StudioHeader({
   doc,
@@ -74,9 +111,18 @@ export function StudioHeader({
   onExportQaPack,
   onSave,
   onPublish,
+  advancedMode,
+  onAdvancedModeChange,
+  breadcrumbs,
+  onBack,
+  invalidInputCount = 0,
+  onOpenCommandPalette,
   className,
 }: StudioHeaderProps): React.JSX.Element {
   const uid = React.useId();
+  const [uncontrolledAdvanced, setUncontrolledAdvanced] = React.useState(false);
+  const isAdvanced = advancedMode ?? uncontrolledAdvanced;
+
   const [shareOpen, setShareOpen] = React.useState(false);
   const [shareUrl, setShareUrl] = React.useState<string>("");
   const [importDraft, setImportDraft] = React.useState<string>("");
@@ -87,9 +133,30 @@ export function StudioHeader({
     React.useState<QaAutomationPack | null>(null);
   const [saving, setSaving] = React.useState(false);
   const [publishing, setPublishing] = React.useState(false);
-  const [actionMessage, setActionMessage] = React.useState<string | null>(null);
+  const [actionMessage, setActionMessage] = React.useState<{
+    kind: "success" | "destructive";
+    title: string;
+    description?: string;
+  } | null>(null);
 
   const timezone = doc.timezone ?? catalog.defaultTimezone ?? "UTC";
+
+  const hasParentBreadcrumbs = Boolean(
+    breadcrumbs &&
+      (breadcrumbs.length > 1 || breadcrumbs.some((item) => item.onClick)),
+  );
+  const backAction =
+    onBack ??
+    (breadcrumbs && breadcrumbs.length > 1
+      ? breadcrumbs[breadcrumbs.length - 2]?.onClick
+      : undefined);
+
+  const handleToggleAdvanced = (next: boolean) => {
+    if (advancedMode === undefined) {
+      setUncontrolledAdvanced(next);
+    }
+    onAdvancedModeChange?.(next);
+  };
 
   const handleGenerateShareUrl = async () => {
     const base =
@@ -130,21 +197,26 @@ export function StudioHeader({
       setShareError(null);
       setImportDraft("");
       setShareOpen(false);
+      toast.success("Flow imported");
     } catch (err) {
       setShareError(err instanceof Error ? err.message : String(err));
     }
   };
 
   const handleExportQa = () => {
+    setActionMessage(null);
     try {
       const pack = generateQaAutomationPack(doc, { catalog });
       setQaPackPreview(pack);
       onExportQaPack?.(pack);
-      setActionMessage(
-        `QA Pack ready (${pack.vectors.length} vectors, ${pack.brunoFiles.length} Bruno files)`,
-      );
     } catch (err) {
-      setActionMessage(err instanceof Error ? err.message : String(err));
+      setActionMessage({
+        kind: "destructive",
+        title: isAdvanced
+          ? "Could not export QA pack"
+          : "Could not export test pack",
+        description: err instanceof Error ? err.message : String(err),
+      });
     }
   };
 
@@ -154,9 +226,13 @@ export function StudioHeader({
     setActionMessage(null);
     try {
       await onSave(doc);
-      setActionMessage("Saved flow document.");
+      setActionMessage({ kind: "success", title: "Flow document saved" });
     } catch (err) {
-      setActionMessage(err instanceof Error ? err.message : String(err));
+      setActionMessage({
+        kind: "destructive",
+        title: "Could not save flow document",
+        description: err instanceof Error ? err.message : String(err),
+      });
     } finally {
       setSaving(false);
     }
@@ -168,9 +244,13 @@ export function StudioHeader({
     setActionMessage(null);
     try {
       await onPublish(doc);
-      setActionMessage("Published flow document.");
+      setActionMessage({ kind: "success", title: "Flow document published" });
     } catch (err) {
-      setActionMessage(err instanceof Error ? err.message : String(err));
+      setActionMessage({
+        kind: "destructive",
+        title: "Could not publish flow document",
+        description: err instanceof Error ? err.message : String(err),
+      });
     } finally {
       setPublishing(false);
     }
@@ -179,112 +259,308 @@ export function StudioHeader({
   return (
     <header
       className={cn(
-        "flex flex-col gap-2 rounded-xl border border-border bg-card px-4 py-3 shadow-sm",
+        "flex flex-col gap-2 rounded-lg border border-border bg-card px-3 py-2.5",
         className,
       )}
     >
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          {readOnly ? (
-            <h1 className="text-sm font-semibold">{doc.name}</h1>
-          ) : (
-            <Input
-              aria-label="Flow name"
-              value={doc.name}
-              onChange={(e) =>
-                onChangeDocument(
-                  updateDocumentMeta(doc, { name: e.target.value }),
-                )
-              }
-              className="h-8 w-56 max-w-full text-sm font-semibold"
-            />
+      {(backAction || hasParentBreadcrumbs) && (
+        <nav
+          aria-label="Breadcrumb"
+          className="flex flex-wrap items-center gap-1.5 border-b border-border pb-2 text-xs text-muted-foreground"
+        >
+          {backAction && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-8 gap-1 px-2.5 text-xs"
+              onClick={backAction}
+            >
+              <ArrowLeft aria-hidden="true" className="h-3.5 w-3.5" />
+              Back
+            </Button>
           )}
+          {breadcrumbs && breadcrumbs.length > 0 && (
+            <ol className="flex min-w-0 flex-wrap items-center gap-1">
+              {breadcrumbs.map((crumb, index) => {
+                const isLast = index === breadcrumbs.length - 1;
+                return (
+                  <li
+                    key={`${crumb.id}-${index}`}
+                    className="flex min-w-0 items-center gap-1"
+                  >
+                    {index > 0 && (
+                      <ChevronRight
+                        aria-hidden="true"
+                        className="h-3.5 w-3.5 shrink-0 text-muted-foreground"
+                      />
+                    )}
+                    {crumb.onClick && !isLast ? (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-8 max-w-[45vw] truncate px-2 text-xs font-medium text-muted-foreground hover:text-foreground"
+                        onClick={crumb.onClick}
+                      >
+                        {crumb.label}
+                      </Button>
+                    ) : (
+                      <span
+                        aria-current={isLast ? "page" : undefined}
+                        className={cn(
+                          "max-w-[55vw] truncate px-1.5 py-1",
+                          isLast ? "font-semibold text-foreground" : "",
+                        )}
+                      >
+                        {crumb.label}
+                      </span>
+                    )}
+                  </li>
+                );
+              })}
+            </ol>
+          )}
+        </nav>
+      )}
 
-          <details className="relative text-xs text-muted-foreground">
-            <summary className="cursor-pointer rounded-md px-2 py-1.5 hover:bg-muted">
-              Flow details
-            </summary>
-            <dl className="absolute left-0 z-20 mt-1 w-56 max-w-[75vw] space-y-2 rounded-md border border-border bg-popover p-3 shadow-lg">
-              <div>
-                <dt>Flow ID</dt>
-                <dd className="break-all font-mono text-foreground">
-                  {doc.id}
-                </dd>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <h1 className="max-w-full break-words text-base font-semibold tracking-tight text-foreground">
+            {doc.name}
+          </h1>
+
+          <Dialog>
+            <DialogTrigger asChild>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-8 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+              >
+                <Info aria-hidden="true" className="h-3.5 w-3.5" />
+                Flow info
+              </Button>
+            </DialogTrigger>
+            <DialogContent>
+              <DialogHeader>
+                <DialogTitle>Flow details</DialogTitle>
+                <DialogDescription>{doc.name}</DialogDescription>
+              </DialogHeader>
+              <div className="space-y-3 text-sm">
+                {!readOnly && (
+                  <>
+                    <div className="space-y-1">
+                      <Label htmlFor={`${uid}-flow-name-edit`}>Flow name</Label>
+                      <Input
+                        id={`${uid}-flow-name-edit`}
+                        value={doc.name}
+                        onChange={(e) =>
+                          onChangeDocument(
+                            updateDocumentMeta(doc, { name: e.target.value }),
+                          )
+                        }
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label htmlFor={`${uid}-flow-desc-edit`}>
+                        Description
+                      </Label>
+                      <Textarea
+                        id={`${uid}-flow-desc-edit`}
+                        rows={3}
+                        value={doc.description ?? ""}
+                        placeholder="Describe what this flow calculates or decides…"
+                        onChange={(e) =>
+                          onChangeDocument(
+                            updateDocumentMeta(doc, {
+                              description: e.target.value || undefined,
+                            }),
+                          )
+                        }
+                      />
+                    </div>
+                  </>
+                )}
+                <dl className="grid gap-2.5 text-sm text-muted-foreground sm:grid-cols-2">
+                  <div>
+                    <dt className="text-xs font-medium">Version</dt>
+                    <dd className="text-foreground">v{doc.version ?? 1}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-xs font-medium">Timezone</dt>
+                    <dd className="text-foreground">{timezone}</dd>
+                  </div>
+                  {isAdvanced && (
+                    <>
+                      <div className="sm:col-span-2">
+                        <dt className="text-xs font-medium">Flow ID</dt>
+                        <dd className="break-all font-mono text-xs text-foreground">
+                          {doc.id}
+                        </dd>
+                      </div>
+                      <div className="sm:col-span-2">
+                        <dt className="text-xs font-medium">Logic hash</dt>
+                        <dd className="break-all font-mono text-xs text-foreground">
+                          {doc.contract.logicHash}
+                        </dd>
+                      </div>
+                    </>
+                  )}
+                </dl>
               </div>
-              <div>
-                <dt>Version</dt>
-                <dd className="text-foreground">{doc.version ?? 1}</dd>
-              </div>
-              <div>
-                <dt>Logic hash</dt>
-                <dd className="break-all font-mono text-foreground">
-                  {doc.contract.logicHash}
-                </dd>
-              </div>
-            </dl>
-          </details>
+            </DialogContent>
+          </Dialog>
 
           {readOnly && (
-            <Badge variant="warning" className="gap-1 text-[11px]">
-              <Lock className="h-3 w-3" />
+            <Badge
+              variant="secondary"
+              className="min-h-7 gap-1 px-2 text-[11px]"
+            >
+              <Lock aria-hidden="true" className="h-3 w-3" />
               Read-Only
             </Badge>
           )}
+
+          {invalidInputCount > 0 && (
+            <output aria-live="polite" className="inline-flex">
+              <Badge
+                variant="destructive"
+                className="min-h-7 gap-1 px-2.5 font-semibold"
+              >
+                <CircleAlert aria-hidden="true" className="h-3.5 w-3.5" />
+                {pluralize(invalidInputCount, "invalid input")}
+              </Badge>
+            </output>
+          )}
+
+          <Badge
+            variant={errorCount > 0 ? "destructive" : "success"}
+            className="min-h-7 gap-1 px-2.5 font-medium"
+          >
+            {errorCount > 0 ? (
+              <>
+                <CircleAlert aria-hidden="true" className="h-3 w-3" />
+                {pluralize(errorCount, "validation error")}
+              </>
+            ) : (
+              <>
+                <Check aria-hidden="true" className="h-3 w-3" /> No validation
+                errors
+              </>
+            )}
+          </Badge>
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          <div className="flex items-center gap-1 pr-1">
-            <Globe className="h-3.5 w-3.5 text-muted-foreground" />
-            <Label htmlFor={`${uid}-header-tz`} className="sr-only">
-              Flow Timezone
-            </Label>
-            <Select
-              id={`${uid}-header-tz`}
-              value={timezone}
-              disabled={readOnly}
-              searchable
-              searchPlaceholder="Search timezone..."
-              onChange={(e) =>
-                onChangeDocument(
-                  updateDocumentMeta(doc, { timezone: e.target.value }),
-                )
-              }
+          {onOpenCommandPalette && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-8 gap-1.5 px-2.5 text-xs text-muted-foreground hover:text-foreground"
+              onClick={onOpenCommandPalette}
+              aria-label="Search flows, steps, rules, and inputs"
             >
-              {HEADER_TIMEZONES.map((tz) => (
-                <option key={tz} value={tz}>
-                  {tz}
-                </option>
-              ))}
-              {!HEADER_TIMEZONES.some((t) => t === timezone) && (
-                <option value={timezone}>{timezone}</option>
-              )}
-            </Select>
+              <Search aria-hidden="true" className="h-3.5 w-3.5" />
+              <span>Search</span>
+              <Badge
+                variant="secondary"
+                className="px-1.5 py-0 font-mono text-[10px]"
+              >
+                ⌘K
+              </Badge>
+            </Button>
+          )}
+
+          <div className="flex h-8 items-center gap-2 rounded-md border border-border bg-muted/30 px-2.5">
+            <Switch
+              id={`${uid}-advanced-switch`}
+              checked={isAdvanced}
+              onCheckedChange={handleToggleAdvanced}
+              aria-label="Advanced"
+            />
+            <Label
+              htmlFor={`${uid}-advanced-switch`}
+              className="cursor-pointer select-none text-xs font-medium text-foreground"
+            >
+              Advanced
+            </Label>
           </div>
 
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="h-8 px-2"
-            disabled={readOnly || !canUndo}
-            onClick={onUndo}
-            aria-label="Undo"
-          >
-            <Undo2 className="h-3.5 w-3.5" />
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="h-8 px-2"
-            disabled={readOnly || !canRedo}
-            onClick={onRedo}
-            aria-label="Redo"
-          >
-            <Redo2 className="h-3.5 w-3.5" />
-          </Button>
+          {isAdvanced ? (
+            <div className="flex items-center gap-1 pr-0.5">
+              <Globe
+                aria-hidden="true"
+                className="h-3.5 w-3.5 text-muted-foreground"
+              />
+              <Label htmlFor={`${uid}-header-tz`} className="sr-only">
+                Flow Timezone
+              </Label>
+              <Select
+                id={`${uid}-header-tz`}
+                value={timezone}
+                disabled={readOnly}
+                searchable
+                searchPlaceholder="Search timezone..."
+                className="h-8"
+                onChange={(e) =>
+                  onChangeDocument(
+                    updateDocumentMeta(doc, { timezone: e.target.value }),
+                  )
+                }
+              >
+                {HEADER_TIMEZONES.map((tz) => (
+                  <option key={tz} value={tz}>
+                    {tz}
+                  </option>
+                ))}
+                {!HEADER_TIMEZONES.some((t) => t === timezone) && (
+                  <option value={timezone}>{timezone}</option>
+                )}
+              </Select>
+            </div>
+          ) : (
+            <Badge
+              variant="outline"
+              className="h-8 gap-1 px-2.5 font-normal text-muted-foreground"
+              title="Evaluation timezone"
+            >
+              <Globe aria-hidden="true" className="h-3.5 w-3.5" />
+              {timezone}
+            </Badge>
+          )}
 
-          {onAutoLayout && !readOnly && (
+          {!readOnly && (
+            <>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-8 w-8 p-0"
+                disabled={!canUndo}
+                onClick={onUndo}
+                aria-label="Undo"
+                title="Undo"
+              >
+                <Undo2 aria-hidden="true" className="h-3.5 w-3.5" />
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-8 w-8 p-0"
+                disabled={!canRedo}
+                onClick={onRedo}
+                aria-label="Redo"
+                title="Redo"
+              >
+                <Redo2 aria-hidden="true" className="h-3.5 w-3.5" />
+              </Button>
+            </>
+          )}
+
+          {onAutoLayout && !readOnly && isAdvanced && (
             <Button
               type="button"
               size="sm"
@@ -292,32 +568,39 @@ export function StudioHeader({
               className="h-8 px-2.5 text-xs"
               onClick={() => void onAutoLayout()}
             >
-              <LayoutGrid className="mr-1 h-3.5 w-3.5" />
+              <LayoutGrid aria-hidden="true" className="mr-1 h-3.5 w-3.5" />
               Auto-Layout
             </Button>
           )}
 
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="h-8 px-2.5 text-xs"
-            onClick={() => void handleGenerateShareUrl()}
-          >
-            <Link2 className="mr-1 h-3.5 w-3.5" />
-            Share #pako
-          </Button>
-
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="h-8 px-2.5 text-xs"
-            onClick={handleExportQa}
-          >
-            <Download className="mr-1 h-3.5 w-3.5" />
-            Export QA Pack
-          </Button>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-8 gap-1 px-2.5 text-xs"
+              >
+                Export
+                <ChevronDown
+                  aria-hidden="true"
+                  className="h-3.5 w-3.5 text-muted-foreground"
+                />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuItem onSelect={() => void handleGenerateShareUrl()}>
+                <Link2 aria-hidden="true" className="h-3.5 w-3.5" />
+                {isAdvanced ? "Share #pako" : "Copy shareable link"}
+              </DropdownMenuItem>
+              {isAdvanced && (
+                <DropdownMenuItem onSelect={handleExportQa}>
+                  <Download aria-hidden="true" className="h-3.5 w-3.5" />
+                  Export QA Pack
+                </DropdownMenuItem>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
 
           {onSave && (
             <Button
@@ -328,7 +611,7 @@ export function StudioHeader({
               disabled={readOnly || saving}
               onClick={() => void handleSave()}
             >
-              <Save className="mr-1 h-3.5 w-3.5" />
+              <Save aria-hidden="true" className="mr-1 h-3.5 w-3.5" />
               {saving ? "Saving..." : "Save"}
             </Button>
           )}
@@ -341,7 +624,7 @@ export function StudioHeader({
               disabled={readOnly || publishing || errorCount > 0}
               onClick={() => void handlePublish()}
             >
-              <Rocket className="mr-1 h-3.5 w-3.5" />
+              <Rocket aria-hidden="true" className="mr-1 h-3.5 w-3.5" />
               {publishing ? "Publishing..." : "Publish"}
             </Button>
           )}
@@ -349,35 +632,54 @@ export function StudioHeader({
       </div>
 
       {actionMessage && (
-        <div className="flex items-center justify-between rounded bg-muted/40 px-2.5 py-1 text-xs text-foreground">
-          <span>{actionMessage}</span>
-          <button
-            type="button"
-            onClick={() => setActionMessage(null)}
-            className="text-muted-foreground hover:text-foreground"
-          >
-            Dismiss
-          </button>
-        </div>
+        <Alert
+          variant={actionMessage.kind}
+          role={actionMessage.kind === "success" ? "status" : "alert"}
+        >
+          {actionMessage.kind === "success" ? (
+            <CircleCheck aria-hidden="true" />
+          ) : (
+            <CircleAlert aria-hidden="true" />
+          )}
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="min-w-0 break-words">
+              <AlertTitle>{actionMessage.title}</AlertTitle>
+              {actionMessage.description && (
+                <AlertDescription>{actionMessage.description}</AlertDescription>
+              )}
+            </div>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-8"
+              onClick={() => setActionMessage(null)}
+            >
+              Dismiss
+            </Button>
+          </div>
+        </Alert>
       )}
 
       {shareOpen && (
         <div className="flex flex-col gap-2 rounded-md border border-border bg-muted/25 p-2.5 text-xs">
           <div className="flex items-center justify-between gap-2">
             <span className="font-semibold">
-              Shareable Compressed URL (#pako:)
+              {isAdvanced
+                ? "Shareable Compressed URL (#pako:)"
+                : "Shareable flow link"}
             </span>
             <div className="flex items-center gap-2">
               {copiedShare && (
-                <span className="flex items-center gap-1 text-emerald-600">
-                  <Check className="h-3 w-3" /> Copied
+                <span className="flex items-center gap-1 text-muted-foreground">
+                  <Check aria-hidden="true" className="h-3 w-3" /> Copied
                 </span>
               )}
               <Button
                 type="button"
                 size="sm"
                 variant="ghost"
-                className="h-6 px-2 text-xs"
+                className="h-8 px-2 text-xs"
                 onClick={() => setShareOpen(false)}
               >
                 Close
@@ -388,44 +690,48 @@ export function StudioHeader({
             aria-label="Encoded share URL"
             readOnly
             value={shareUrl}
-            className="h-7 font-mono text-[11px]"
+            className="h-8 font-mono text-[11px]"
           />
-          {!readOnly && (
+          {!readOnly && isAdvanced && (
             <div className="flex flex-wrap items-center gap-1.5">
               <Input
                 aria-label="Import #pako URL"
                 value={importDraft}
                 onChange={(e) => setImportDraft(e.target.value)}
                 placeholder="Paste #pako:... URL or fragment to load"
-                className="h-7 flex-1 font-mono text-[11px]"
+                className="h-8 flex-1 font-mono text-[11px]"
               />
               <Button
                 type="button"
                 size="sm"
                 variant="outline"
-                className="h-7 px-2.5 text-xs"
+                className="h-8 px-2.5 text-xs"
                 onClick={handleImportHashUrl}
               >
-                <Upload className="mr-1 h-3 w-3" />
+                <Upload aria-hidden="true" className="mr-1 h-3 w-3" />
                 Load #pako
               </Button>
             </div>
           )}
           {shareError && (
-            <span className="text-xs text-destructive">{shareError}</span>
+            <Alert variant="destructive">
+              <CircleAlert aria-hidden="true" />
+              <AlertTitle>Share link could not be processed</AlertTitle>
+              <AlertDescription>{shareError}</AlertDescription>
+            </Alert>
           )}
         </div>
       )}
 
-      {qaPackPreview && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-emerald-500/30 bg-emerald-500/5 px-3 py-2 text-xs">
+      {qaPackPreview && isAdvanced && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted px-3 py-2 text-xs">
           <div className="flex flex-wrap items-center gap-2">
             <span className="font-semibold">QA Pack Generated:</span>
             <Badge variant="outline">
-              {qaPackPreview.vectors.length} vectors
+              {pluralize(qaPackPreview.vectors.length, "vector")}
             </Badge>
             <Badge variant="outline">
-              {qaPackPreview.brunoFiles.length} .bru files
+              {pluralize(qaPackPreview.brunoFiles.length, ".bru file")}
             </Badge>
             <Badge variant="outline">
               OpenAPI {String(qaPackPreview.openApiSpec.openapi ?? "3.1.0")}
@@ -436,7 +742,7 @@ export function StudioHeader({
             type="button"
             size="sm"
             variant="ghost"
-            className="h-6 px-2 text-xs"
+            className="h-8 px-2 text-xs"
             onClick={() => setQaPackPreview(null)}
           >
             Hide

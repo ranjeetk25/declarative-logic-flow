@@ -117,6 +117,23 @@ export type DerivedExpr =
       endOfDay?: boolean;
       direction?: 1 | -1;
     }
+  | {
+      kind: "nextWeekday";
+      fact: string;
+      weekday: number;
+      occurrence?: number;
+      inclusive?: boolean;
+      timezone?: string;
+      endOfDay?: boolean;
+    }
+  | {
+      kind: "dateBoundary";
+      fact: string;
+      unit: "week" | "month";
+      boundary: "start" | "end";
+      timezone?: string;
+      weekStartsOn?: number;
+    }
   | { kind: "fact"; fact: string }
   | { kind: "const"; value: ScalarPrimitive }
   | { kind: "sum"; inputs: readonly DerivedExpr[] }
@@ -125,7 +142,11 @@ export type DerivedExpr =
       terms: readonly { fact: string; weight: number; defaultValue?: number }[];
     }
   | { kind: "clamp"; expr: DerivedExpr; min: number; max: number }
-  | { kind: "coalesce"; inputs: readonly DerivedExpr[] }
+  | {
+      kind: "coalesce";
+      inputs: readonly DerivedExpr[];
+      mode?: "missing" | "nullish" | "falsy";
+    }
   | {
       kind: "mapValue";
       fact: string;
@@ -247,6 +268,12 @@ export interface SubflowStateNode {
   flowRef: SubflowRef;
   /** Map child input factId -> parent factId or literal value. */
   inputMap?: Readonly<Record<string, string>>;
+  /**
+   * When `true`, child receives ONLY facts explicitly mapped via `inputMap`
+   * (skipping implicit pass-through of parent `db`, `req`, and `derived`).
+   * Defaults to `false` (implicit pass-through).
+   */
+  isolateInputs?: boolean;
   /** Map child exitPort -> parent state id. */
   outputRoutes: Readonly<Record<string, string>>;
   defaultTarget?: string;
@@ -386,6 +413,8 @@ export interface RuleTrace {
   enabled: boolean;
   matched: boolean;
   selected: boolean;
+  /** The rule was bypassed because an earlier rule matched. */
+  skipped?: true;
   leafTraces: readonly LeafTrace[];
 }
 

@@ -54,9 +54,14 @@ test("exports completed spans with request correlation and records public outcom
       },
     },
   });
+  const clock = {
+    nowIso: "2026-11-28T23:45:00.000Z",
+    timezone: "America/Toronto",
+  };
   const result = await runner.execute({
     requestId: "request-123",
     traceId: "12345678901234567890123456789012",
+    clock,
   });
   expect(result.status).not.toBe("error");
   expect(exports).toHaveLength(1);
@@ -78,6 +83,8 @@ test("exports completed spans with request correlation and records public outcom
   ).toBe(true);
   expect(receipts).toHaveLength(1);
   expect(receipts[0]?.outcome).toEqual({ approved: true });
+  expect(result.trace.clock).toEqual(clock);
+  expect(receipts[0]?.trace?.clock).toEqual(result.trace.clock);
 });
 
 test("phase 3 aborts pending effects and stops dispatching after the deadline", async () => {
