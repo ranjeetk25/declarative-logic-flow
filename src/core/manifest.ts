@@ -13,6 +13,7 @@ import {
   type ExecutionTrace,
   type FlowInterfaceSpec,
   LOGIC_SCHEMA_VERSION,
+  type LeafTrace,
   type LogicContractBundle,
   type LogicDocument,
   type LogicGraph,
@@ -36,7 +37,11 @@ function recordFact(
   else if (ns === "derived") derived.add(factId);
   else unknown.add(factId);
 
-  if (catalog && ns !== "derived" && !catalog.facts[factId]) {
+  if (
+    catalog &&
+    ns !== "derived" &&
+    (isForbiddenObjectKey(factId) || !Object.hasOwn(catalog.facts, factId))
+  ) {
     unknown.add(factId);
   }
 }
@@ -116,7 +121,12 @@ export function extractFactManifest(
   };
 
   for (const id of [...db, ...req]) {
-    if (catalog && !catalog.facts[id]) unknown.add(id);
+    if (
+      catalog &&
+      (isForbiddenObjectKey(id) || !Object.hasOwn(catalog.facts, id))
+    ) {
+      unknown.add(id);
+    }
   }
 
   for (const state of Object.values(graph.states)) {
@@ -169,6 +179,20 @@ export function extractFactManifest(
           for (const sourceExpr of Object.values(state.inputMap)) {
             if (factNamespaceOf(sourceExpr)) visitFact(sourceExpr);
           }
+        }
+        break;
+      }
+      case "outcomeChain": {
+        for (const rule of state.initialRules) {
+          walkCondition(rule.when, visitFact);
+          visitOutput(rule.outputExpressions);
+        }
+        for (const tr of state.transitions) {
+          walkCondition(tr.when, visitFact);
+          visitOutput(tr.outputExpressions);
+        }
+        for (const outcome of state.outcomes) {
+          visitOutput(outcome.outputExpressions);
         }
         break;
       }
@@ -536,6 +560,46 @@ function extractDocLocalUsage(
         }
         break;
       }
+      case "outcomeChain": {
+        state.initialRules.forEach((rule, idx) => {
+          const ruleLabel = rule.label?.trim() || humanizeIdentifier(rule.id);
+          const priority = idx + 1;
+          const condFacts = new Set<string>();
+          collectConditionFacts(rule.when, condFacts);
+          for (const f of condFacts) {
+            record(f, "condition", { ruleId: rule.id, ruleLabel, priority });
+          }
+          const exprFacts = new Set<string>();
+          collectOutputExprFacts(rule.outputExpressions, exprFacts);
+          for (const f of exprFacts) {
+            record(f, "expression", { ruleId: rule.id, ruleLabel, priority });
+          }
+        });
+        state.transitions.forEach((tr, idx) => {
+          const ruleLabel = tr.label?.trim() || humanizeIdentifier(tr.id);
+          const priority = tr.priority ?? idx + 1;
+          const condFacts = new Set<string>();
+          collectConditionFacts(tr.when, condFacts);
+          for (const f of condFacts) {
+            record(f, "condition", { ruleId: tr.id, ruleLabel, priority });
+          }
+          const exprFacts = new Set<string>();
+          collectOutputExprFacts(tr.outputExpressions, exprFacts);
+          for (const f of exprFacts) {
+            record(f, "expression", { ruleId: tr.id, ruleLabel, priority });
+          }
+        });
+        for (const outcome of state.outcomes) {
+          const ruleLabel =
+            outcome.label?.trim() || humanizeIdentifier(outcome.id);
+          const exprFacts = new Set<string>();
+          collectOutputExprFacts(outcome.outputExpressions, exprFacts);
+          for (const f of exprFacts) {
+            record(f, "expression", { ruleId: outcome.id, ruleLabel });
+          }
+        }
+        break;
+      }
       case "terminal": {
         const exprFacts = new Set<string>();
         collectOutputExprFacts(state.outputExpressions, exprFacts);
@@ -577,6 +641,17 @@ function expandDerivedFact(
   return out;
 }
 
+function addLeafTraceFacts(
+  leafTraces: readonly LeafTrace[] | undefined,
+  outFacts: Set<string>,
+): void {
+  for (const lt of leafTraces ?? []) {
+    if (lt.fact && lt.fact !== "*" && lt.fact !== "clock.now") {
+      outFacts.add(lt.fact);
+    }
+  }
+}
+
 function collectActiveTraceFacts(
   doc: LogicDocument,
   trace: ExecutionTrace,
@@ -591,24 +666,22 @@ function collectActiveTraceFacts(
       ? states[step.stateId]
       : undefined;
 
-    for (const lt of step.leafTraces ?? []) {
-      if (lt.fact && lt.fact !== "*" && lt.fact !== "clock.now") {
-        outFacts.add(lt.fact);
-      }
-    }
+    addLeafTraceFacts(step.leafTraces, outFacts);
     for (const rt of step.ruleTraces ?? []) {
-      if (rt.skipped) continue;
-      for (const lt of rt.leafTraces) {
-        if (lt.fact && lt.fact !== "*" && lt.fact !== "clock.now") {
-          outFacts.add(lt.fact);
-        }
-      }
+      if (!rt.skipped) addLeafTraceFacts(rt.leafTraces, outFacts);
     }
     for (const rowT of step.rowTraces ?? []) {
-      for (const lt of rowT.cellTraces) {
-        if (lt.fact && lt.fact !== "*" && lt.fact !== "clock.now") {
-          outFacts.add(lt.fact);
-        }
+      addLeafTraceFacts(rowT.cellTraces, outFacts);
+    }
+    if (step.outcomeChainTrace) {
+      for (const rt of step.outcomeChainTrace.initialRuleTraces) {
+        if (!rt.skipped) addLeafTraceFacts(rt.leafTraces, outFacts);
+      }
+      for (const hop of step.outcomeChainTrace.hops) {
+        addLeafTraceFacts(hop.leafTraces, outFacts);
+      }
+      for (const et of step.outcomeChainTrace.evaluatedTransitions) {
+        addLeafTraceFacts(et.leafTraces, outFacts);
       }
     }
 
@@ -650,6 +723,27 @@ function collectActiveTraceFacts(
         } else {
           collectOutputExprFacts(state.defaultOutputExpressions, outFacts);
         }
+        break;
+      }
+      case "outcomeChain": {
+        const ocTrace = step.outcomeChainTrace;
+        if (!ocTrace) break;
+        if (ocTrace.matchedInitialRuleId) {
+          const rule = state.initialRules.find(
+            (r) => r.id === ocTrace.matchedInitialRuleId,
+          );
+          collectOutputExprFacts(rule?.outputExpressions, outFacts);
+        }
+        const firedIds = new Set(ocTrace.hops.map((h) => h.transitionId));
+        for (const tr of state.transitions) {
+          if (firedIds.has(tr.id)) {
+            collectOutputExprFacts(tr.outputExpressions, outFacts);
+          }
+        }
+        const settled = state.outcomes.find(
+          (o) => o.id === ocTrace.finalOutcomeId,
+        );
+        collectOutputExprFacts(settled?.outputExpressions, outFacts);
         break;
       }
       case "terminal": {

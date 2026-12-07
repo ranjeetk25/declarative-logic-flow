@@ -26,12 +26,14 @@ import {
   ArrowUpRight,
   Calculator,
   CheckCircle2,
+  ChevronDown,
   CircleAlert,
   GitBranch,
   Layers,
   LayoutGrid,
   LockKeyhole,
   LockKeyholeOpen,
+  Map as MapIcon,
   Maximize,
   Minus,
   Plus,
@@ -52,11 +54,18 @@ import {
   type LogicStateNode,
   type LogicUiPosition,
   type StaticDiagnostic,
+  describeDerivedExpr,
   extractCompositeFactManifest,
   formatFactLabel,
   humanizeIdentifier,
   resolveSubflowDocument,
 } from "../core";
+import { reconcileCoverageReachability } from "./bulkSuiteWorker";
+import {
+  formatExitPortLabel,
+  formatOutputLabel,
+  formatStateLabel,
+} from "./displayLabels";
 import {
   addState,
   computeFallbackLayeredLayout,
@@ -82,6 +91,12 @@ import {
   SelectTrigger,
   SelectValue,
 } from "./ui/radix-select";
+
+const FIT_VIEW_OPTIONS = {
+  padding: 0.24,
+  minZoom: 0.25,
+  maxZoom: 1.25,
+} as const;
 
 function CanvasControls({
   readOnly,
@@ -124,7 +139,7 @@ function CanvasControls({
         className="h-8 w-8"
         aria-label="Fit view"
         title="Fit view"
-        onClick={() => void fitView({ padding: 0.18 })}
+        onClick={() => void fitView(FIT_VIEW_OPTIONS)}
       >
         <Maximize aria-hidden="true" />
       </Button>
@@ -172,7 +187,7 @@ function AutoFitHandler({
     }
     rafRef.current = window.requestAnimationFrame(() => {
       rafRef.current = null;
-      void fitView({ padding: 0.18 });
+      void fitView(FIT_VIEW_OPTIONS);
     });
   }, [fitView]);
 
@@ -318,12 +333,15 @@ export interface FlowNodeData extends Record<string, unknown> {
   isInitial: boolean;
   isVisited: boolean;
   isDead: boolean;
+  isStaticallyUnreachable: boolean;
+  isConnectable: boolean;
   hits: number | null;
   errorCount: number;
   warnCount: number;
   advancedMode: boolean;
   density: "compact" | "detailed";
   summaryText: string;
+  displayTitle?: string;
   inputCount: number;
   spotlightStatus: "none" | "matched" | "dimmed";
   onOpenSubflow?: () => void;
@@ -363,6 +381,11 @@ const KIND_SPECS: Record<LogicStateNode["kind"], KindVisualSpec> = {
     simpleBadge: "Step",
     Icon: Workflow,
   },
+  outcomeChain: {
+    badge: "OutcomeChain",
+    simpleBadge: "Outcomes",
+    Icon: Layers,
+  },
   terminal: {
     badge: "Terminal",
     simpleBadge: "Outcome",
@@ -370,37 +393,28 @@ const KIND_SPECS: Record<LogicStateNode["kind"], KindVisualSpec> = {
   },
 };
 
-function resolveStateDisplayName(
-  stateId: string,
-  states: Readonly<Record<string, LogicStateNode>>,
-  advancedMode: boolean,
-): string {
-  const target = states[stateId];
-  if (target?.label?.trim()) return target.label.trim();
-  return advancedMode ? stateId : humanizeIdentifier(stateId);
-}
-
 function summarizeStateNode(
   state: LogicStateNode,
   opts: {
     advancedMode: boolean;
-    states: Readonly<Record<string, LogicStateNode>>;
+    doc: LogicDocument;
     catalog?: FactCatalog;
     subflows?: LogicStudioProps["subflows"];
   },
 ): string {
-  const { advancedMode, states, catalog, subflows } = opts;
+  const { advancedMode, doc, catalog, subflows } = opts;
   switch (state.kind) {
     case "branch": {
       const enabledCount = state.rules.filter(
         (r) => r.enabled !== false,
       ).length;
-      const targetName = resolveStateDisplayName(
+      if (!advancedMode) return pluralize(enabledCount, "rule");
+      const targetName = formatStateLabel(
         state.defaultTarget,
-        states,
+        doc,
         advancedMode,
       );
-      return `${pluralize(advancedMode ? state.rules.length : enabledCount, "rule")} → ${targetName}`;
+      return `${pluralize(state.rules.length, "rule")} → ${targetName}`;
     }
     case "decisionTable":
       return advancedMode
@@ -409,6 +423,16 @@ function summarizeStateNode(
     case "compute": {
       if (advancedMode) {
         return `${state.assignments.length} derived → ${state.next}`;
+      }
+      if (state.assignments.length === 1 && state.assignments[0]) {
+        const assign = state.assignments[0];
+        const key = assign.key.startsWith("derived.")
+          ? assign.key
+          : `derived.${assign.key}`;
+        const exprDesc = describeDerivedExpr(assign.expr, catalog, {
+          style: "plain",
+        }).text;
+        return `Calculates ${formatFactLabel(key, catalog)}: ${exprDesc}`;
       }
       const names = state.assignments.slice(0, 2).map((a) => {
         const key = a.key.startsWith("derived.") ? a.key : `derived.${a.key}`;
@@ -433,9 +457,28 @@ function summarizeStateNode(
         childDoc?.name?.trim() || humanizeIdentifier(state.flowRef.flowId);
       return state.stub?.enabled ? `${childName} · Test preview` : childName;
     }
+    case "outcomeChain":
+      return `${pluralize(state.outcomes.length, "outcome")} · ${pluralize(state.transitions.length, "promotion")}`;
     case "terminal": {
       if (advancedMode) {
         return `exitPort: ${state.exitPort}`;
+      }
+      const exprEntries = Object.entries(state.outputExpressions ?? {}).filter(
+        ([k]) =>
+          !k.startsWith("appliedRule.") &&
+          catalog?.facts[k]?.audience !== "diagnostic",
+      );
+      if (exprEntries.length > 0) {
+        const formatted = exprEntries.slice(0, 2).map(([k, expr]) => {
+          const text = describeDerivedExpr(expr, catalog, {
+            style: "plain",
+            outputDefs: doc.interface.outputDefs,
+          }).text;
+          return `${formatOutputLabel(k, doc, catalog)}: ${text}`;
+        });
+        const extra =
+          exprEntries.length > 2 ? ` +${exprEntries.length - 2}` : "";
+        return `${formatted.join(", ")}${extra}`;
       }
       const outputKeys = [
         ...Object.keys(state.output ?? {}),
@@ -443,8 +486,12 @@ function summarizeStateNode(
       ];
       if (outputKeys.length > 0) {
         const visible = outputKeys
-          .filter((k) => !k.startsWith("appliedRule."))
-          .map((k) => formatFactLabel(k, catalog));
+          .filter(
+            (k) =>
+              !k.startsWith("appliedRule.") &&
+              catalog?.facts[k]?.audience !== "diagnostic",
+          )
+          .map((k) => formatOutputLabel(k, doc, catalog));
         if (visible.length > 0) {
           return (
             visible.slice(0, 2).join(", ") +
@@ -452,7 +499,7 @@ function summarizeStateNode(
           );
         }
       }
-      return humanizeIdentifier(state.exitPort);
+      return formatExitPortLabel(state.exitPort, doc);
     }
   }
 }
@@ -465,9 +512,14 @@ function LogicFlowNodeCard({
   const Icon = spec.Icon;
   const badgeLabel = data.advancedMode ? spec.badge : spec.simpleBadge;
   const displayTitle =
+    data.displayTitle ||
     data.state.label?.trim() ||
     (data.advancedMode ? data.stateId : humanizeIdentifier(data.stateId));
   const isCompact = data.density === "compact";
+  const summaryText = data.summaryText.trim();
+  const showSummary =
+    summaryText.length > 0 &&
+    summaryText.toLowerCase() !== displayTitle.trim().toLowerCase();
 
   return (
     <Card
@@ -488,7 +540,11 @@ function LogicFlowNodeCard({
       <Handle
         type="target"
         position={Position.Left}
-        className="!h-2.5 !w-2.5 !border-background !bg-muted-foreground"
+        isConnectable={data.isConnectable}
+        className={cn(
+          "!h-2.5 !w-2.5 !border-background !bg-muted-foreground",
+          !data.isConnectable && "pointer-events-none opacity-40",
+        )}
       />
 
       <div className="flex items-center justify-between gap-1.5">
@@ -522,10 +578,25 @@ function LogicFlowNodeCard({
         <div className="flex shrink-0 items-center gap-1">
           {data.hits !== null && (
             <Badge
-              variant={data.isDead ? "warning" : "success"}
+              variant={
+                data.hits === 0
+                  ? data.isStaticallyUnreachable
+                    ? "destructive"
+                    : "warning"
+                  : "success"
+              }
+              title={
+                data.hits === 0 && !data.isStaticallyUnreachable
+                  ? "0 hits in sampled inputs (Graph-reachable)"
+                  : undefined
+              }
               className="px-1.5 py-0 text-[10px]"
             >
-              {data.isDead ? "Uncovered" : `${data.hits} hits`}
+              {data.hits === 0
+                ? data.isStaticallyUnreachable
+                  ? "Unreachable"
+                  : "0 sampled"
+                : `${data.hits} hits`}
             </Badge>
           )}
           {data.errorCount > 0 && (
@@ -557,15 +628,15 @@ function LogicFlowNodeCard({
         {displayTitle}
       </div>
 
-      {data.advancedMode && !isCompact && (
+      {data.advancedMode && !isCompact && data.stateId !== displayTitle && (
         <div className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground">
           {data.stateId}
         </div>
       )}
 
-      {!isCompact && (
+      {!isCompact && showSummary && (
         <div className="mt-1 line-clamp-2 break-words text-[11px] leading-snug text-muted-foreground [overflow-wrap:anywhere]">
-          {data.summaryText}
+          {summaryText}
         </div>
       )}
 
@@ -595,7 +666,11 @@ function LogicFlowNodeCard({
         <Handle
           type="source"
           position={Position.Right}
-          className="!h-2.5 !w-2.5 !border-background !bg-primary"
+          isConnectable={data.isConnectable}
+          className={cn(
+            "!h-2.5 !w-2.5 !border-background !bg-primary",
+            !data.isConnectable && "pointer-events-none opacity-40",
+          )}
         />
       )}
     </Card>
@@ -703,6 +778,9 @@ export interface FlowCanvasProps {
   onClearSpotlight?: () => void;
   advancedMode?: boolean;
   isVisible?: boolean;
+  defaultShowMinimap?: boolean;
+  /** Use the host's explicit panel height for the canvas. */
+  fitContainer?: boolean;
   className?: string;
 }
 
@@ -743,6 +821,8 @@ export function FlowCanvas({
   onClearSpotlight,
   advancedMode = false,
   isVisible = true,
+  defaultShowMinimap = false,
+  fitContainer = false,
   className,
 }: FlowCanvasProps): React.JSX.Element {
   const uid = React.useId();
@@ -758,10 +838,15 @@ export function FlowCanvas({
   const [layoutPending, setLayoutPending] = React.useState(false);
   const [layoutVersion, setLayoutVersion] = React.useState(0);
   const [canvasLocked, setCanvasLocked] = React.useState(false);
+  const [showMinimap, setShowMinimap] = React.useState(defaultShowMinimap);
   const [nodeDensity, setNodeDensity] = React.useState<"compact" | "detailed">(
     "detailed",
   );
   const [selectedEdgeIds, setSelectedEdgeIds] = React.useState<string[]>([]);
+  const [dragPreview, setDragPreview] = React.useState<{
+    documentId: string;
+    positions: Record<string, LogicUiPosition>;
+  } | null>(null);
 
   const activeSelection = React.useMemo(() => {
     if (controlledSelectedIds !== undefined) {
@@ -856,9 +941,24 @@ export function FlowCanvas({
     doc.logic.states,
   ]);
 
+  const reconciledCoverage = React.useMemo(
+    () => (coverage ? reconcileCoverageReachability(doc, coverage) : null),
+    [doc, coverage],
+  );
+  const staticallyUnreachableSet = React.useMemo(
+    () => new Set(reconciledCoverage?.staticallyUnreachableStates ?? []),
+    [reconciledCoverage],
+  );
+
   const nodes = React.useMemo<FlowCanvasNode[]>(() => {
+    const canConnect = !readOnly && !canvasLocked;
     return Object.entries(doc.logic.states).map(([stateId, state]) => {
-      const pos = doc.ui.positions[stateId] ??
+      const previewPosition =
+        dragPreview?.documentId === doc.id
+          ? dragPreview.positions[stateId]
+          : undefined;
+      const pos = previewPosition ??
+        doc.ui.positions[stateId] ??
         fallbackPositions[stateId] ?? { x: 80, y: 80 };
       const diagCounts = diagCountsByState.get(stateId) ?? {
         errors: 0,
@@ -866,6 +966,7 @@ export function FlowCanvas({
       };
       const hits = coverage ? (coverage.stateHits[stateId] ?? 0) : null;
       const isDead = coverage ? coverage.deadStates.includes(stateId) : false;
+      const isStaticallyUnreachable = staticallyUnreachableSet.has(stateId);
       const stateFactIds = compositeManifest.factsByState[stateId] ?? [];
       const spotlightStatus: FlowNodeData["spotlightStatus"] = spotlightFactId
         ? spotlightMatchedStateIds.has(stateId)
@@ -895,14 +996,17 @@ export function FlowCanvas({
           isInitial: doc.logic.initialState === stateId,
           isVisited: visitedSet.has(stateId),
           isDead,
+          isStaticallyUnreachable,
+          isConnectable: canConnect,
           hits,
           errorCount: diagCounts.errors,
           warnCount: diagCounts.warns,
           advancedMode,
           density: nodeDensity,
+          displayTitle: formatStateLabel(stateId, doc, advancedMode),
           summaryText: summarizeStateNode(state, {
             advancedMode,
-            states: doc.logic.states,
+            doc,
             catalog,
             subflows,
           }),
@@ -913,12 +1017,14 @@ export function FlowCanvas({
       };
     });
   }, [
-    doc.logic.states,
-    doc.logic.initialState,
-    doc.ui.positions,
+    doc,
+    dragPreview,
     fallbackPositions,
     diagCountsByState,
     coverage,
+    staticallyUnreachableSet,
+    readOnly,
+    canvasLocked,
     selectedSet,
     visitedSet,
     compositeManifest.factsByState,
@@ -962,7 +1068,8 @@ export function FlowCanvas({
     for (const e of filtered) {
       const pairKey = `${e.source}->${e.target}`;
       const existing = grouped.get(pairKey);
-      const label = e.label?.trim();
+      const label =
+        !advancedMode && e.isDefault ? "Otherwise" : e.label?.trim();
       if (!existing) {
         grouped.set(pairKey, {
           id: e.id,
@@ -1027,6 +1134,7 @@ export function FlowCanvas({
     });
   }, [
     doc,
+    advancedMode,
     visitedEdges,
     coverage,
     selectedEdgeSet,
@@ -1072,15 +1180,17 @@ export function FlowCanvas({
   const handleNodesChange = React.useCallback(
     (changes: NodeChange<FlowCanvasNode>[]) => {
       const latestDoc = docRef.current;
-      const movedPositions: Record<string, LogicUiPosition> = {};
-      let hasPositionMove = false;
+      const previewPositions: Record<string, LogicUiPosition> = {};
+      const settledPositions: Record<string, LogicUiPosition> = {};
       let hasSelectionChange = false;
       const nextSelected = new Set(activeSelectionRef.current);
 
       for (const change of changes) {
         if (change.type === "position" && change.position) {
-          movedPositions[change.id] = change.position;
-          hasPositionMove = true;
+          const positions = change.dragging
+            ? previewPositions
+            : settledPositions;
+          positions[change.id] = change.position;
         } else if (change.type === "select") {
           hasSelectionChange = true;
           if (change.selected) nextSelected.add(change.id);
@@ -1088,17 +1198,24 @@ export function FlowCanvas({
         }
       }
 
-      if (hasPositionMove && !readOnly) {
-        onChangeDocument(updateStatePositions(latestDoc, movedPositions), {
-          recordHistory: false,
-        });
+      if (!readOnly && !canvasLocked) {
+        if (Object.keys(previewPositions).length > 0) {
+          setDragPreview({
+            documentId: latestDoc.id,
+            positions: previewPositions,
+          });
+        }
+        if (Object.keys(settledPositions).length > 0) {
+          setDragPreview(null);
+          onChangeDocument(updateStatePositions(latestDoc, settledPositions));
+        }
       }
 
       if (hasSelectionChange) {
         emitSelectionList([...nextSelected]);
       }
     },
-    [emitSelectionList, onChangeDocument, readOnly],
+    [canvasLocked, emitSelectionList, onChangeDocument, readOnly],
   );
 
   const handleEdgesChange = React.useCallback((changes: EdgeChange[]) => {
@@ -1236,7 +1353,8 @@ export function FlowCanvas({
   return (
     <Card
       className={cn(
-        "flex min-h-[420px] min-w-0 flex-col gap-0 overflow-hidden py-0",
+        "flex min-w-0 flex-1 flex-col gap-0 overflow-hidden py-0",
+        fitContainer ? "h-full min-h-0" : "h-[calc(100vh-13rem)] min-h-[520px]",
         className,
       )}
     >
@@ -1309,7 +1427,7 @@ export function FlowCanvas({
                 onClick={handleAddState}
               >
                 <Plus className="mr-1 h-3.5 w-3.5" />
-                {advancedMode ? "Add State" : "Add Step"}
+                Add Step
               </Button>
               <Button
                 type="button"
@@ -1383,9 +1501,7 @@ export function FlowCanvas({
           </Badge>
           <p className="break-words text-xs text-muted-foreground [overflow-wrap:anywhere]">
             {evaluationResult.trace.visitedStates
-              .map((id) =>
-                resolveStateDisplayName(id, doc.logic.states, advancedMode),
-              )
+              .map((id) => formatStateLabel(id, doc, advancedMode))
               .join(" → ")}
           </p>
         </div>
@@ -1445,64 +1561,93 @@ export function FlowCanvas({
         </div>
       )}
 
-      {/* Accessible state navigator + multi-select bar (also ensures rich SSR output) */}
-      <div className="flex flex-wrap items-center gap-1 border-b border-border bg-background px-3 py-1.5">
-        <span className="mr-1 text-[11px] text-muted-foreground">
-          {advancedMode
-            ? "States (Shift-click to multi-select):"
-            : "Steps (Shift-click to multi-select):"}
-        </span>
-        {Object.entries(doc.logic.states).map(([stateId, state]) => {
-          const isSelected = selectedSet.has(stateId);
-          const isVisited = visitedSet.has(stateId);
-          const hits = coverage?.stateHits[stateId];
-          const spec = KIND_SPECS[state.kind];
-          const kindLabel = advancedMode ? spec.badge : spec.simpleBadge;
-          const isDimmed =
-            Boolean(spotlightFactId) && !spotlightMatchedStateIds.has(stateId);
-          const isMatched =
-            Boolean(spotlightFactId) && spotlightMatchedStateIds.has(stateId);
-          return (
-            <Button
-              key={stateId}
-              type="button"
-              size="sm"
-              variant={
-                isSelected ? "default" : isVisited ? "secondary" : "outline"
-              }
-              aria-pressed={isSelected}
-              onClick={(e) => toggleMultiSelectState(stateId, e.shiftKey)}
-              className={cn(
-                "h-7 gap-1 px-2",
-                isMatched && "ring-1 ring-primary",
-                isDimmed && "opacity-40",
-              )}
-            >
-              <span>
-                {state.label?.trim() ||
-                  (advancedMode ? stateId : humanizeIdentifier(stateId))}
-              </span>
-              <span className="opacity-70">[{kindLabel}]</span>
-              {isVisited && (
-                <>
-                  <Route className="h-3 w-3" aria-hidden="true" />
-                  <span className="sr-only">Visited</span>
-                </>
-              )}
-              {hits !== undefined && (
-                <span
-                  className="px-0.5 text-[10px] tabular-nums"
-                  aria-label={`${hits} hits`}
-                >
-                  {hits}
-                </span>
-              )}
-            </Button>
-          );
-        })}
-      </div>
+      <details className="group shrink-0 border-b border-border bg-background">
+        <summary className="flex min-h-8 cursor-pointer list-none items-center gap-1.5 px-3 text-xs text-muted-foreground hover:text-foreground focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring [&::-webkit-details-marker]:hidden">
+          <ChevronDown
+            aria-hidden="true"
+            className="h-3.5 w-3.5 -rotate-90 group-open:rotate-0"
+          />
+          {advancedMode ? "Browse states" : "Browse steps"}
+        </summary>
+        <div className="flex max-h-28 flex-wrap items-center gap-1 overflow-auto px-3 pb-2">
+          {!readOnly && (
+            <span className="mr-1 text-[11px] text-muted-foreground">
+              Hold Shift to select multiple.
+            </span>
+          )}
+          {Object.entries(doc.logic.states).map(([stateId, state]) => {
+            const isSelected = selectedSet.has(stateId);
+            const isVisited = visitedSet.has(stateId);
+            const hits = coverage?.stateHits[stateId];
+            const spec = KIND_SPECS[state.kind];
+            const kindLabel = advancedMode ? spec.badge : spec.simpleBadge;
+            const isDimmed =
+              Boolean(spotlightFactId) &&
+              !spotlightMatchedStateIds.has(stateId);
+            const isMatched =
+              Boolean(spotlightFactId) && spotlightMatchedStateIds.has(stateId);
+            const summaryText = summarizeStateNode(state, {
+              advancedMode,
+              doc,
+              catalog,
+              subflows,
+            });
+            return (
+              <Button
+                key={stateId}
+                type="button"
+                size="sm"
+                variant={
+                  isSelected ? "default" : isVisited ? "secondary" : "outline"
+                }
+                title={summaryText}
+                aria-pressed={isSelected}
+                onClick={(e) => toggleMultiSelectState(stateId, e.shiftKey)}
+                className={cn(
+                  "h-7 gap-1 px-2",
+                  isMatched && "ring-1 ring-primary",
+                  isDimmed && "opacity-40",
+                )}
+              >
+                <span>{formatStateLabel(stateId, doc, advancedMode)}</span>
+                <span className="opacity-70">[{kindLabel}]</span>
+                {isVisited && (
+                  <>
+                    <Route className="h-3 w-3" aria-hidden="true" />
+                    <span className="sr-only">Visited</span>
+                  </>
+                )}
+                {hits !== undefined && (
+                  <span
+                    className="px-0.5 text-[10px] tabular-nums"
+                    aria-label={
+                      hits === 0
+                        ? staticallyUnreachableSet.has(stateId)
+                          ? "Unreachable"
+                          : "0 sampled"
+                        : `${hits} hits`
+                    }
+                  >
+                    {hits === 0
+                      ? staticallyUnreachableSet.has(stateId)
+                        ? "Unreachable"
+                        : "0 sampled"
+                      : hits}
+                  </span>
+                )}
+              </Button>
+            );
+          })}
+        </div>
+      </details>
 
-      <div ref={canvasContainerRef} className="relative min-h-0 w-full flex-1">
+      <div
+        ref={canvasContainerRef}
+        className={cn(
+          "relative w-full flex-1",
+          fitContainer ? "min-h-0" : "min-h-[380px]",
+        )}
+      >
         <ReactFlowProvider>
           <ReactFlow<FlowCanvasNode>
             className="!absolute inset-0 bg-background [&_.react-flow__arrowhead]:text-muted-foreground [&_.react-flow__attribution]:bg-background [&_.react-flow__attribution_a]:text-muted-foreground [&_.react-flow__connection-path]:stroke-primary"
@@ -1511,12 +1656,15 @@ export function FlowCanvas({
             nodeTypes={NODE_TYPES}
             edgeTypes={EDGE_TYPES}
             fitView
-            fitViewOptions={{ padding: 0.18 }}
+            fitViewOptions={FIT_VIEW_OPTIONS}
+            minZoom={0.2}
+            maxZoom={1.75}
             zoomOnScroll={false}
             preventScrolling={false}
             nodesDraggable={!readOnly && !canvasLocked}
             nodesConnectable={!readOnly && !canvasLocked}
-            elementsSelectable={!canvasLocked || readOnly}
+            edgesReconnectable={!readOnly && !canvasLocked}
+            deleteKeyCode={null}
             multiSelectionKeyCode="Shift"
             onNodesChange={handleNodesChange}
             onEdgesChange={handleEdgesChange}
@@ -1534,25 +1682,50 @@ export function FlowCanvas({
               position="top-left"
               className="rounded-md border border-border bg-card px-2 py-1 text-xs text-muted-foreground"
             >
-              {readOnly
-                ? "Select a step to inspect it • Shift-click to select multiple"
-                : "Drag nodes to reposition • Connect handles to wire steps"}
+              {readOnly || canvasLocked
+                ? "Select a step to inspect it."
+                : "Select a step to inspect it or drag it to change its position."}
             </Panel>
-            <MiniMap<FlowCanvasNode>
-              zoomable
-              pannable
-              style={{ width: "min(150px, 35%)", height: 80 }}
-              className="overflow-hidden rounded-md border border-border shadow-sm"
-              bgColor="hsl(var(--card))"
-              maskColor="hsl(var(--muted) / 0.75)"
-              maskStrokeColor="hsl(var(--border))"
-              nodeColor={(node) =>
-                node.selected
-                  ? "hsl(var(--primary))"
-                  : "hsl(var(--muted-foreground))"
-              }
-              nodeStrokeColor="hsl(var(--border))"
-            />
+            <Panel
+              position="bottom-right"
+              className="m-3 flex flex-col items-end gap-2"
+            >
+              {showMinimap && (
+                <MiniMap<FlowCanvasNode>
+                  zoomable
+                  pannable
+                  position="bottom-right"
+                  style={{
+                    width: 160,
+                    height: 92,
+                    position: "static",
+                    margin: 0,
+                  }}
+                  className="overflow-hidden rounded-md border border-border shadow-sm"
+                  bgColor="hsl(var(--card))"
+                  maskColor="hsl(var(--muted) / 0.75)"
+                  maskStrokeColor="hsl(var(--border))"
+                  nodeColor={(node) =>
+                    node.selected
+                      ? "hsl(var(--primary))"
+                      : "hsl(var(--muted-foreground))"
+                  }
+                  nodeStrokeColor="hsl(var(--border))"
+                />
+              )}
+              <Button
+                type="button"
+                variant="outline"
+                size="icon"
+                className="h-8 w-8 bg-card shadow-sm"
+                aria-label="Toggle minimap"
+                title="Toggle minimap"
+                aria-pressed={showMinimap}
+                onClick={() => setShowMinimap((prev) => !prev)}
+              >
+                <MapIcon className="h-4 w-4" aria-hidden="true" />
+              </Button>
+            </Panel>
             <CanvasControls
               readOnly={readOnly}
               locked={canvasLocked}

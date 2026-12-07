@@ -1,5 +1,11 @@
+import { isForbiddenObjectKey } from "./canonical";
 import { formatSubflowKey } from "./subflow";
-import type { LogicDocument, LogicGraph, LogicStateNode } from "./types";
+import type {
+  LogicDocument,
+  LogicGraph,
+  LogicStateNode,
+  OutcomeChainStateNode,
+} from "./types";
 
 function escapeLabel(text: string): string {
   return text
@@ -8,15 +14,14 @@ function escapeLabel(text: string): string {
     .trim();
 }
 
-function makeMermaidIdAllocator(): (stateId: string) => string {
+function makeMermaidIdAllocator(): {
+  getId: (stateId: string) => string;
+  reserveSubId: (preferred: string) => string;
+} {
   const map = new Map<string, string>();
   const used = new Set<string>(["__start__"]);
 
-  return (stateId: string): string => {
-    const existing = map.get(stateId);
-    if (existing) return existing;
-
-    const base = `n_${stateId.replace(/[^a-zA-Z0-9_]/g, "_") || "state"}`;
+  const reserveUnique = (base: string): string => {
     let candidate = base;
     let suffix = 2;
     while (used.has(candidate)) {
@@ -24,9 +29,71 @@ function makeMermaidIdAllocator(): (stateId: string) => string {
       suffix++;
     }
     used.add(candidate);
-    map.set(stateId, candidate);
     return candidate;
   };
+
+  return {
+    getId: (stateId: string): string => {
+      const existing = map.get(stateId);
+      if (existing) return existing;
+
+      const base = `n_${stateId.replace(/[^a-zA-Z0-9_]/g, "_") || "state"}`;
+      const candidate = reserveUnique(base);
+      map.set(stateId, candidate);
+      return candidate;
+    },
+    reserveSubId: (preferred: string): string => reserveUnique(preferred),
+  };
+}
+
+function appendOutcomeChainSubgraph(params: {
+  lines: string[];
+  mid: string;
+  stateId: string;
+  state: OutcomeChainStateNode;
+  reserveSubId: (preferred: string) => string;
+}): Map<string, string> {
+  const { lines, mid, stateId, state, reserveSubId } = params;
+  const title = escapeLabel(state.label ?? stateId);
+  lines.push(`  subgraph ${mid}["${escapeLabel(`${title} [outcomeChain]`)}"]`);
+
+  const outcomeMidById = new Map<string, string>();
+  for (const [idx, outcome] of state.outcomes.entries()) {
+    const outMid = reserveSubId(`${mid}_out_${idx}`);
+    outcomeMidById.set(outcome.id, outMid);
+    const baseLabel = outcome.label?.trim() || outcome.id;
+    const outLabel =
+      outcome.id === state.defaultOutcomeId
+        ? `${baseLabel} (default)`
+        : baseLabel;
+    lines.push(`    ${outMid}["${escapeLabel(outLabel)}"]`);
+  }
+
+  for (const tr of state.transitions) {
+    const toOutMid = outcomeMidById.get(tr.to);
+    if (!toOutMid) continue;
+    const rawFromIds =
+      tr.from === "*"
+        ? state.outcomes.filter((o) => o.id !== tr.to).map((o) => o.id)
+        : Array.isArray(tr.from)
+          ? tr.from
+          : [tr.from];
+    const fromIds = [...new Set(rawFromIds)];
+    const parts = [tr.label ?? tr.id];
+    if (tr.stage) parts.push(`[${tr.stage}]`);
+    if (tr.from === "*") parts.push("(*)");
+    if (tr.enabled === false) parts.push("[disabled]");
+    const condLabel = escapeLabel(parts.join(" "));
+    for (const fromId of fromIds) {
+      if (fromId === tr.to) continue;
+      const fromOutMid = outcomeMidById.get(fromId);
+      if (!fromOutMid) continue;
+      lines.push(`    ${fromOutMid} -->|"${condLabel}"| ${toOutMid}`);
+    }
+  }
+
+  lines.push("  end");
+  return outcomeMidById;
 }
 
 function formatNodeDeclaration(
@@ -74,6 +141,9 @@ function formatNodeDeclaration(
       return `  ${mermaidId}[["${escapeLabel(`${title} [subflow] ${refLabel}`)}"]]`;
     }
 
+    case "outcomeChain":
+      return `  ${mermaidId}["${escapeLabel(`${title} [outcomeChain] (${state.outcomes.length} outcomes, ${state.transitions.length} transitions)`)}"]`;
+
     case "terminal":
       return `  ${mermaidId}(("${escapeLabel(`${title} [${state.exitPort}]`)}"))`;
   }
@@ -85,7 +155,7 @@ function formatNodeDeclaration(
  */
 export function flowToMermaid(input: LogicDocument | LogicGraph): string {
   const graph = "logic" in input ? input.logic : input;
-  const getId = makeMermaidIdAllocator();
+  const { getId, reserveSubId } = makeMermaidIdAllocator();
   const lines: string[] = ["flowchart LR"];
 
   const stateEntries = Object.entries(graph.states);
@@ -107,9 +177,23 @@ export function flowToMermaid(input: LogicDocument | LogicGraph): string {
     lines.push(`  __start__ --> ${initMid}`);
   }
 
+  const outcomeMidsByStateId = new Map<string, Map<string, string>>();
   for (const [stateId, state] of stateEntries) {
     const mid = getId(stateId);
-    lines.push(formatNodeDeclaration(mid, stateId, state));
+    if (state.kind === "outcomeChain") {
+      outcomeMidsByStateId.set(
+        stateId,
+        appendOutcomeChainSubgraph({
+          lines,
+          mid,
+          stateId,
+          state,
+          reserveSubId,
+        }),
+      );
+    } else {
+      lines.push(formatNodeDeclaration(mid, stateId, state));
+    }
   }
 
   for (const [stateId, state] of stateEntries) {
@@ -181,6 +265,39 @@ export function flowToMermaid(input: LogicDocument | LogicGraph): string {
           const defMid = ensureTargetId(state.defaultTarget);
           lines.push(`  ${fromMid} -->|"default"| ${defMid}`);
         }
+        break;
+      }
+
+      case "outcomeChain": {
+        const outcomeMids = outcomeMidsByStateId.get(stateId);
+        const routedOutcomeIds = new Set<string>();
+        for (const outcome of state.outcomes) {
+          const routeTarget =
+            state.outputRoutes && Object.hasOwn(state.outputRoutes, outcome.id)
+              ? state.outputRoutes[outcome.id]
+              : outcome.target;
+          if (routeTarget === undefined) continue;
+          routedOutcomeIds.add(outcome.id);
+          const toMid = ensureTargetId(routeTarget);
+          const fromOutMid = outcomeMids?.get(outcome.id) ?? fromMid;
+          lines.push(
+            `  ${fromOutMid} -->|"${escapeLabel(outcome.label?.trim() || outcome.id)}"| ${toMid}`,
+          );
+        }
+        const extraRoutes = Object.entries(state.outputRoutes ?? {}).sort(
+          ([a], [b]) => (a < b ? -1 : a > b ? 1 : 0),
+        );
+        for (const [outcomeId, targetId] of extraRoutes) {
+          if (
+            isForbiddenObjectKey(outcomeId) ||
+            routedOutcomeIds.has(outcomeId)
+          )
+            continue;
+          const toMid = ensureTargetId(targetId);
+          lines.push(`  ${fromMid} -->|"${escapeLabel(outcomeId)}"| ${toMid}`);
+        }
+        const nextMid = ensureTargetId(state.next);
+        lines.push(`  ${fromMid} -->|"next"| ${nextMid}`);
         break;
       }
 

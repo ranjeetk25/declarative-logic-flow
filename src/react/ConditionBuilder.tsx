@@ -1,4 +1,11 @@
-import { Calendar, Layers, Plus, ShieldAlert, Trash2 } from "lucide-react";
+import {
+  Calendar,
+  Info,
+  Layers,
+  Plus,
+  ShieldAlert,
+  Trash2,
+} from "lucide-react";
 import * as React from "react";
 import {
   type ConditionNode,
@@ -37,7 +44,7 @@ const COMMON_TIMEZONES = [
   "Asia/Singapore",
 ] as const;
 
-const OPERATOR_GROUPS: ReadonlyArray<{
+const TECH_OPERATOR_GROUPS: ReadonlyArray<{
   label: string;
   options: ReadonlyArray<{ op: ConditionPredicate["op"]; label: string }>;
 }> = [
@@ -97,6 +104,123 @@ const OPERATOR_GROUPS: ReadonlyArray<{
   },
 ];
 
+function getPlainOperatorLabel(
+  op: ConditionPredicate["op"],
+  valueType?: FactValueType,
+): string {
+  switch (op) {
+    case "any":
+      return "Any value";
+    case "isSet":
+      return "is set";
+    case "isValid":
+      return valueType === "date" ? "has a valid date" : "has a valid value";
+    case "truthy":
+      return valueType === "boolean" ? "is Yes" : "is provided";
+    case "falsy":
+      return valueType === "boolean" ? "is No" : "is not set";
+    case "isNotSet":
+      return "is not set";
+    case "eq":
+      return "is";
+    case "neq":
+      return "is not";
+    case "in":
+      return "is one of";
+    case "notIn":
+      return "is none of";
+    case "gt":
+      return ">";
+    case "gte":
+      return ">=";
+    case "lt":
+      return "<";
+    case "lte":
+      return "<=";
+    case "between":
+      return "between";
+    case "contains":
+      return "contains";
+    case "notContains":
+      return "does not contain";
+    case "startsWith":
+      return "starts with";
+    case "endsWith":
+      return "ends with";
+    case "regex":
+      return "matches pattern";
+    case "containsAny":
+      return "contains any";
+    case "containsAll":
+      return "contains all";
+    case "isEmpty":
+      return "is empty";
+    case "isNotEmpty":
+      return "is not empty";
+    case "relativeOffset":
+      return "relative date offset";
+    case "onCalendarDate":
+      return "on calendar date";
+    case "beforeDate":
+      return "before date";
+    case "afterDate":
+      return "after date";
+    case "dateBetween":
+      return "date between";
+  }
+}
+
+function getOperatorGroups(
+  advancedMode: boolean,
+  valueType?: FactValueType,
+): ReadonlyArray<{
+  label: string;
+  options: ReadonlyArray<{ op: ConditionPredicate["op"]; label: string }>;
+}> {
+  if (advancedMode) return TECH_OPERATOR_GROUPS;
+  return TECH_OPERATOR_GROUPS.map((group) => ({
+    label: group.label,
+    options: group.options.map((opt) => ({
+      op: opt.op,
+      label: getPlainOperatorLabel(opt.op, valueType),
+    })),
+  }));
+}
+
+/**
+ * Accessible info icon button displaying a catalog fact's `description` tooltip
+ * when available; returns `null` when the fact has no description.
+ */
+export function FactDescriptionHint({
+  factId,
+  catalog,
+  className,
+}: {
+  factId?: string;
+  catalog?: FactCatalog;
+  className?: string;
+}): React.JSX.Element | null {
+  const def = factId ? catalog?.facts[factId] : undefined;
+  const desc = def?.description?.trim();
+  if (!factId || !desc) return null;
+  const label = formatFactLabel(factId, catalog);
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      size="icon"
+      aria-label={`About ${label}: ${desc}`}
+      title={desc}
+      className={cn(
+        "h-5 w-5 shrink-0 text-muted-foreground hover:text-foreground",
+        className,
+      )}
+    >
+      <Info className="h-3.5 w-3.5" aria-hidden="true" />
+    </Button>
+  );
+}
+
 // Shared SELECT_CLASS imported from ./ui/select
 
 interface CatalogFactOption {
@@ -108,7 +232,11 @@ interface CatalogFactOption {
 }
 
 function resolveHumanFactGroup(id: string, def?: FactDef): string {
-  if (def?.group) return def.group;
+  if (def?.group) {
+    return /^[\w]+(?:\.[\w]+)+$/.test(def.group)
+      ? humanizeIdentifier(def.group)
+      : def.group;
+  }
   const parts = id.split(".");
   if (parts[0] === "db") {
     return parts.length >= 3 && parts[1]
@@ -691,6 +819,7 @@ export function PredicateEditor({
                   size="sm"
                   type="button"
                   aria-label={`Remove ${String(item)}`}
+                  title={`Remove ${String(item)}`}
                   onClick={() => toggleItem(item)}
                   className="h-auto p-0 ml-0.5 rounded px-1 text-xs hover:bg-background/50"
                 >
@@ -771,11 +900,11 @@ export function PredicateEditor({
       case "isNotSet":
       case "isEmpty":
       case "isNotEmpty":
-        return (
+        return advancedMode ? (
           <Badge variant="outline" className="text-[11px]">
             {value.op === "any" ? "Matches any value" : `Operator: ${value.op}`}
           </Badge>
-        );
+        ) : null;
 
       case "eq":
       case "neq": {
@@ -1208,6 +1337,16 @@ export function PredicateEditor({
   const currentFactUnknown =
     Boolean(value.fact) && !factList.some((f) => f.id === value.fact);
 
+  const operatorGroups = React.useMemo(
+    () => getOperatorGroups(advancedMode, factDef?.valueType),
+    [advancedMode, factDef?.valueType],
+  );
+  const factDisplayTitle = activeFactId
+    ? advancedMode
+      ? `${formatFactLabel(activeFactId, catalog)} (${activeFactId})`
+      : formatFactLabel(activeFactId, catalog)
+    : undefined;
+
   return (
     <div
       className={cn(
@@ -1217,7 +1356,7 @@ export function PredicateEditor({
       )}
     >
       {showFactSelector && (
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1" title={factDisplayTitle}>
           <Label htmlFor={factSelectId} className="sr-only">
             Input
           </Label>
@@ -1270,7 +1409,12 @@ export function PredicateEditor({
               </option>
             )}
           </Select>
+          <FactDescriptionHint factId={activeFactId} catalog={catalog} />
         </div>
+      )}
+
+      {!showFactSelector && (
+        <FactDescriptionHint factId={activeFactId} catalog={catalog} />
       )}
 
       <div className="flex items-center gap-1">
@@ -1286,7 +1430,7 @@ export function PredicateEditor({
           }
           className={SELECT_CLASS}
         >
-          {OPERATOR_GROUPS.map((group) => (
+          {operatorGroups.map((group) => (
             <optgroup key={group.label} label={group.label}>
               {group.options.map((opt) => (
                 <option key={opt.op} value={opt.op}>
@@ -1463,8 +1607,9 @@ export function ConditionBuilder({
                   className="h-7 px-1.5 text-destructive"
                   onClick={onRemove}
                   aria-label="Remove group"
+                  title="Remove group"
                 >
-                  <Trash2 className="h-3.5 w-3.5" />
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                 </Button>
               )}
             </div>
@@ -1537,8 +1682,9 @@ export function ConditionBuilder({
                   className="h-7 px-1.5 text-destructive"
                   onClick={onRemove}
                   aria-label="Remove NOT group"
+                  title="Remove NOT group"
                 >
-                  <Trash2 className="h-3.5 w-3.5" />
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                 </Button>
               )}
             </div>
@@ -1614,8 +1760,9 @@ export function ConditionBuilder({
                 className="h-7 px-1.5 text-destructive"
                 onClick={onRemove}
                 aria-label="Remove condition"
+                title="Remove condition"
               >
-                <Trash2 className="h-3.5 w-3.5" />
+                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
               </Button>
             )}
           </div>

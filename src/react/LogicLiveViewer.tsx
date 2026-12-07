@@ -13,6 +13,8 @@ import { generateExampleSnapshot } from "../contract";
 import {
   type FactSnapshot,
   createShareableLogicDocument,
+  describeRuleAssignments,
+  detectFlowPatterns,
   extractCompositeFactManifest,
   extractFactManifest,
   formatFactLabel,
@@ -20,6 +22,7 @@ import {
   parseToEpochMs,
   redactExecutionTrace,
   redactStaticDiagnostics,
+  resolveEffectiveView,
   summarizeFlowContract,
   toCalendarDateString,
 } from "../core";
@@ -43,10 +46,31 @@ import type {
   StaticDiagnostic,
 } from "../core/types";
 import { DateTimeline } from "./DateTimeline";
+import { DecisionTreeLens } from "./DecisionTreeLens";
 import { FlowCanvas } from "./FlowCanvas";
 import { FlowComposition } from "./FlowComposition";
 import { FlowPurpose } from "./FlowPurpose";
+import { LifecycleMatrixLens } from "./LifecycleMatrixLens";
+import {
+  OutcomeChainEditor,
+  type OutcomeChainEditorProps,
+  OutcomeChainJourneyBanner,
+} from "./OutcomeChainEditor";
+import { PatternViewBar } from "./PatternViewBar";
+import { PivotGrid2DLens } from "./PivotGrid2DLens";
 import { UnifiedStepOutcomeTable } from "./PlaygroundDrawer";
+import { ScorecardLens } from "./ScorecardLens";
+import { WaterfallAndFunnelLens } from "./WaterfallAndFunnelLens";
+import {
+  formatExitPortLabel,
+  formatOutputLabel,
+  formatStateLabel,
+} from "./displayLabels";
+import {
+  getEligiblePatternViews,
+  readSessionViewOverride,
+  writeSessionViewOverride,
+} from "./patternViews";
 import {
   encodeStudioHashUrl,
   formatDeadlineCountdown,
@@ -61,6 +85,7 @@ import {
   extractUnifiedStepRows,
   formatEvaluationErrorMessage,
   formatFactDisplayValue,
+  formatOutcomeDisplayValue,
   isStrictValidNumberInput,
   normalizeTimezoneForDisplay,
   resolveSnapshotFactEntry,
@@ -372,6 +397,7 @@ function TraceStatus({
 
 function DecisionTrace({
   trace,
+  document,
   catalog,
   nodes,
   timezone,
@@ -379,6 +405,7 @@ function DecisionTrace({
   showEvidence = true,
 }: {
   trace: ExecutionTrace;
+  document?: LogicDocument | null;
   catalog: FactCatalog;
   nodes: NonNullable<LogicLiveDetail["explanation"]>["nodes"];
   timezone: string;
@@ -406,7 +433,9 @@ function DecisionTrace({
               <div className="grid min-w-0 gap-1.5">
                 <div className="flex flex-wrap items-center gap-2">
                   <p className="break-words font-medium">
-                    {node?.label ?? labelForKey(step.stateId)}
+                    {document
+                      ? formatStateLabel(step.stateId, document, advancedMode)
+                      : (node?.label ?? labelForKey(step.stateId))}
                   </p>
                   {advancedMode && (
                     <span className="font-mono text-[11px] text-muted-foreground">
@@ -706,8 +735,7 @@ function DataDictionary({
                 )}
                 {fact.audience === "legacy" && (
                   <Badge variant="outline" className="text-[10px]">
-                    {fact.legacyNote ??
-                      "Old system value, not shown to students"}
+                    {fact.legacyNote ?? "Internal output"}
                   </Badge>
                 )}
               </p>
@@ -1104,6 +1132,64 @@ function LiveFlow({
   const verifiedResult =
     result?.trace.logicHash === live.logicHash ? result : null;
 
+  const primaryOutcomeChainStateId = React.useMemo(() => {
+    if (!document) return undefined;
+    if (
+      selectedState &&
+      document.logic.states[selectedState]?.kind === "outcomeChain"
+    ) {
+      return selectedState;
+    }
+    return Object.entries(document.logic.states).find(
+      ([, state]) => state.kind === "outcomeChain",
+    )?.[0];
+  }, [document, selectedState]);
+  const patternViewStateId = selectedState ?? primaryOutcomeChainStateId;
+  const [sessionViewOverride, setSessionViewOverride] = React.useState<
+    string | null
+  >(() => readSessionViewOverride(flowId, patternViewStateId));
+  React.useEffect(() => {
+    setSessionViewOverride(readSessionViewOverride(flowId, patternViewStateId));
+  }, [flowId, patternViewStateId]);
+  const handleSelectSessionView = React.useCallback(
+    (viewId: string) => {
+      setSessionViewOverride(viewId);
+      writeSessionViewOverride(flowId, viewId, patternViewStateId);
+    },
+    [flowId, patternViewStateId],
+  );
+  const effectivePatternView = React.useMemo(() => {
+    if (!document) return null;
+    const detected = detectFlowPatterns(document);
+    const eligibleSpecs = getEligiblePatternViews(
+      document,
+      patternViewStateId,
+      detected,
+    );
+    return resolveEffectiveView({
+      doc: document,
+      stateId: patternViewStateId,
+      sessionOverride: sessionViewOverride,
+      detectedPatterns: detected,
+      eligibleViewIds: new Set(eligibleSpecs.map((spec) => spec.id)),
+    });
+  }, [document, patternViewStateId, sessionViewOverride]);
+  const activeOutcomeChainStep = React.useMemo(() => {
+    if (!verifiedResult) return undefined;
+    return (
+      verifiedResult.trace.steps.find(
+        (step) =>
+          step.stateId === selectedState && Boolean(step.outcomeChainTrace),
+      ) ??
+      verifiedResult.trace.steps.find((step) => Boolean(step.outcomeChainTrace))
+    );
+  }, [selectedState, verifiedResult]);
+  const activeOutcomeChainState = React.useMemo(() => {
+    if (!document || !activeOutcomeChainStep) return undefined;
+    const node = document.logic.states[activeOutcomeChainStep.stateId];
+    return node?.kind === "outcomeChain" ? node : undefined;
+  }, [activeOutcomeChainStep, document]);
+
   const defaultClock = React.useMemo(
     () => getRealTodayClock(document?.timezone ?? catalog.defaultTimezone),
     [document?.timezone, catalog.defaultTimezone],
@@ -1296,7 +1382,7 @@ function LiveFlow({
     legacyOutcomeEntries,
     diagnosticOutcomeEntries,
   } = React.useMemo(() => {
-    if (!verifiedResult) {
+    if (!verifiedResult || !document) {
       return {
         primaryOutcomeEntries: [] as OutcomeDisplayEntry[],
         legacyOutcomeEntries: [] as OutcomeDisplayEntry[],
@@ -1313,21 +1399,27 @@ function LiveFlow({
 
     const handled = new Set<string>();
     for (const out of contract?.primaryOutputs ?? []) {
-      if (Object.hasOwn(verifiedResult.outcome, out.key)) {
+      if (
+        !out.key.startsWith("appliedRule.") &&
+        Object.hasOwn(verifiedResult.outcome, out.key)
+      ) {
         handled.add(out.key);
         primary.push({
           key: out.key,
-          label: out.label || formatFactLabel(out.key, catalog),
+          label: formatOutputLabel(out.key, document, catalog, out.label),
           value: verifiedResult.outcome[out.key],
         });
       }
     }
     for (const out of contract?.legacyOutputs ?? []) {
-      if (Object.hasOwn(verifiedResult.outcome, out.key)) {
+      if (
+        !out.key.startsWith("appliedRule.") &&
+        Object.hasOwn(verifiedResult.outcome, out.key)
+      ) {
         handled.add(out.key);
         legacy.push({
           key: out.key,
-          label: out.label || formatFactLabel(out.key, catalog),
+          label: formatOutputLabel(out.key, document, catalog, out.label),
           value: verifiedResult.outcome[out.key],
           legacyNote: out.legacyNote,
         });
@@ -1338,7 +1430,7 @@ function LiveFlow({
         handled.add(out.key);
         diagnostic.push({
           key: out.key,
-          label: out.label || formatFactLabel(out.key, catalog),
+          label: formatOutputLabel(out.key, document, catalog, out.label),
           value: verifiedResult.outcome[out.key],
         });
       }
@@ -1354,7 +1446,7 @@ function LiveFlow({
       ) {
         diagnostic.push({
           key,
-          label: meta?.label || formatFactLabel(key, catalog),
+          label: formatOutputLabel(key, document, catalog, meta?.label),
           value,
         });
         continue;
@@ -1365,7 +1457,7 @@ function LiveFlow({
       ) {
         legacy.push({
           key,
-          label: meta?.label || formatFactLabel(key, catalog),
+          label: formatOutputLabel(key, document, catalog, meta?.label),
           value,
           legacyNote: meta?.legacyNote ?? catalog.facts[key]?.legacyNote,
         });
@@ -1373,7 +1465,7 @@ function LiveFlow({
       }
       primary.push({
         key,
-        label: meta?.label || formatFactLabel(key, catalog),
+        label: formatOutputLabel(key, document, catalog, meta?.label),
         value,
       });
     }
@@ -1383,7 +1475,7 @@ function LiveFlow({
       legacyOutcomeEntries: legacy,
       diagnosticOutcomeEntries: diagnostic,
     };
-  }, [verifiedResult, contract, catalog]);
+  }, [verifiedResult, contract, catalog, document]);
 
   const hasDateOutputs = React.useMemo(
     () =>
@@ -1841,8 +1933,7 @@ function LiveFlow({
                 <CardContent className="grid gap-3 px-3 pb-3">
                   <output className="block break-words text-base font-semibold leading-6 empty:hidden">
                     {verifiedResult.exitPort
-                      ? (document.interface.exitPorts[verifiedResult.exitPort]
-                          ?.description ?? labelForKey(verifiedResult.exitPort))
+                      ? formatExitPortLabel(verifiedResult.exitPort, document)
                       : null}
                     {advancedMode && verifiedResult.exitPort && (
                       <span className="ml-2 font-mono text-xs font-normal text-muted-foreground">
@@ -1904,9 +1995,10 @@ function LiveFlow({
                                 </>
                               ) : (
                                 <span>
-                                  {formatFactDisplayValue(
+                                  {formatOutcomeDisplayValue(
                                     entry.value,
                                     entry.key,
+                                    document,
                                     catalog,
                                     evalTimezone,
                                   )}
@@ -1933,8 +2025,7 @@ function LiveFlow({
                           className="h-auto w-full justify-between px-1 py-1 text-xs text-muted-foreground hover:text-foreground"
                         >
                           <span>
-                            Legacy system values ({legacyOutcomeEntries.length})
-                            — not shown to students
+                            Technical details ({legacyOutcomeEntries.length})
                           </span>
                         </Button>
                       </CollapsibleTrigger>
@@ -1952,14 +2043,14 @@ function LiveFlow({
                                 </span>
                               )}
                               <Badge variant="outline" className="text-[10px]">
-                                {item.legacyNote ??
-                                  "Old system value, not shown to students"}
+                                {item.legacyNote ?? "Internal output"}
                               </Badge>
                             </div>
                             <span className="font-medium">
-                              {formatFactDisplayValue(
+                              {formatOutcomeDisplayValue(
                                 item.value,
                                 item.key,
+                                document,
                                 catalog,
                                 evalTimezone,
                               )}
@@ -1980,8 +2071,8 @@ function LiveFlow({
                           className="h-auto w-full justify-between px-1 py-1 text-xs text-muted-foreground hover:text-foreground"
                         >
                           <span>
-                            Diagnostic outputs (
-                            {diagnosticOutcomeEntries.length})
+                            Technical details ({diagnosticOutcomeEntries.length}
+                            )
                           </span>
                         </Button>
                       </CollapsibleTrigger>
@@ -1995,9 +2086,10 @@ function LiveFlow({
                               {item.key}
                             </span>
                             <span>
-                              {formatFactDisplayValue(
+                              {formatOutcomeDisplayValue(
                                 item.value,
                                 item.key,
+                                document,
                                 catalog,
                                 evalTimezone,
                               )}
@@ -2037,6 +2129,15 @@ function LiveFlow({
                 />
               )}
 
+              {activeOutcomeChainStep?.outcomeChainTrace && (
+                <OutcomeChainJourneyBanner
+                  state={activeOutcomeChainState}
+                  trace={activeOutcomeChainStep.outcomeChainTrace}
+                  catalog={catalog}
+                  advancedMode={advancedMode}
+                />
+              )}
+
               <UnifiedStepOutcomeTable
                 rows={stepRows}
                 catalog={catalog}
@@ -2050,6 +2151,7 @@ function LiveFlow({
                 <h4 className="text-sm font-semibold">Decision path</h4>
                 <DecisionTrace
                   trace={verifiedResult.trace}
+                  document={document}
                   catalog={catalog}
                   nodes={explanation?.nodes ?? []}
                   timezone={evalTimezone}
@@ -2077,6 +2179,98 @@ function LiveFlow({
             <AccordionTrigger>Business rules</AccordionTrigger>
             <AccordionContent>
               <div className="grid gap-2 pt-2 text-sm">
+                {document && (
+                  <PatternViewBar
+                    doc={document}
+                    stateId={patternViewStateId}
+                    sessionOverride={sessionViewOverride}
+                    onSelectSessionView={handleSelectSessionView}
+                    readOnly
+                    advancedMode={advancedMode}
+                  />
+                )}
+                {document &&
+                  (() => {
+                    const activeLensView = effectivePatternView?.viewId;
+                    if (activeLensView === "pivotGrid2D") {
+                      const targetId =
+                        (patternViewStateId &&
+                        document.logic.states[patternViewStateId]?.kind ===
+                          "decisionTable"
+                          ? patternViewStateId
+                          : Object.entries(document.logic.states).find(
+                              ([, st]) => st.kind === "decisionTable",
+                            )?.[0]) ?? null;
+                      const dtState = targetId
+                        ? document.logic.states[targetId]
+                        : undefined;
+                      if (dtState?.kind === "decisionTable") {
+                        const dtTrace = verifiedResult?.trace.steps.find(
+                          (step) => step.stateId === targetId,
+                        );
+                        return (
+                          <PivotGrid2DLens
+                            state={dtState}
+                            catalog={catalog}
+                            traceStep={dtTrace}
+                            readOnly
+                            advancedMode={advancedMode}
+                          />
+                        );
+                      }
+                    }
+                    if (activeLensView === "lifecycleMatrix") {
+                      return (
+                        <LifecycleMatrixLens
+                          doc={document}
+                          evalResult={verifiedResult ?? undefined}
+                          onTriggerEvent={(event, currState) => {
+                            setCurrentState(currState);
+                            setEventName(event);
+                          }}
+                          readOnly
+                          advancedMode={advancedMode}
+                        />
+                      );
+                    }
+                    if (activeLensView === "scorecard") {
+                      return (
+                        <ScorecardLens
+                          doc={document}
+                          evalResult={verifiedResult ?? undefined}
+                          snapshot={activeResultSnapshot}
+                          catalog={catalog}
+                          advancedMode={advancedMode}
+                        />
+                      );
+                    }
+                    if (
+                      activeLensView === "waterfall" ||
+                      activeLensView === "gatekeeperFunnel"
+                    ) {
+                      return (
+                        <WaterfallAndFunnelLens
+                          doc={document}
+                          mode={activeLensView}
+                          evalResult={verifiedResult ?? undefined}
+                          catalog={catalog}
+                          advancedMode={advancedMode}
+                        />
+                      );
+                    }
+                    if (activeLensView === "decisionTree") {
+                      return (
+                        <DecisionTreeLens
+                          doc={document}
+                          rootStateId={patternViewStateId}
+                          trace={verifiedResult?.trace}
+                          onSelectState={setSelectedState}
+                          advancedMode={advancedMode}
+                        />
+                      );
+                    }
+                    return null;
+                  })()}
                 {explanation.description &&
                   explanation.description !== live.description && (
                     <p className="max-w-prose text-muted-foreground">
@@ -2095,7 +2289,11 @@ function LiveFlow({
                   {explanation.nodes.map((node) => (
                     <div key={node.id} className="grid min-w-0 gap-1 py-2">
                       <h4 className="flex flex-wrap items-baseline gap-2 break-words text-sm font-medium">
-                        <span>{node.label}</span>
+                        <span>
+                          {document
+                            ? formatStateLabel(node.id, document, advancedMode)
+                            : node.label}
+                        </span>
                         {advancedMode && (
                           <span className="font-mono text-[11px] font-normal text-muted-foreground">
                             {node.id}
@@ -2107,34 +2305,95 @@ function LiveFlow({
                           {node.description}
                         </p>
                       )}
+                      {(() => {
+                        const rawState = document?.logic.states[node.id];
+                        if (rawState?.kind !== "outcomeChain") return null;
+                        const chainTrace = verifiedResult?.trace.steps.find(
+                          (step) => step.stateId === node.id,
+                        )?.outcomeChainTrace;
+                        return (
+                          <OutcomeChainEditor
+                            stateId={node.id}
+                            state={rawState}
+                            catalog={catalog}
+                            trace={chainTrace}
+                            activeView={
+                              effectivePatternView?.viewId as OutcomeChainEditorProps["activeView"]
+                            }
+                            readOnly
+                            advancedMode={advancedMode}
+                          />
+                        );
+                      })()}
                       {node.rules.length > 0 && (
                         <ul className="grid gap-1 text-muted-foreground">
-                          {node.rules.map((rule) => (
-                            <li key={rule.id} className="break-words">
-                              {rule.label && (
-                                <strong className="font-medium text-foreground">
-                                  {rule.label} ·{" "}
-                                </strong>
-                              )}
-                              {advancedMode && (
-                                <span className="mr-1.5 font-mono text-[11px]">
-                                  [{rule.id}]
-                                </span>
-                              )}
-                              {rule.when}
-                              {rule.disabled && (
-                                <span className="ml-2 text-xs">Disabled</span>
-                              )}
-                              {rule.target && (
-                                <span className="font-medium text-foreground">
-                                  {" → "}
-                                  {explanation.nodes.find(
-                                    ({ id }) => id === rule.target,
-                                  )?.label ?? labelForKey(rule.target)}
-                                </span>
-                              )}
-                            </li>
-                          ))}
+                          {node.rules.map((rule) => {
+                            const rawState = document?.logic.states[node.id];
+                            const rawRule =
+                              rawState?.kind === "branch"
+                                ? rawState.rules.find((r) => r.id === rule.id)
+                                : rawState?.kind === "decisionTable"
+                                  ? rawState.rows.find((r) => r.id === rule.id)
+                                  : undefined;
+                            const ruleAssignments =
+                              rawRule && document
+                                ? describeRuleAssignments(
+                                    rawRule,
+                                    document,
+                                    catalog,
+                                    {
+                                      style: advancedMode
+                                        ? "technical"
+                                        : "plain",
+                                      outputDefs: document.interface.outputDefs,
+                                    },
+                                  ).filter(
+                                    (assignment) =>
+                                      !assignment.outputKey.startsWith(
+                                        "appliedRule.",
+                                      ),
+                                  )
+                                : [];
+                            return (
+                              <li key={rule.id} className="break-words">
+                                {rule.label && (
+                                  <strong className="font-medium text-foreground">
+                                    {rule.label} ·{" "}
+                                  </strong>
+                                )}
+                                {advancedMode && (
+                                  <span className="mr-1.5 font-mono text-[11px]">
+                                    [{rule.id}]
+                                  </span>
+                                )}
+                                {rule.when}
+                                {ruleAssignments.length > 0 && (
+                                  <span className="ml-1 text-foreground">
+                                    →{" "}
+                                    {ruleAssignments
+                                      .map(
+                                        (a) =>
+                                          `${a.outputLabel}: ${a.valueText}`,
+                                      )
+                                      .join("; ")}
+                                  </span>
+                                )}
+                                {rule.disabled && (
+                                  <span className="ml-2 text-xs">Disabled</span>
+                                )}
+                                {rule.target && (
+                                  <span className="font-medium text-foreground">
+                                    {" → "}
+                                    {formatStateLabel(
+                                      rule.target,
+                                      document,
+                                      advancedMode,
+                                    )}
+                                  </span>
+                                )}
+                              </li>
+                            );
+                          })}
                         </ul>
                       )}
                     </div>
@@ -2352,21 +2611,24 @@ function LiveFlow({
             <AccordionItem value="diagram">
               <AccordionTrigger>Flow diagram</AccordionTrigger>
               <AccordionContent>
-                <FlowCanvas
-                  doc={document}
-                  catalog={catalog}
-                  subflows={display?.subflows}
-                  selectedStateId={selectedState}
-                  onSelectState={setSelectedState}
-                  onChangeDocument={() => {}}
-                  diagnostics={redactStaticDiagnostics(
-                    display.diagnostics,
-                    catalog,
-                  )}
-                  evaluationResult={hasInputErrors ? null : verifiedResult}
-                  advancedMode={advancedMode}
-                  readOnly
-                />
+                <div className="flex min-h-[520px] flex-col">
+                  <FlowCanvas
+                    doc={document}
+                    catalog={catalog}
+                    subflows={display?.subflows}
+                    selectedStateId={selectedState}
+                    onSelectState={setSelectedState}
+                    onChangeDocument={() => {}}
+                    diagnostics={redactStaticDiagnostics(
+                      display.diagnostics,
+                      catalog,
+                    )}
+                    evaluationResult={hasInputErrors ? null : verifiedResult}
+                    advancedMode={advancedMode}
+                    className="h-[calc(100vh-13rem)] min-h-[520px]"
+                    readOnly
+                  />
+                </div>
                 <div className="mt-2 grid justify-items-start gap-2">
                   <Button
                     type="button"
@@ -2406,7 +2668,7 @@ function LiveFlow({
         )}
         {advancedMode && (
           <AccordionItem value="runtime">
-            <AccordionTrigger>Runtime details</AccordionTrigger>
+            <AccordionTrigger>Technical details</AccordionTrigger>
             <AccordionContent>
               <dl className="grid gap-2 pt-2 text-xs sm:grid-cols-2 lg:grid-cols-3">
                 <div>
@@ -2495,7 +2757,7 @@ function LiveFlow({
                       <AccordionTrigger className="break-all">
                         {advancedMode
                           ? `${receipt.executedAt} · ${receipt.traceId} · v${receipt.version} · ${receipt.exitPort ?? "—"}`
-                          : `${receipt.executedAt} · v${receipt.version} · ${receipt.exitPort ? labelForKey(receipt.exitPort) : "—"}`}
+                          : `${receipt.executedAt} · v${receipt.version} · ${receipt.exitPort ? formatExitPortLabel(receipt.exitPort, document) : "—"}`}
                       </AccordionTrigger>
                       <AccordionContent>
                         {advancedMode && (
@@ -2512,6 +2774,7 @@ function LiveFlow({
                         {receipt.trace && (
                           <DecisionTrace
                             trace={redactExecutionTrace(receipt.trace, catalog)}
+                            document={document}
                             catalog={catalog}
                             nodes={explanation?.nodes ?? []}
                             timezone={evalTimezone}

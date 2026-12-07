@@ -380,6 +380,29 @@ function formatSafeFactSummaryLine(
   return parts.join(" ");
 }
 
+function buildPatternRubricLines(): string[] {
+  return [
+    "### Pattern Selection Rubric (4-Question Diagnostic Guide / `recommendFlowPattern`)",
+    "- **Q1 (`waitsForExternalEvent`)**: Does the flow pause for external events across states? -> `lifecycleMatrix` (`step`, view `lifecycleMatrix`).",
+    '- **Q2 (`outputNature`)**: Does it compute `"score_bands"` (weighted/mapped factors feeding threshold bands) -> `scorecard` (`compute` + `branch`/`decisionTable`, view `scorecard`); or `"waterfall_amount"` (sequential arithmetic or additive collection via `decisionTable` `hitPolicy: "COLLECT"` + `collectMode: "sum"`) -> `calculationWaterfall` (view `waterfall`); or `"discrete_decision"` -> continue to Q3.',
+    "- **Q3 (`canOutcomePromoteOrOverride`)**: Can an initial discrete outcome be promoted, demoted, or overridden across chained rules or ordered stages? -> `outcomeChain` (`outcomeChain`, view `outcomeChainFlow`).",
+    '- **Q4 (`ruleShape`)**: For discrete decisions without outcome overrides: `"two_d_matrix"` -> `pivotGrid2D` (`decisionTable`, view `pivotGrid2D`); `"fail_fast_gates"` -> `gatekeeperFunnel` (`branch`, view `gatekeeperFunnel`); `"nested_tree"` -> `decisionTree` (`branch`, view `decisionTree`); `"priority_cascade"` (default) -> `fallbackCascade` (`branch`, view `ladder`).',
+    "",
+    "### UI View Preferences (`ui.preferredView` & `ui.stateViews`)",
+    "- `ui.preferredView` sets the flow-level view ID; `ui.stateViews` (`Record<stateId, viewId>`) sets per-state view overrides.",
+    "- Supported `PatternViewId` values: `standard`, `outcomeChainFlow`, `outcomeChainMatrix`, `outcomeChainSankey`, `pivotGrid2D`, `lifecycleMatrix`, `scorecard`, `waterfall`, `gatekeeperFunnel`, `decisionTree`, `ladder`.",
+    "- `computeLogicHash` ignores `ui` completely (`positions`, `preferredView`, `stateViews`, `notes`, `viewport`), so changing UI view preferences never alters `contract.logicHash`.",
+  ];
+}
+
+function buildStrictSchemaSummaryLines(): string[] {
+  return [
+    '- Top-level keys: `{ id, name, description, timezone, initialState, states }` (`states` is an **array** with `kind` in `["branch", "decisionTable", "terminal", "subflow", "outcomeChain"]`).',
+    '- State fields (required/nullable): `id`, `kind`, `label`, `hitPolicy`, `collectMode` (`"overwrite" | "sum" | "appendArray"`), `inputs`, `rows`, `rules`, `defaultTarget`, `exitPort`, `output`, `flowRef`, `outputRoutes`, `inputMap`, `outcomeKey`, `defaultOutcomeId`, `evaluationMode` (`"chained" | "staged"`), `next`, `outcomes`, `initialRules`, `stages`, `transitions`.',
+    '- `outcomeChain` strict fields: `stages` uses `[{ id, label }]`; `outcomes` uses `[{ id, label, rank, tone, output }]`; `initialRules` uses `[{ id, label, combinator, conditions, outcomeId, output }]`; `transitions` uses `[{ id, label, from, to, stage, priority, combinator, conditions, output }]` (`from` is `string[]`, use `["*"]` for wildcard).',
+  ];
+}
+
 /**
  * Build structured `llms.txt` markdown summarizing endpoints, MCP tools/resources,
  * and the semantic fact catalog (strictly omitting raw SQL tables/columns/jsonPaths).
@@ -442,6 +465,13 @@ export function buildLlmsTxt(
     "- `logic-flow://llms.txt` — Structured `llms.txt` index of endpoints, tools, and semantic facts",
     "- `logic-flow://fact-catalog` — Registered semantic Fact Catalog JSON (SQL mappings omitted)",
     "- `logic-flow://flows/{flowId}` — Read a persisted `LogicDocument` JSON by `flowId`",
+    "",
+    "## State Kinds, OpenAI Strict Format & Pattern Selection",
+    "",
+    '- State node kinds: `branch`, `decisionTable` (supports `collectMode`: `"overwrite" | "sum" | "appendArray"`), `compute`, `step`, `subflow`, `outcomeChain` (initial outcome derivation + `chained`/`staged` transitions), and `terminal`.',
+    ...buildStrictSchemaSummaryLines(),
+    "",
+    ...buildPatternRubricLines(),
     "",
     `## Registered Facts (${facts.length})`,
     "",
@@ -524,7 +554,7 @@ export function buildAgentPromptMarkdown(
     "- Reference ONLY registered semantic `factId`s (`db.*`, `req.*`) or flow-local `derived.*` keys produced by `compute` states.",
     "- NEVER output raw SQL, table names, column names, JSONPaths, or executable JavaScript strings.",
     "- Every non-terminal path must terminate cleanly or pause at a `step` state; include `defaultTarget` / catch-all rows so evaluation is total and unambiguous.",
-    "- `contract.logicHash` is an RFC 8785 canonical SHA-256 hash computed over `logic` (ignoring `ui.positions`); validators recompute/verify it automatically.",
+    "- `contract.logicHash` is an RFC 8785 canonical SHA-256 hash computed over `logic` (`computeLogicHash` ignores `ui`, including `positions`, `preferredView`, and `stateViews`); validators recompute/verify it automatically.",
     "",
     "## Endpoints",
     `- MCP Streamable HTTP: \`POST ${endpointUrl(base, "/mcp")}\``,
@@ -543,12 +573,15 @@ export function buildAgentPromptMarkdown(
     "",
     "### State Node Kinds (`logic.states[stateId]`)",
     "- `branch`: Ordered `rules: [{ id, label?, enabled?, when: ConditionNode, target, output?, effects? }]` + `defaultTarget` + optional `defaultOutput`, `defaultEffects`.",
-    `- \`decisionTable\`: \`{ hitPolicy: "FIRST" | "UNIQUE" | "COLLECT" | "PRIORITY", inputs: string[], rows: [{ id, label?, enabled?, priority?, cells: Record<factId, ConditionPredicate>, target?, output?, effects? }], defaultTarget?, defaultOutput?, defaultEffects? }\`. Omitted cells act as wildcard \`any\`.`,
+    `- \`decisionTable\`: \`{ hitPolicy: "FIRST" | "UNIQUE" | "COLLECT" | "PRIORITY", collectMode?: "overwrite" | "sum" | "appendArray", inputs: string[], rows: [{ id, label?, enabled?, priority?, cells: Record<factId, ConditionPredicate>, target?, output?, effects? }], defaultTarget?, defaultOutput?, defaultEffects? }\`. Omitted cells act as wildcard \`any\`.`,
     "- `compute`: `{ assignments: [{ id, key, expr: DerivedExpr }], next }`. `DerivedExpr` supports `fact`, `const`, `sum`, `weightedSum`, `clamp`, `coalesce`, `mapValue`, `dateDiff`, `dateAdd`, `nextWeekday`, and `dateBoundary`. `coalesce` supports `missing`, `nullish`, and `falsy` modes. `nextWeekday` accepts a fact, weekday (Sunday = 0), optional occurrence, inclusive, timezone, and endOfDay. `dateBoundary` accepts a fact, unit (week or month), boundary (start or end), optional timezone and weekStartsOn.",
     "- Branch rules, decision rows, transitions, and terminals accept an `outputExpressions` object keyed by outcome field. Branch, decision, and step defaults use `defaultOutputExpressions`. Use `truthy` and `falsy` for raw JavaScript truthiness and `isValid` to check a catalog fact's value type.",
     `- \`step\`: Interactive wait state \`{ screen?, transitions: [{ id, label?, event, when?, target, output?, effects? }], defaultOutput?, defaultEffects? }\`. Halts with \`status: "waiting_for_event"\` until resumed with \`currentState\` + \`event\`.`,
     "- `subflow`: Invokes a child flow `{ flowRef: { flowId, version?, pinnedLogicHash? }, inputMap?, outputRoutes: Record<exitPort, targetStateId>, defaultTarget?, stub? }`.",
+    `- \`outcomeChain\`: Outcome derivation & promotion/override chain \`{ outcomeKey, initialOutcomeKey?, outcomes: [{ id, label?, description?, rank?, tone?, output?, outputExpressions?, effects?, target? }], initialSource?: "rules" | "existingOutcome", initialRules: [{ id, label?, enabled?, when, outcomeId, output?, outputExpressions?, effects? }], defaultOutcomeId, evaluationMode: "chained" | "staged", visitPolicy?: "noRevisit" | "allowRevisit", maxHops?, stages?: [{ id, label?, description? }], transitions: [{ id, label?, enabled?, from: string | string[] | "*", to, stage?, priority?, direction?: "promote" | "demote" | "lateral" | "override", onlyIfInitialIn?, when, output?, outputExpressions?, effects? }], outputRoutes?, next }\`.`,
     "- `terminal`: `{ exitPort, output?, effects? }`.",
+    "",
+    ...buildPatternRubricLines(),
     "",
     "### Minimal Canonical Example",
     "```json",
@@ -604,8 +637,7 @@ export function buildAgentPromptMarkdown(
     "## 2. OpenAI Strict Format Option (`getOpenAiStrictJsonSchema`)",
     "",
     "When authoring inside OpenAI Strict Structured Outputs (`additionalProperties: false`, bounded depth, all keys required/nullable), emit the flat strict representation instead of `Record<string, ...>` maps:",
-    "- Top-level keys: `{ id, name, description, timezone, initialState, states }`.",
-    `- \`states\` is an **array** of state objects (\`kind\` in \`["branch", "decisionTable", "terminal", "subflow"]\`) with nullable fields: \`id\`, \`kind\`, \`label\`, \`hitPolicy\`, \`inputs\`, \`rows\`, \`rules\`, \`defaultTarget\`, \`exitPort\`, \`output\`, \`flowRef\`, \`outputRoutes\`, \`inputMap\`.`,
+    ...buildStrictSchemaSummaryLines(),
     "- Key-value maps use arrays of pairs: `output` uses `[{ key, value }]` (scalar values), `outputRoutes` and `inputMap` use `[{ key, value }]` (string pairs), `flowRef` uses `{ flowId, version, pinnedLogicHash }`, and `decisionTable` `cells` use `[{ fact, predicate }]`.",
     `- Each \`rule\` uses \`{ id, label, combinator: "all" | "anyGroup", conditions: Predicate[], target }\`.`,
     "- Each `predicate` is a flat object requiring `op`, `fact`, `value`, `values` (for `in`/`notIn`), `min`, `max`, `unit`, `mode`, `date`, `timezone` (unused fields set to `null`).",

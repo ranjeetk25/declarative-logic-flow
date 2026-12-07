@@ -12,6 +12,7 @@ import {
   toCalendarDateString,
 } from "./dates";
 import { Redacted } from "./observability";
+import { evaluateOutcomeChainState } from "./outcomeChain";
 import { INVALID_REGEX_MESSAGE, compileSafeRegex } from "./safeRegex";
 import { formatSubflowKey, resolveSubflowDocument } from "./subflow";
 import {
@@ -905,6 +906,82 @@ function appendEffects(
   }
 }
 
+type CollectMode = "overwrite" | "sum" | "appendArray";
+
+function applyCollectValue(
+  target: Record<string, unknown>,
+  key: string,
+  value: unknown,
+  mode: CollectMode,
+  stateId: string,
+): void {
+  if (isForbiddenObjectKey(key)) return;
+  if (mode === "overwrite") {
+    target[key] = value;
+    return;
+  }
+  if (mode === "sum") {
+    if (typeof value !== "number" || !Number.isFinite(value)) {
+      throw new Error(
+        `DecisionTable "${stateId}" collectMode "sum" requires finite numeric output for "${key}".`,
+      );
+    }
+    const existing = Object.hasOwn(target, key) ? target[key] : undefined;
+    if (
+      existing !== undefined &&
+      (typeof existing !== "number" || !Number.isFinite(existing))
+    ) {
+      throw new Error(
+        `DecisionTable "${stateId}" collectMode "sum" requires finite numeric existing value for "${key}".`,
+      );
+    }
+    target[key] = (existing ?? 0) + value;
+    return;
+  }
+  const base = Array.isArray(target[key])
+    ? [...(target[key] as unknown[])]
+    : Object.hasOwn(target, key) && target[key] !== undefined
+      ? [target[key]]
+      : [];
+  if (Array.isArray(value)) {
+    base.push(...value);
+  } else {
+    base.push(value);
+  }
+  target[key] = base;
+}
+
+function mergeCollectOutput(
+  target: Record<string, unknown>,
+  patch: Readonly<Record<string, unknown>> | undefined,
+  mode: CollectMode,
+  stateId: string,
+): void {
+  if (!patch) return;
+  for (const [k, v] of Object.entries(patch)) {
+    applyCollectValue(target, k, v, mode, stateId);
+  }
+}
+
+function mergeCollectOutputExpressions(
+  target: Record<string, unknown>,
+  expressions: Readonly<Record<string, DerivedExpr>> | undefined,
+  ctx: EvaluateConditionContext,
+  mode: CollectMode,
+  stateId: string,
+): void {
+  for (const [key, expr] of Object.entries(expressions ?? {})) {
+    if (isForbiddenObjectKey(key)) continue;
+    applyCollectValue(
+      target,
+      key,
+      evaluateDerivedExpr(expr, ctx),
+      mode,
+      stateId,
+    );
+  }
+}
+
 interface InternalFlowState {
   subflowDepth: number;
   callStack: ReadonlySet<string>;
@@ -1207,10 +1284,22 @@ function evaluateFlowInternal(
             appendEffects(effects, state.defaultEffects);
             nextState = state.defaultTarget;
           } else if (state.hitPolicy === "COLLECT") {
+            const collectMode = state.collectMode ?? "overwrite";
             for (const entry of matchedEntries) {
               entry.trace.selected = true;
-              mergeOutput(outcome, entry.row.output);
-              mergeOutputExpressions(outcome, entry.row.outputExpressions, ctx);
+              mergeCollectOutput(
+                outcome,
+                entry.row.output,
+                collectMode,
+                currentStateId,
+              );
+              mergeCollectOutputExpressions(
+                outcome,
+                entry.row.outputExpressions,
+                ctx,
+                collectMode,
+                currentStateId,
+              );
               appendEffects(effects, entry.row.effects);
             }
             selectedRowIds = matchedEntries.map((e) => e.row.id);
@@ -1605,6 +1694,20 @@ function evaluateFlowInternal(
             subflowTrace: childResult.trace,
           });
           currentStateId = nextState;
+          break;
+        }
+
+        case "outcomeChain": {
+          const res = evaluateOutcomeChainState({
+            stateId: currentStateId,
+            state,
+            ctx,
+            outcome,
+            effects,
+            deps: { evaluateCondition, evaluateDerivedExpr },
+          });
+          steps.push(res.step);
+          currentStateId = res.nextState;
           break;
         }
 

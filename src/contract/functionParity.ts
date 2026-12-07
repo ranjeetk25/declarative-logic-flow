@@ -194,6 +194,14 @@ function* matchedRuleIds(trace: ExecutionTrace): Iterable<string> {
   for (const step of trace.steps) {
     if (step.matchedRuleId !== undefined) yield step.matchedRuleId;
     if (step.matchedRowIds) yield* step.matchedRowIds;
+    if (step.outcomeChainTrace) {
+      if (step.outcomeChainTrace.matchedInitialRuleId !== undefined) {
+        yield step.outcomeChainTrace.matchedInitialRuleId;
+      }
+      for (const hop of step.outcomeChainTrace.hops) {
+        yield hop.transitionId;
+      }
+    }
     if (step.subflowTrace) yield* matchedRuleIds(step.subflowTrace);
   }
 }
@@ -229,6 +237,10 @@ export async function compareFlowParity<Reference>(
       case "step":
         for (const transition of state.transitions)
           ruleHits.set(transition.id, 0);
+        break;
+      case "outcomeChain":
+        for (const rule of state.initialRules) ruleHits.set(rule.id, 0);
+        for (const tr of state.transitions) ruleHits.set(tr.id, 0);
         break;
     }
   }

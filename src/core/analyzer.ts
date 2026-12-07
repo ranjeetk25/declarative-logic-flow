@@ -1,5 +1,7 @@
 import { type FactCatalog, factNamespaceOf } from "./catalog";
 import { calendarDateToDayNumber, toCalendarDateString } from "./dates";
+import { collectStateTargets } from "./graphTopology";
+import { analyzeOutcomeChainState } from "./outcomeChainAnalyzer";
 import { INVALID_REGEX_MESSAGE, compileSafeRegex } from "./safeRegex";
 import { formatSubflowKey, resolveSubflowDocument } from "./subflow";
 import {
@@ -29,63 +31,11 @@ const OTHER_SENTINEL = "__logic_flow_other__";
 // ============================================================================
 
 function getAllDeclaredTargets(state: LogicStateNode): string[] {
-  switch (state.kind) {
-    case "branch":
-      return [...state.rules.map((r) => r.target), state.defaultTarget];
-    case "decisionTable": {
-      const out: string[] = [];
-      for (const row of state.rows) {
-        if (row.target !== undefined) out.push(row.target);
-      }
-      if (state.defaultTarget !== undefined) out.push(state.defaultTarget);
-      return out;
-    }
-    case "compute":
-      return [state.next];
-    case "step":
-      return state.transitions.map((t) => t.target);
-    case "subflow": {
-      const out = Object.values(state.outputRoutes);
-      if (state.defaultTarget !== undefined) out.push(state.defaultTarget);
-      return out;
-    }
-    case "terminal":
-      return [];
-  }
+  return collectStateTargets(state, { includeDisabled: true });
 }
 
 function getRuntimeTargets(state: LogicStateNode): string[] {
-  switch (state.kind) {
-    case "branch": {
-      const out: string[] = [];
-      for (const rule of state.rules) {
-        if (rule.enabled !== false) out.push(rule.target);
-      }
-      out.push(state.defaultTarget);
-      return out;
-    }
-    case "decisionTable": {
-      const out: string[] = [];
-      for (const row of state.rows) {
-        if (row.enabled !== false && row.target !== undefined) {
-          out.push(row.target);
-        }
-      }
-      if (state.defaultTarget !== undefined) out.push(state.defaultTarget);
-      return out;
-    }
-    case "compute":
-      return [state.next];
-    case "step":
-      return state.transitions.map((t) => t.target);
-    case "subflow": {
-      const out = Object.values(state.outputRoutes);
-      if (state.defaultTarget !== undefined) out.push(state.defaultTarget);
-      return out;
-    }
-    case "terminal":
-      return [];
-  }
+  return collectStateTargets(state, { includeDisabled: false });
 }
 
 function walkConditionPredicates(
@@ -2016,6 +1966,23 @@ export function analyzeLogicDocument(
             }
           }
           break;
+        case "outcomeChain":
+          for (const outcomeDef of state.outcomes) {
+            checkOutput(outcomeDef.outputExpressions);
+          }
+          for (const rule of state.initialRules) {
+            checkOutput(rule.outputExpressions);
+            walkConditionPredicates(rule.when, (pred) =>
+              checkPredicateCatalog(pred, stateId, { ruleId: rule.id }),
+            );
+          }
+          for (const tr of state.transitions) {
+            checkOutput(tr.outputExpressions);
+            walkConditionPredicates(tr.when, (pred) =>
+              checkPredicateCatalog(pred, stateId, { ruleId: tr.id }),
+            );
+          }
+          break;
         case "terminal":
           checkOutput(state.outputExpressions);
           break;
@@ -2035,6 +2002,15 @@ export function analyzeLogicDocument(
       analyzeDecisionTable(stateId, state, catalog, diagnostics);
     } else if (state.kind === "branch") {
       diagnostics.push(...analyzeBranchStateRules(stateId, state, catalog));
+    } else if (state.kind === "outcomeChain") {
+      diagnostics.push(
+        ...analyzeOutcomeChainState(
+          stateId,
+          state,
+          catalog,
+          analyzeBranchStateRules,
+        ),
+      );
     }
   }
 
@@ -3022,5 +2998,44 @@ export function analyzeBranchStateRules(
     throw err;
   }
 
+  return diagnostics;
+}
+
+/**
+ * Detect distinct flow IDs that share the same normalized display name so
+ * Studio users can disambiguate flows without colliding in pickers.
+ */
+export function detectDuplicateFlowNames(
+  docs: readonly Pick<LogicDocument, "id" | "name">[],
+): StaticDiagnostic[] {
+  const byNormalizedName = new Map<
+    string,
+    { displayName: string; flowIds: string[] }
+  >();
+
+  for (const doc of docs) {
+    const collapsed = doc.name.trim().replace(/\s+/g, " ");
+    const normalized = collapsed.toLowerCase();
+    if (!normalized) continue;
+
+    let entry = byNormalizedName.get(normalized);
+    if (!entry) {
+      entry = { displayName: collapsed, flowIds: [] };
+      byNormalizedName.set(normalized, entry);
+    }
+    if (!entry.flowIds.includes(doc.id)) {
+      entry.flowIds.push(doc.id);
+    }
+  }
+
+  const diagnostics: StaticDiagnostic[] = [];
+  for (const { displayName, flowIds } of byNormalizedName.values()) {
+    if (flowIds.length < 2) continue;
+    diagnostics.push({
+      severity: "warn",
+      code: "DUPLICATE_FLOW_NAME",
+      message: `Multiple flows share the display name "${displayName}" (${flowIds.join(", ")}). Use distinct flow names so users can tell them apart.`,
+    });
+  }
   return diagnostics;
 }

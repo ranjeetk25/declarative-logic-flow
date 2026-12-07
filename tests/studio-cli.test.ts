@@ -65,7 +65,7 @@ test("Studio workspace lists flow files and saves only with the current revision
     try {
       expect(
         await (await fetch(`${singleServer.url}/document.json`)).json(),
-      ).toEqual({ flow, catalog });
+      ).toEqual({ flow, catalog, writable: false });
     } finally {
       await singleServer.close();
     }

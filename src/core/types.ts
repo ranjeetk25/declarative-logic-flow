@@ -173,6 +173,54 @@ export interface DeclarativeEffect {
   idempotencyKey?: string;
 }
 
+export interface LogicChangelogEntry {
+  version?: number | string;
+  date?: string;
+  author?: string;
+  summary: string;
+}
+
+export interface LogicDocumentMeta {
+  owner?: string;
+  approvedBy?: string;
+  approvedAt?: string;
+  /** Logic hash recorded when approval was granted. */
+  approvedLogicHash?: string;
+  approvedTimezone?: string | null;
+  approvedCatalogVersion?: string;
+  /** Current service revision, when supplied by the host. */
+  sourceRevision?: string;
+  changelog?: string | readonly LogicChangelogEntry[];
+  source?: string;
+  hidden?: boolean;
+  tags?: readonly string[];
+  [key: string]: unknown;
+}
+
+export interface LogicNodeMeta {
+  source?: string;
+  description?: string;
+  [key: string]: unknown;
+}
+
+export interface FlowOutputDef {
+  label?: string;
+  description?: string;
+  valueType?:
+    | "enum"
+    | "string"
+    | "number"
+    | "boolean"
+    | "date"
+    | "string[]"
+    | "object";
+  allowedValues?: readonly {
+    value: ScalarPrimitive;
+    label: string;
+    deprecated?: boolean;
+  }[];
+}
+
 export interface BranchRule<
   Output extends Readonly<Record<string, unknown>> = Readonly<
     Record<string, unknown>
@@ -186,6 +234,7 @@ export interface BranchRule<
   output?: Output;
   outputExpressions?: Readonly<Record<string, DerivedExpr>>;
   effects?: readonly DeclarativeEffect[];
+  meta?: LogicNodeMeta;
 }
 
 export interface DecisionTableRow {
@@ -199,6 +248,7 @@ export interface DecisionTableRow {
   output?: Readonly<Record<string, unknown>>;
   outputExpressions?: Readonly<Record<string, DerivedExpr>>;
   effects?: readonly DeclarativeEffect[];
+  meta?: LogicNodeMeta;
 }
 
 export interface StepTransition {
@@ -210,6 +260,7 @@ export interface StepTransition {
   output?: Readonly<Record<string, unknown>>;
   outputExpressions?: Readonly<Record<string, DerivedExpr>>;
   effects?: readonly DeclarativeEffect[];
+  meta?: LogicNodeMeta;
 }
 
 export interface SubflowRef {
@@ -222,6 +273,7 @@ export interface BranchStateNode {
   kind: "branch";
   label?: string;
   description?: string;
+  meta?: LogicNodeMeta;
   rules: readonly BranchRule[];
   defaultTarget: string;
   defaultOutput?: Readonly<Record<string, unknown>>;
@@ -229,11 +281,116 @@ export interface BranchStateNode {
   defaultEffects?: readonly DeclarativeEffect[];
 }
 
+export const MAX_OUTCOME_HOPS = 16 as const;
+
+export type OutcomeTone =
+  | "neutral"
+  | "info"
+  | "success"
+  | "warning"
+  | "destructive";
+
+export type OutcomeTransitionDirection =
+  | "promote"
+  | "demote"
+  | "lateral"
+  | "override";
+
+export interface OutcomeDef {
+  id: string;
+  label?: string;
+  description?: string;
+  /** Rank/order (e.g., 1..6); used for matrix/map ordering and inferring promote vs demote. */
+  rank?: number;
+  tone?: OutcomeTone;
+  /** Baseline static/derived outputs emitted when this outcome is the FINAL settled outcome. */
+  output?: Readonly<Record<string, unknown>>;
+  outputExpressions?: Readonly<Record<string, DerivedExpr>>;
+  effects?: readonly DeclarativeEffect[];
+  /** Optional per-outcome next state override after settling. */
+  target?: string;
+  meta?: LogicNodeMeta;
+}
+
+export interface OutcomeDerivationRule {
+  id: string;
+  label?: string;
+  enabled?: boolean;
+  when: ConditionNode;
+  outcomeId: string;
+  output?: Readonly<Record<string, unknown>>;
+  outputExpressions?: Readonly<Record<string, DerivedExpr>>;
+  effects?: readonly DeclarativeEffect[];
+  meta?: LogicNodeMeta;
+}
+
+export interface OutcomeStageDef {
+  id: string;
+  label?: string;
+  description?: string;
+  meta?: LogicNodeMeta;
+}
+
+export interface OutcomeTransition {
+  id: string;
+  label?: string;
+  enabled?: boolean;
+  /** Source outcome ID(s), or "*" for any current outcome. */
+  from: string | readonly string[];
+  to: string;
+  /** Used in evaluationMode === "staged"; optional grouping tag in "chained". */
+  stage?: string;
+  /** Higher priority runs first; ties break by array order. */
+  priority?: number;
+  /** Optional explicit direction badge; inferred from OutcomeDef.rank if omitted. */
+  direction?: OutcomeTransitionDirection;
+  /** Optional guard restricting transition to entities whose initial outcome is in this set. */
+  onlyIfInitialIn?: readonly string[];
+  when: ConditionNode;
+  output?: Readonly<Record<string, unknown>>;
+  outputExpressions?: Readonly<Record<string, DerivedExpr>>;
+  effects?: readonly DeclarativeEffect[];
+  meta?: LogicNodeMeta;
+}
+
+export interface OutcomeChainStateNode {
+  kind: "outcomeChain";
+  label?: string;
+  description?: string;
+  meta?: LogicNodeMeta;
+  /** Output key where the final settled outcome ID is written. */
+  outcomeKey: string;
+  /** Optional output key also recording the pre-promotion initial outcome ID. */
+  initialOutcomeKey?: string;
+  outcomes: readonly OutcomeDef[];
+  /**
+   * "rules" (default): run initialRules -> defaultOutcomeId.
+   * "existingOutcome": start from outcome[outcomeKey] if already set by an earlier state, else rules/default.
+   */
+  initialSource?: "rules" | "existingOutcome";
+  initialRules: readonly OutcomeDerivationRule[];
+  defaultOutcomeId: string;
+  evaluationMode: "chained" | "staged";
+  /**
+   * Default: "noRevisit" in "chained" mode (guarantees termination in <= |outcomes| hops);
+   * "allowRevisit" in "staged" mode (stages execute once in order so intentional later overrides work).
+   */
+  visitPolicy?: "noRevisit" | "allowRevisit";
+  maxHops?: number;
+  stages?: readonly OutcomeStageDef[];
+  transitions: readonly OutcomeTransition[];
+  /** Optional per-final-outcome next state routing; falls back to OutcomeDef.target then `next`. */
+  outputRoutes?: Readonly<Record<string, string>>;
+  next: string;
+}
+
 export interface DecisionTableStateNode {
   kind: "decisionTable";
   label?: string;
   description?: string;
+  meta?: LogicNodeMeta;
   hitPolicy: HitPolicy;
+  collectMode?: "overwrite" | "sum" | "appendArray";
   inputs: readonly string[];
   rows: readonly DecisionTableRow[];
   defaultTarget?: string;
@@ -246,6 +403,7 @@ export interface ComputeStateNode {
   kind: "compute";
   label?: string;
   description?: string;
+  meta?: LogicNodeMeta;
   assignments: readonly { id: string; key: string; expr: DerivedExpr }[];
   next: string;
 }
@@ -254,6 +412,7 @@ export interface StepStateNode {
   kind: "step";
   label?: string;
   description?: string;
+  meta?: LogicNodeMeta;
   screen?: string;
   transitions: readonly StepTransition[];
   defaultOutput?: Readonly<Record<string, unknown>>;
@@ -265,6 +424,7 @@ export interface SubflowStateNode {
   kind: "subflow";
   label?: string;
   description?: string;
+  meta?: LogicNodeMeta;
   flowRef: SubflowRef;
   /** Map child input factId -> parent factId or literal value. */
   inputMap?: Readonly<Record<string, string>>;
@@ -289,6 +449,7 @@ export interface TerminalStateNode {
   kind: "terminal";
   label?: string;
   description?: string;
+  meta?: LogicNodeMeta;
   exitPort: string;
   output?: Readonly<Record<string, unknown>>;
   outputExpressions?: Readonly<Record<string, DerivedExpr>>;
@@ -301,6 +462,7 @@ export type LogicStateNode =
   | ComputeStateNode
   | StepStateNode
   | SubflowStateNode
+  | OutcomeChainStateNode
   | TerminalStateNode;
 
 export interface LogicGraph {
@@ -324,6 +486,7 @@ export interface FlowInterfaceSpec {
       }
     >
   >;
+  outputDefs?: Readonly<Record<string, FlowOutputDef>>;
 }
 
 export interface LogicUiPosition {
@@ -336,6 +499,8 @@ export interface LogicUiLayout {
   positions: Readonly<Record<string, LogicUiPosition>>;
   collapsedGroups?: readonly string[];
   notes?: Readonly<Record<string, string>>;
+  preferredView?: string;
+  stateViews?: Readonly<Record<string, string>>;
 }
 
 export interface ClockInput {
@@ -378,6 +543,7 @@ export interface LogicDocument {
   version?: number;
   factCatalogVersion: string;
   timezone?: string;
+  meta?: LogicDocumentMeta;
   interface: FlowInterfaceSpec;
   logic: LogicGraph;
   ui: LogicUiLayout;
@@ -418,6 +584,53 @@ export interface RuleTrace {
   leafTraces: readonly LeafTrace[];
 }
 
+export interface OutcomeChainHopTrace {
+  hop: number;
+  transitionId: string;
+  label?: string;
+  stage?: string;
+  from: string;
+  to: string;
+  direction: OutcomeTransitionDirection;
+  leafTraces: readonly LeafTrace[];
+}
+
+export interface OutcomeChainEvaluatedTransitionTrace {
+  transitionId: string;
+  label?: string;
+  stage?: string;
+  from: string | readonly string[];
+  to: string;
+  priority: number;
+  enabled: boolean;
+  evaluatedFromOutcome: string;
+  matched: boolean;
+  selected: boolean;
+  skippedReason?:
+    | "disabled"
+    | "from_mismatch"
+    | "initial_outcome_mismatch"
+    | "self_transition"
+    | "outcome_already_visited"
+    | "higher_priority_matched"
+    | "stage_already_transitioned"
+    | "max_hops";
+  leafTraces: readonly LeafTrace[];
+}
+
+export interface OutcomeChainTrace {
+  outcomeKey: string;
+  initialOutcomeId: string;
+  matchedInitialRuleId?: string;
+  finalOutcomeId: string;
+  evaluationMode: "chained" | "staged";
+  visitPolicy: "noRevisit" | "allowRevisit";
+  initialRuleTraces: readonly RuleTrace[];
+  hops: readonly OutcomeChainHopTrace[];
+  evaluatedTransitions: readonly OutcomeChainEvaluatedTransitionTrace[];
+  stoppedReason: "settled" | "no_revisit_guard" | "max_hops";
+}
+
 export interface StateTraceStep {
   stateId: string;
   kind: LogicStateNode["kind"];
@@ -426,6 +639,7 @@ export interface StateTraceStep {
   rowTraces?: readonly RowTrace[];
   ruleTraces?: readonly RuleTrace[];
   leafTraces?: readonly LeafTrace[];
+  outcomeChainTrace?: OutcomeChainTrace;
   nextState?: string;
   subflowTrace?: ExecutionTrace;
   usedStub?: boolean;

@@ -1,0 +1,348 @@
+{
+  "schemaVersion": 1,
+  "id": "priority-routing-chain",
+  "name": "Priority Routing Promotion Chain",
+  "description": "Domain-neutral 6-priority routing flow demonstrating initial derivation, multi-hop chained promotions, origin-sensitive guards, and capacity caps.",
+  "version": 1,
+  "factCatalogVersion": "1.0.0",
+  "timezone": "UTC",
+  "interface": {
+    "inputs": [
+      "req.score",
+      "req.boost",
+      "req.vip",
+      "req.expedite",
+      "req.capacityCap",
+      "req.region"
+    ],
+    "exitPorts": {
+      "ROUTED": {
+        "description": "Request routed to final priority queue",
+        "outputKeys": [
+          "priority",
+          "initialPriority",
+          "slaHours"
+        ]
+      },
+      "EXPRESS_DESK": {
+        "description": "Top priority routed directly to express desk",
+        "outputKeys": [
+          "priority",
+          "initialPriority",
+          "slaHours"
+        ]
+      }
+    }
+  },
+  "logic": {
+    "initialState": "route_priority",
+    "variables": {
+      "db": [],
+      "req": [
+        "req.score",
+        "req.boost",
+        "req.vip",
+        "req.expedite",
+        "req.capacityCap",
+        "req.region"
+      ]
+    },
+    "states": {
+      "route_priority": {
+        "kind": "outcomeChain",
+        "label": "Priority Promotion Chain",
+        "outcomeKey": "priority",
+        "initialOutcomeKey": "initialPriority",
+        "outcomes": [
+          {
+            "id": "P1",
+            "label": "Priority 1 (Standard)",
+            "rank": 1,
+            "tone": "neutral",
+            "output": {
+              "slaHours": 48
+            }
+          },
+          {
+            "id": "P2",
+            "label": "Priority 2 (Elevated)",
+            "rank": 2,
+            "tone": "info",
+            "output": {
+              "slaHours": 24
+            }
+          },
+          {
+            "id": "P3",
+            "label": "Priority 3 (Fast)",
+            "rank": 3,
+            "tone": "info",
+            "output": {
+              "slaHours": 12
+            }
+          },
+          {
+            "id": "P4",
+            "label": "Priority 4 (Priority)",
+            "rank": 4,
+            "tone": "success",
+            "output": {
+              "slaHours": 6
+            }
+          },
+          {
+            "id": "P5",
+            "label": "Priority 5 (Urgent)",
+            "rank": 5,
+            "tone": "warning",
+            "output": {
+              "slaHours": 2
+            }
+          },
+          {
+            "id": "P6",
+            "label": "Priority 6 (Express)",
+            "rank": 6,
+            "tone": "destructive",
+            "output": {
+              "slaHours": 1
+            },
+            "target": "express_done"
+          }
+        ],
+        "initialRules": [
+          {
+            "id": "init_p1",
+            "label": "Score below 40 starts at P1",
+            "when": {
+              "op": "lt",
+              "fact": "req.score",
+              "value": 40
+            },
+            "outcomeId": "P1"
+          },
+          {
+            "id": "init_p2",
+            "label": "Score 40..69 starts at P2",
+            "when": {
+              "op": "between",
+              "fact": "req.score",
+              "min": 40,
+              "max": 69
+            },
+            "outcomeId": "P2"
+          },
+          {
+            "id": "init_p3",
+            "label": "Score 70..89 starts at P3",
+            "when": {
+              "op": "between",
+              "fact": "req.score",
+              "min": 70,
+              "max": 89
+            },
+            "outcomeId": "P3"
+          }
+        ],
+        "defaultOutcomeId": "P4",
+        "evaluationMode": "chained",
+        "visitPolicy": "noRevisit",
+        "transitions": [
+          {
+            "id": "tr_p1_p2_boost",
+            "label": "Boost P1 to P2",
+            "from": "P1",
+            "to": "P2",
+            "priority": 20,
+            "when": {
+              "op": "truthy",
+              "fact": "req.boost"
+            }
+          },
+          {
+            "id": "tr_p2_p3_vip",
+            "label": "VIP promotes P2 to P3",
+            "from": "P2",
+            "to": "P3",
+            "priority": 20,
+            "when": {
+              "op": "truthy",
+              "fact": "req.vip"
+            }
+          },
+          {
+            "id": "tr_p3_p5_expedite",
+            "label": "Expedite promotes P3 to P5",
+            "from": "P3",
+            "to": "P5",
+            "priority": 15,
+            "onlyIfInitialIn": [
+              "P1",
+              "P2",
+              "P3"
+            ],
+            "when": {
+              "op": "truthy",
+              "fact": "req.expedite"
+            }
+          },
+          {
+            "id": "tr_p4_p6_north_vip",
+            "label": "North VIP promotes P4 to P6",
+            "from": "P4",
+            "to": "P6",
+            "priority": 20,
+            "when": {
+              "op": "all",
+              "conditions": [
+                {
+                  "op": "eq",
+                  "fact": "req.region",
+                  "value": "NORTH"
+                },
+                {
+                  "op": "truthy",
+                  "fact": "req.vip"
+                },
+                {
+                  "op": "falsy",
+                  "fact": "req.capacityCap"
+                }
+              ]
+            }
+          },
+          {
+            "id": "tr_cap_p5_p4",
+            "label": "Capacity cap demotes P5 to P4",
+            "from": "P5",
+            "to": "P4",
+            "priority": 30,
+            "when": {
+              "op": "truthy",
+              "fact": "req.capacityCap"
+            }
+          }
+        ],
+        "next": "routed_done"
+      },
+      "routed_done": {
+        "kind": "terminal",
+        "label": "Routed",
+        "exitPort": "ROUTED"
+      },
+      "express_done": {
+        "kind": "terminal",
+        "label": "Express Desk",
+        "exitPort": "EXPRESS_DESK"
+      }
+    }
+  },
+  "ui": {
+    "positions": {
+      "route_priority": {
+        "x": 80,
+        "y": 120
+      },
+      "routed_done": {
+        "x": 420,
+        "y": 80
+      },
+      "express_done": {
+        "x": 420,
+        "y": 220
+      }
+    }
+  },
+  "contract": {
+    "logicHash": "sha256:bfa609f738785b21a805fe07168bb70882aaae3d198566876e83daf8d6b62c0f",
+    "conformanceVectors": [
+      {
+        "id": "multi-hop-p1-to-p5",
+        "description": "Score 30 with boost + VIP + expedite promotes P1 -> P2 -> P3 -> P5",
+        "snapshot": {
+          "db": {},
+          "req": {
+            "score": 30,
+            "boost": true,
+            "vip": true,
+            "expedite": true,
+            "capacityCap": false,
+            "region": "SOUTH"
+          }
+        },
+        "clock": {
+          "nowIso": "2026-12-07T12:00:00.000Z",
+          "timezone": "UTC"
+        },
+        "expected": {
+          "status": "completed",
+          "finalState": "routed_done",
+          "exitPort": "ROUTED",
+          "outcome": {
+            "priority": "P5",
+            "initialPriority": "P1",
+            "slaHours": 2
+          }
+        }
+      },
+      {
+        "id": "north-vip-express-p6",
+        "description": "Score 95 with North VIP routes P4 -> P6 Express Desk",
+        "snapshot": {
+          "db": {},
+          "req": {
+            "score": 95,
+            "boost": false,
+            "vip": true,
+            "expedite": false,
+            "capacityCap": false,
+            "region": "NORTH"
+          }
+        },
+        "clock": {
+          "nowIso": "2026-12-07T12:00:00.000Z",
+          "timezone": "UTC"
+        },
+        "expected": {
+          "status": "completed",
+          "finalState": "express_done",
+          "exitPort": "EXPRESS_DESK",
+          "outcome": {
+            "priority": "P6",
+            "initialPriority": "P4",
+            "slaHours": 1
+          }
+        }
+      },
+      {
+        "id": "capacity-cap-demotion",
+        "description": "Score 75 with expedite and capacityCap promotes P3 -> P5 then demotes to P4",
+        "snapshot": {
+          "db": {},
+          "req": {
+            "score": 75,
+            "boost": false,
+            "vip": false,
+            "expedite": true,
+            "capacityCap": true,
+            "region": "EAST"
+          }
+        },
+        "clock": {
+          "nowIso": "2026-12-07T12:00:00.000Z",
+          "timezone": "UTC"
+        },
+        "expected": {
+          "status": "completed",
+          "finalState": "routed_done",
+          "exitPort": "ROUTED",
+          "outcome": {
+            "priority": "P4",
+            "initialPriority": "P3",
+            "slaHours": 6
+          }
+        }
+      }
+    ]
+  }
+}

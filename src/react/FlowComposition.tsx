@@ -1,6 +1,6 @@
 import {
-  ArrowUpRight,
   ChevronDown,
+  ChevronRight,
   CircleAlert,
   TriangleAlert,
 } from "lucide-react";
@@ -16,6 +16,7 @@ import {
   humanizeIdentifier,
   summarizeFlowContract,
 } from "../core";
+import { formatOutputLabel } from "./displayLabels";
 import {
   formatDeadlineCountdown,
   getRealTodayClock,
@@ -169,7 +170,7 @@ export function FlowComposition({
   const outputNoun = inferPrimaryOutputNoun(summary.primaryOutputs);
   const outputHeadline =
     advancedMode && summary.legacyOutputs.length > 0
-      ? `${pluralize(summary.primaryOutputs.length, outputNoun)} + ${pluralize(summary.legacyOutputs.length, "legacy system value")} (not shown to students)`
+      ? `${pluralize(summary.primaryOutputs.length, outputNoun)} + ${pluralize(summary.legacyOutputs.length, "technical detail")}`
       : pluralize(summary.primaryOutputs.length, outputNoun);
 
   const renderOutcomeValue = (key: string) => {
@@ -291,6 +292,17 @@ export function FlowComposition({
             const visibleOutputKeys = advancedMode
               ? step.emittedOutputKeys
               : step.primaryOutputKeys;
+            const liveOutputKeys =
+              !hasInvalidInputs && evaluationResult
+                ? visibleOutputKeys.filter(
+                    (key) => evaluationResult.outcome[key] !== undefined,
+                  )
+                : [];
+            const remainingOutputKeys = advancedMode
+              ? visibleOutputKeys
+              : visibleOutputKeys.filter(
+                  (key) => !liveOutputKeys.includes(key),
+                );
 
             return (
               <li key={step.stateId}>
@@ -334,9 +346,6 @@ export function FlowComposition({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <Badge variant="outline" className="text-[11px]">
-                        Uses {pluralize(step.inputFactIds.length, "input")}
-                      </Badge>
                       {step.ruleCount > 0 && (
                         <Badge variant="outline" className="text-[11px]">
                           {pluralize(step.ruleCount, "rule")}
@@ -361,7 +370,7 @@ export function FlowComposition({
                           }
                         >
                           <span>Open step rules</span>
-                          <ArrowUpRight
+                          <ChevronRight
                             aria-hidden="true"
                             className="h-3.5 w-3.5"
                           />
@@ -401,11 +410,7 @@ export function FlowComposition({
                         </span>
                       </div>
                     ) : (
-                      (ruleChips.length > 0 ||
-                        (evaluationResult &&
-                          visibleOutputKeys.some(
-                            (k) => evaluationResult.outcome[k] !== undefined,
-                          ))) && (
+                      (ruleChips.length > 0 || liveOutputKeys.length > 0) && (
                         <div className="space-y-2 rounded-md border border-border bg-muted/25 p-2.5">
                           {ruleChips.length > 0 && (
                             <div className="space-y-1">
@@ -463,14 +468,9 @@ export function FlowComposition({
                             </div>
                           )}
 
-                          {evaluationResult && visibleOutputKeys.length > 0 && (
+                          {evaluationResult && liveOutputKeys.length > 0 && (
                             <div className="space-y-1">
-                              {visibleOutputKeys.map((outKey) => {
-                                if (
-                                  evaluationResult.outcome[outKey] === undefined
-                                ) {
-                                  return null;
-                                }
+                              {liveOutputKeys.map((outKey) => {
                                 const outMeta = outputByKey.get(outKey);
                                 if (
                                   !advancedMode &&
@@ -479,9 +479,12 @@ export function FlowComposition({
                                 ) {
                                   return null;
                                 }
-                                const outLabel =
-                                  outMeta?.label ??
-                                  formatFactLabel(outKey, catalog);
+                                const outLabel = formatOutputLabel(
+                                  outKey,
+                                  document,
+                                  catalog,
+                                  outMeta?.label,
+                                );
                                 return (
                                   <div
                                     key={outKey}
@@ -501,38 +504,44 @@ export function FlowComposition({
                     )}
 
                     <div className="grid gap-3 sm:grid-cols-2">
-                      <div className="min-w-0">
-                        <span className="block text-xs font-medium text-muted-foreground">
-                          Sets
-                        </span>
-                        {visibleOutputKeys.length > 0 ? (
-                          <ul className="mt-1 space-y-1 text-xs">
-                            {visibleOutputKeys.map((outKey) => {
-                              const outMeta = outputByKey.get(outKey);
-                              const label =
-                                outMeta?.label ??
-                                formatFactLabel(outKey, catalog);
-                              return (
-                                <li
-                                  key={outKey}
-                                  className="break-words [overflow-wrap:anywhere]"
-                                >
-                                  <span>{label}</span>
-                                  {advancedMode && (
-                                    <span className="ml-1.5 font-mono text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
-                                      {outKey}
-                                    </span>
-                                  )}
-                                </li>
-                              );
-                            })}
-                          </ul>
-                        ) : (
-                          <p className="mt-1 text-xs text-muted-foreground">
-                            Routes to next step
-                          </p>
-                        )}
-                      </div>
+                      {(remainingOutputKeys.length > 0 ||
+                        visibleOutputKeys.length === 0) && (
+                        <div className="min-w-0">
+                          <span className="block text-xs font-medium text-muted-foreground">
+                            Outputs
+                          </span>
+                          {remainingOutputKeys.length > 0 ? (
+                            <ul className="mt-1 space-y-1 text-xs">
+                              {remainingOutputKeys.map((outKey) => {
+                                const outMeta = outputByKey.get(outKey);
+                                const label = formatOutputLabel(
+                                  outKey,
+                                  document,
+                                  catalog,
+                                  outMeta?.label,
+                                );
+                                return (
+                                  <li
+                                    key={outKey}
+                                    className="break-words [overflow-wrap:anywhere]"
+                                  >
+                                    <span>{label}</span>
+                                    {advancedMode && (
+                                      <span className="ml-1.5 font-mono text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
+                                        {outKey}
+                                      </span>
+                                    )}
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                          ) : (
+                            <p className="mt-1 text-xs text-muted-foreground">
+                              Routes to next step
+                            </p>
+                          )}
+                        </div>
+                      )}
 
                       <div className="min-w-0">
                         <span className="block text-xs font-medium text-muted-foreground">
@@ -623,7 +632,7 @@ export function FlowComposition({
                 >
                   <div className="min-w-0">
                     <div className="font-medium [overflow-wrap:anywhere]">
-                      {out.label}
+                      {formatOutputLabel(out.key, document, catalog, out.label)}
                     </div>
                     {advancedMode && (
                       <div className="font-mono text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
@@ -645,8 +654,7 @@ export function FlowComposition({
             (advancedMode ? (
               <div className="space-y-2 rounded-md border border-border bg-card p-2.5 text-xs">
                 <div className="font-semibold text-muted-foreground">
-                  Legacy system values ({summary.legacyOutputs.length}) — not
-                  shown to students
+                  Technical details ({summary.legacyOutputs.length})
                 </div>
                 <ul className="space-y-2">
                   {summary.legacyOutputs.map((out) => (
@@ -655,10 +663,16 @@ export function FlowComposition({
                       className="space-y-1 border-b border-border/60 pb-2 last:border-b-0 last:pb-0"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-1.5">
-                        <span className="font-medium">{out.label}</span>
+                        <span className="font-medium">
+                          {formatOutputLabel(
+                            out.key,
+                            document,
+                            catalog,
+                            out.label,
+                          )}
+                        </span>
                         <Badge variant="warning" className="text-[10px]">
-                          {out.legacyNote ??
-                            "Old system value, not shown to students"}
+                          {out.legacyNote ?? "Internal output"}
                         </Badge>
                       </div>
                       <div className="font-mono text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
@@ -678,8 +692,7 @@ export function FlowComposition({
                     className="h-8 w-full justify-between px-2 text-xs text-muted-foreground hover:text-foreground [&[data-state=open]>svg]:rotate-180"
                   >
                     <span className="truncate">
-                      Legacy system values ({summary.legacyOutputs.length}) —
-                      not shown to students
+                      Technical details ({summary.legacyOutputs.length})
                     </span>
                     <ChevronDown
                       aria-hidden="true"
@@ -696,11 +709,15 @@ export function FlowComposition({
                       >
                         <div className="flex flex-wrap items-center justify-between gap-1.5">
                           <span className="text-muted-foreground">
-                            {out.label}
+                            {formatOutputLabel(
+                              out.key,
+                              document,
+                              catalog,
+                              out.label,
+                            )}
                           </span>
                           <Badge variant="outline" className="text-[10px]">
-                            {out.legacyNote ??
-                              "Old system value, not shown to students"}
+                            {out.legacyNote ?? "Internal output"}
                           </Badge>
                         </div>
                         {!hasInvalidInputs && renderOutcomeValue(out.key)}

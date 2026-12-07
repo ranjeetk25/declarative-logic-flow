@@ -234,12 +234,59 @@ const StrictRuleSchema = z.object({
   target: z.string().min(1),
 });
 
+const StrictOutcomeStageSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().nullable().optional(),
+});
+
+const StrictOutcomeDefSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().nullable().optional(),
+  rank: z.number().nullable().optional(),
+  tone: z
+    .enum(["neutral", "info", "success", "warning", "destructive"])
+    .nullable()
+    .optional(),
+  output: z.array(StrictKvPairSchema).nullable().optional(),
+});
+
+const StrictOutcomeInitialRuleSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().nullable().optional(),
+  combinator: z.enum(["all", "anyGroup"]),
+  conditions: z.array(StrictPredicateSchema),
+  outcomeId: z.string().min(1),
+  output: z.array(StrictKvPairSchema).nullable().optional(),
+});
+
+const StrictOutcomeTransitionSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().nullable().optional(),
+  from: z.array(z.string()),
+  to: z.string().min(1),
+  stage: z.string().nullable().optional(),
+  priority: z.number().nullable().optional(),
+  combinator: z.enum(["all", "anyGroup"]),
+  conditions: z.array(StrictPredicateSchema),
+  output: z.array(StrictKvPairSchema).nullable().optional(),
+});
+
 const StrictStateSchema = z.object({
   id: z.string().min(1),
-  kind: z.enum(["branch", "decisionTable", "terminal", "subflow"]),
+  kind: z.enum([
+    "branch",
+    "decisionTable",
+    "terminal",
+    "subflow",
+    "outcomeChain",
+  ]),
   label: z.string().nullable().optional(),
   hitPolicy: z
     .enum(["FIRST", "UNIQUE", "COLLECT", "PRIORITY"])
+    .nullable()
+    .optional(),
+  collectMode: z
+    .enum(["overwrite", "sum", "appendArray"])
     .nullable()
     .optional(),
   inputs: z.array(z.string()).nullable().optional(),
@@ -264,6 +311,14 @@ const StrictStateSchema = z.object({
     .array(z.object({ key: z.string(), value: z.string() }))
     .nullable()
     .optional(),
+  outcomeKey: z.string().nullable().optional(),
+  defaultOutcomeId: z.string().nullable().optional(),
+  evaluationMode: z.enum(["chained", "staged"]).nullable().optional(),
+  next: z.string().nullable().optional(),
+  stages: z.array(StrictOutcomeStageSchema).nullable().optional(),
+  outcomes: z.array(StrictOutcomeDefSchema).nullable().optional(),
+  initialRules: z.array(StrictOutcomeInitialRuleSchema).nullable().optional(),
+  transitions: z.array(StrictOutcomeTransitionSchema).nullable().optional(),
 });
 
 const OpenAiStrictDocumentSchema = z.object({
@@ -398,6 +453,16 @@ function normalizeStrictPredicate(
   }
 }
 
+function normalizeStrictCondition(
+  combinator: "all" | "anyGroup",
+  conditions: readonly StrictPredicateInput[],
+): ConditionNode {
+  return {
+    op: combinator,
+    conditions: conditions.map((cond) => normalizeStrictPredicate(cond)),
+  };
+}
+
 /**
  * Convert an OpenAI Strict Structured Output flow document (matching
  * `getOpenAiStrictJsonSchema()`) into a validated canonical `LogicDocument`.
@@ -411,24 +476,25 @@ export function normalizeOpenAiStrictToDocument(
 
   for (const state of strict.states) {
     assertSafeObjectKey(state.id, "strict state.id");
+    if (state.outcomeKey) {
+      assertSafeObjectKey(state.outcomeKey, "outcomeChain outcomeKey");
+    }
+    for (const outcome of state.outcomes ?? []) {
+      assertSafeObjectKey(outcome.id, "outcomeChain outcome.id");
+    }
+    for (const stage of state.stages ?? []) {
+      assertSafeObjectKey(stage.id, "outcomeChain stage.id");
+    }
     const labelProp = state.label ? { label: state.label } : {};
 
     switch (state.kind) {
       case "branch": {
-        const rules = (state.rules ?? []).map((rule) => {
-          const conditions: ConditionNode[] = rule.conditions.map((cond) =>
-            normalizeStrictPredicate(cond),
-          );
-          return {
-            id: rule.id,
-            ...(rule.label ? { label: rule.label } : {}),
-            when: {
-              op: rule.combinator,
-              conditions,
-            } satisfies ConditionNode,
-            target: rule.target,
-          };
-        });
+        const rules = (state.rules ?? []).map((rule) => ({
+          id: rule.id,
+          ...(rule.label ? { label: rule.label } : {}),
+          when: normalizeStrictCondition(rule.combinator, rule.conditions),
+          target: rule.target,
+        }));
         states[state.id] = {
           kind: "branch",
           ...labelProp,
@@ -464,6 +530,7 @@ export function normalizeOpenAiStrictToDocument(
           kind: "decisionTable",
           ...labelProp,
           hitPolicy: state.hitPolicy ?? "FIRST",
+          ...(state.collectMode ? { collectMode: state.collectMode } : {}),
           inputs,
           rows,
           ...(state.defaultTarget
@@ -515,6 +582,86 @@ export function normalizeOpenAiStrictToDocument(
           ...(state.defaultTarget
             ? { defaultTarget: state.defaultTarget }
             : {}),
+        };
+        break;
+      }
+
+      case "outcomeChain": {
+        const outcomeKey = assertSafeObjectKey(
+          state.outcomeKey ?? "outcome",
+          "outcomeChain outcomeKey",
+        );
+        const outcomes = (state.outcomes ?? []).map((outcome) => {
+          const output = kvPairsToRecord(outcome.output);
+          return {
+            id: outcome.id,
+            ...(outcome.label ? { label: outcome.label } : {}),
+            ...(outcome.rank !== undefined && outcome.rank !== null
+              ? { rank: outcome.rank }
+              : {}),
+            ...(outcome.tone ? { tone: outcome.tone } : {}),
+            ...(output ? { output } : {}),
+          };
+        });
+        const initialRules = (state.initialRules ?? []).map((rule) => {
+          assertSafeObjectKey(rule.outcomeId, "outcomeChain rule.outcomeId");
+          const output = kvPairsToRecord(rule.output);
+          return {
+            id: rule.id,
+            ...(rule.label ? { label: rule.label } : {}),
+            when: normalizeStrictCondition(rule.combinator, rule.conditions),
+            outcomeId: rule.outcomeId,
+            ...(output ? { output } : {}),
+          };
+        });
+        const stages = state.stages
+          ? state.stages.map((stage) => ({
+              id: stage.id,
+              ...(stage.label ? { label: stage.label } : {}),
+            }))
+          : undefined;
+        const transitions = (state.transitions ?? []).map((tr) => {
+          assertSafeObjectKey(tr.to, "outcomeChain transition.to");
+          if (tr.stage) {
+            assertSafeObjectKey(tr.stage, "outcomeChain transition.stage");
+          }
+          for (const fromId of tr.from) {
+            assertSafeObjectKey(fromId, "outcomeChain transition.from");
+          }
+          const from: string | readonly string[] = tr.from.includes("*")
+            ? "*"
+            : tr.from.length === 1
+              ? (tr.from[0] ?? "")
+              : tr.from;
+          const output = kvPairsToRecord(tr.output);
+          return {
+            id: tr.id,
+            ...(tr.label ? { label: tr.label } : {}),
+            from,
+            to: tr.to,
+            ...(tr.stage ? { stage: tr.stage } : {}),
+            ...(tr.priority !== undefined && tr.priority !== null
+              ? { priority: tr.priority }
+              : {}),
+            when: normalizeStrictCondition(tr.combinator, tr.conditions),
+            ...(output ? { output } : {}),
+          };
+        });
+        const defaultOutcomeId = assertSafeObjectKey(
+          state.defaultOutcomeId ?? outcomes[0]?.id ?? "",
+          "outcomeChain defaultOutcomeId",
+        );
+        states[state.id] = {
+          kind: "outcomeChain",
+          ...labelProp,
+          outcomeKey,
+          outcomes,
+          initialRules,
+          defaultOutcomeId,
+          evaluationMode: state.evaluationMode ?? "chained",
+          ...(stages ? { stages } : {}),
+          transitions,
+          next: state.next ?? "",
         };
         break;
       }
