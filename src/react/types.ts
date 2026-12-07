@@ -19,6 +19,14 @@ import type { QaAutomationPack } from "../qa/types";
 
 export type StudioLensView = "explain" | "policy" | "logic" | "trust";
 
+export interface StudioWorkspaceScenario {
+  label: string;
+  snapshot: FactSnapshot;
+  clock: EvaluationInput["clock"];
+  event?: EvaluationInput["event"];
+  currentState?: EvaluationInput["currentState"];
+}
+
 export interface StudioServiceRule {
   flowId: string;
   ruleId: string;
@@ -67,6 +75,22 @@ export interface LogicStudioProps {
   value: LogicDocument;
   /** Last saved version for identifying changes in a controlled draft. */
   baselineDocument?: LogicDocument;
+  /** File name or other host-specific destination shown while editing. */
+  editTarget?: string;
+  /** Optional parent composition to preview with the selected child draft. */
+  parentPreviewDocument?: LogicDocument;
+  /** The parent scenario used for a composition comparison. */
+  parentPreviewScenario?: StudioWorkspaceScenario;
+  /** Workspace rule files to use in the what-if comparison. */
+  previewSubflows?: EvaluationInput["subflows"];
+  previewBaselineSubflows?: EvaluationInput["subflows"];
+  workspaceHasDrafts?: boolean;
+  workspaceHasSavedChanges?: boolean;
+  /** Keep the scenario visible across workspace navigation. */
+  initialWorkspaceScenario?: StudioWorkspaceScenario;
+  /** Move keyboard focus to Rules when the host opens a step. */
+  focusRulesOnOpen?: boolean;
+  onWorkspaceScenarioChange?: (scenario: StudioWorkspaceScenario) => void;
   onChange?: (next: LogicDocument) => void;
   /** Host project's FactCatalog (admissions, payments, lms, etc.). */
   catalog: FactCatalog;
@@ -80,6 +104,8 @@ export interface LogicStudioProps {
   /** Optional documents for resolving subflow calls during Playground evaluation. */
   subflows?: EvaluationInput["subflows"];
   onOpenSubflow?: (flowId: string, version?: string) => void;
+  /** The host navigates to a separate editable document in the same workspace. */
+  openSubflowsInWorkspace?: boolean;
   onCreateSubflow?: (extracted: LogicDocument) => Promise<void> | void;
   /** Optional host integration hooks for live DB snapshots and 3-tier parity checks. */
   onLoadRealSnapshot?: (

@@ -1,0 +1,60 @@
+{
+  "version": "1.0.0",
+  "defaultTimezone": "UTC",
+  "sources": {},
+  "facts": {
+    "req.score": {
+      "label": "Evaluation Score",
+      "description": "Numeric evaluation score from 0 to 100.",
+      "valueType": "number",
+      "namespace": "req",
+      "nullable": false,
+      "example": 65
+    },
+    "req.boost": {
+      "label": "Boost Eligible",
+      "description": "Whether the request qualifies for a 1-step priority boost.",
+      "valueType": "boolean",
+      "namespace": "req",
+      "nullable": false,
+      "example": true
+    },
+    "req.vip": {
+      "label": "VIP Account",
+      "description": "Whether the account holds VIP status.",
+      "valueType": "boolean",
+      "namespace": "req",
+      "nullable": false,
+      "example": false
+    },
+    "req.expedite": {
+      "label": "Expedite Requested",
+      "description": "Whether an express SLA upgrade was requested.",
+      "valueType": "boolean",
+      "namespace": "req",
+      "nullable": false,
+      "example": false
+    },
+    "req.capacityCap": {
+      "label": "Capacity Cap Active",
+      "description": "Whether regional capacity caps restrict top priority.",
+      "valueType": "boolean",
+      "namespace": "req",
+      "nullable": false,
+      "example": false
+    },
+    "req.region": {
+      "label": "Region",
+      "description": "Service routing region.",
+      "valueType": "enum",
+      "namespace": "req",
+      "nullable": false,
+      "allowedValues": [
+        { "value": "NORTH", "label": "North" },
+        { "value": "SOUTH", "label": "South" },
+        { "value": "EAST", "label": "East" }
+      ],
+      "example": "NORTH"
+    }
+  }
+}

@@ -5,12 +5,17 @@ import type {
   GeneratedTestCase,
 } from "../contract";
 import {
+  buildOutcomeChainCoverageSummary,
   generateBulkTestCases,
   synthesizeRuleCoverageScenarios,
 } from "../contract";
 import { isForbiddenObjectKey } from "../core/canonical";
 import type { FactCatalog } from "../core/catalog";
 import { evaluateFlow } from "../core/evaluator";
+import {
+  collectGraphEdgesCore,
+  collectGraphReachableStatesCore,
+} from "../core/graphTopology";
 import type { EvaluationInput, LogicDocument } from "../core/types";
 
 export interface BulkSuiteProgress {
@@ -121,46 +126,9 @@ function yieldFrameSlice(signal?: AbortSignal): Promise<void> {
 }
 
 function collectStaticEdges(doc: LogicDocument): string[] {
-  const edges = new Set<string>();
-  for (const [stateId, state] of Object.entries(doc.logic.states)) {
-    switch (state.kind) {
-      case "branch":
-        for (const rule of state.rules) {
-          edges.add(`${stateId}->${rule.target}`);
-        }
-        edges.add(`${stateId}->${state.defaultTarget}`);
-        break;
-      case "decisionTable":
-        for (const row of state.rows) {
-          if (row.target) {
-            edges.add(`${stateId}->${row.target}`);
-          }
-        }
-        if (state.defaultTarget) {
-          edges.add(`${stateId}->${state.defaultTarget}`);
-        }
-        break;
-      case "compute":
-        edges.add(`${stateId}->${state.next}`);
-        break;
-      case "step":
-        for (const tr of state.transitions) {
-          edges.add(`${stateId}->${tr.target}`);
-        }
-        break;
-      case "subflow":
-        for (const target of Object.values(state.outputRoutes)) {
-          edges.add(`${stateId}->${target}`);
-        }
-        if (state.defaultTarget) {
-          edges.add(`${stateId}->${state.defaultTarget}`);
-        }
-        break;
-      case "terminal":
-        break;
-    }
-  }
-  return [...edges];
+  return collectGraphEdgesCore(doc, { includeDisabled: true }).map(
+    (edge) => edge.edgeKey,
+  );
 }
 
 function buildRowKeyResolver(doc: LogicDocument): {
@@ -197,75 +165,10 @@ export function computeStaticGraphReachability(doc: LogicDocument): {
   staticallyUnreachableStates: string[];
 } {
   const states = doc.logic.states;
-  const visited = new Set<string>();
-  const queue: string[] = [];
-
-  if (
-    doc.logic.initialState &&
-    !isForbiddenObjectKey(doc.logic.initialState) &&
-    Object.hasOwn(states, doc.logic.initialState)
-  ) {
-    visited.add(doc.logic.initialState);
-    queue.push(doc.logic.initialState);
-  }
-
-  while (queue.length > 0) {
-    const id = queue.shift();
-    if (!id) break;
-    const state = states[id];
-    if (!state) continue;
-
-    const nextIds: string[] = [];
-    switch (state.kind) {
-      case "branch":
-        for (const rule of state.rules) {
-          if (rule.enabled !== false) nextIds.push(rule.target);
-        }
-        nextIds.push(state.defaultTarget);
-        break;
-      case "decisionTable":
-        for (const row of state.rows) {
-          if (row.enabled !== false && row.target !== undefined) {
-            nextIds.push(row.target);
-          }
-        }
-        if (state.defaultTarget !== undefined) {
-          nextIds.push(state.defaultTarget);
-        }
-        break;
-      case "compute":
-        nextIds.push(state.next);
-        break;
-      case "step":
-        for (const tr of state.transitions) {
-          nextIds.push(tr.target);
-        }
-        break;
-      case "subflow":
-        for (const target of Object.values(state.outputRoutes)) {
-          nextIds.push(target);
-        }
-        if (state.defaultTarget !== undefined) {
-          nextIds.push(state.defaultTarget);
-        }
-        break;
-      case "terminal":
-        break;
-    }
-
-    for (const target of nextIds) {
-      if (
-        !isForbiddenObjectKey(target) &&
-        Object.hasOwn(states, target) &&
-        !visited.has(target)
-      ) {
-        visited.add(target);
-        queue.push(target);
-      }
-    }
-  }
-
-  const graphReachableStates = [...visited].sort();
+  const graphReachableStates = collectGraphReachableStatesCore(doc, {
+    includeDisabled: false,
+  });
+  const visited = new Set(graphReachableStates);
   const staticallyUnreachableStates = Object.keys(states)
     .filter((id) => !isForbiddenObjectKey(id) && !visited.has(id))
     .sort();
@@ -475,6 +378,11 @@ export async function runBulkSuiteAsync(
       (id) => (stateHits[id] ?? 0) === 0,
     );
 
+  const outcomeChainCoverage = buildOutcomeChainCoverageSummary(
+    doc,
+    cases.map((c) => c.result),
+  );
+
   const coverage: ExtendedCoverageReport = {
     totalRuns: allCases.length,
     stateHits,
@@ -487,6 +395,7 @@ export async function runBulkSuiteAsync(
     graphReachableStates: staticReachability.graphReachableStates,
     unexercisedReachableStates,
     staticallyUnreachableStates: staticReachability.staticallyUnreachableStates,
+    ...(outcomeChainCoverage.length > 0 ? { outcomeChainCoverage } : {}),
   };
 
   callbacks?.onProgress?.({ completed: total, total, phase: "done" });

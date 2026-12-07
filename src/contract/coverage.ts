@@ -1,6 +1,11 @@
 import { canonicalizeJson, isForbiddenObjectKey } from "../core/canonical";
 import { type FactCatalog, formatFactLabel } from "../core/catalog";
 import { evaluateFlow } from "../core/evaluator";
+import {
+  collectGraphEdgesCore,
+  collectGraphReachableStatesCore,
+  collectStateTargets,
+} from "../core/graphTopology";
 import { resolveSubflowDocument } from "../core/subflow";
 import type {
   ConformanceVector,
@@ -9,6 +14,10 @@ import type {
   LogicDocument,
 } from "../core/types";
 import { generateBulkTestCases } from "./generators";
+import {
+  type OutcomeChainCoverageSummary,
+  buildOutcomeChainCoverageSummary,
+} from "./outcomeChainCoverage";
 import type {
   BulkGeneratorOptions,
   BulkRunResult,
@@ -21,6 +30,7 @@ declare module "./types" {
     graphReachableStates?: readonly string[];
     unexercisedReachableStates?: readonly string[];
     staticallyUnreachableStates?: readonly string[];
+    outcomeChainCoverage?: readonly OutcomeChainCoverageSummary[];
   }
   interface BulkGeneratorOptions {
     subflows?: Readonly<Record<string, LogicDocument>>;
@@ -28,46 +38,9 @@ declare module "./types" {
 }
 
 function collectStaticEdges(doc: LogicDocument): string[] {
-  const edges = new Set<string>();
-  for (const [stateId, state] of Object.entries(doc.logic.states)) {
-    switch (state.kind) {
-      case "branch":
-        for (const rule of state.rules) {
-          edges.add(`${stateId}->${rule.target}`);
-        }
-        edges.add(`${stateId}->${state.defaultTarget}`);
-        break;
-      case "decisionTable":
-        for (const row of state.rows) {
-          if (row.target) {
-            edges.add(`${stateId}->${row.target}`);
-          }
-        }
-        if (state.defaultTarget) {
-          edges.add(`${stateId}->${state.defaultTarget}`);
-        }
-        break;
-      case "compute":
-        edges.add(`${stateId}->${state.next}`);
-        break;
-      case "step":
-        for (const tr of state.transitions) {
-          edges.add(`${stateId}->${tr.target}`);
-        }
-        break;
-      case "subflow":
-        for (const target of Object.values(state.outputRoutes)) {
-          edges.add(`${stateId}->${target}`);
-        }
-        if (state.defaultTarget) {
-          edges.add(`${stateId}->${state.defaultTarget}`);
-        }
-        break;
-      case "terminal":
-        break;
-    }
-  }
-  return [...edges];
+  return collectGraphEdgesCore(doc, { includeDisabled: true }).map(
+    (edge) => edge.edgeKey,
+  );
 }
 
 function buildRowKeyResolver(doc: LogicDocument): {
@@ -97,76 +70,7 @@ function buildRowKeyResolver(doc: LogicDocument): {
 }
 
 function collectGraphReachableStates(doc: LogicDocument): string[] {
-  const states = doc.logic.states;
-  const visited = new Set<string>();
-  const queue: string[] = [];
-
-  if (
-    doc.logic.initialState &&
-    !isForbiddenObjectKey(doc.logic.initialState) &&
-    Object.hasOwn(states, doc.logic.initialState)
-  ) {
-    visited.add(doc.logic.initialState);
-    queue.push(doc.logic.initialState);
-  }
-
-  while (queue.length > 0) {
-    const id = queue.shift();
-    if (!id) break;
-    const state = states[id];
-    if (!state) continue;
-
-    const nextIds: string[] = [];
-    switch (state.kind) {
-      case "branch":
-        for (const rule of state.rules) {
-          if (rule.enabled !== false) nextIds.push(rule.target);
-        }
-        nextIds.push(state.defaultTarget);
-        break;
-      case "decisionTable":
-        for (const row of state.rows) {
-          if (row.enabled !== false && row.target !== undefined) {
-            nextIds.push(row.target);
-          }
-        }
-        if (state.defaultTarget !== undefined) {
-          nextIds.push(state.defaultTarget);
-        }
-        break;
-      case "compute":
-        nextIds.push(state.next);
-        break;
-      case "step":
-        for (const tr of state.transitions) {
-          nextIds.push(tr.target);
-        }
-        break;
-      case "subflow":
-        for (const target of Object.values(state.outputRoutes)) {
-          nextIds.push(target);
-        }
-        if (state.defaultTarget !== undefined) {
-          nextIds.push(state.defaultTarget);
-        }
-        break;
-      case "terminal":
-        break;
-    }
-
-    for (const target of nextIds) {
-      if (
-        !isForbiddenObjectKey(target) &&
-        Object.hasOwn(states, target) &&
-        !visited.has(target)
-      ) {
-        visited.add(target);
-        queue.push(target);
-      }
-    }
-  }
-
-  return [...visited].sort();
+  return collectGraphReachableStatesCore(doc, { includeDisabled: false });
 }
 
 /**
@@ -288,6 +192,11 @@ export function runBulkSuite(
     (id) => (stateHits[id] ?? 0) === 0,
   );
 
+  const outcomeChainCoverage = buildOutcomeChainCoverageSummary(
+    doc,
+    cases.map((c) => c.result),
+  );
+
   const coverage: CoverageReport = {
     totalRuns: generatedCases.length,
     stateHits,
@@ -300,6 +209,7 @@ export function runBulkSuite(
     graphReachableStates,
     unexercisedReachableStates,
     staticallyUnreachableStates,
+    ...(outcomeChainCoverage.length > 0 ? { outcomeChainCoverage } : {}),
   };
 
   return { cases, coverage };
@@ -385,31 +295,7 @@ function enumerateRulesForCoverage(
     orderedIds.push(id);
     const state = states[id];
     if (!state) continue;
-    const nextIds: string[] = [];
-    switch (state.kind) {
-      case "branch":
-        for (const r of state.rules) nextIds.push(r.target);
-        nextIds.push(state.defaultTarget);
-        break;
-      case "decisionTable":
-        for (const r of state.rows) {
-          if (r.target) nextIds.push(r.target);
-        }
-        if (state.defaultTarget) nextIds.push(state.defaultTarget);
-        break;
-      case "compute":
-        nextIds.push(state.next);
-        break;
-      case "step":
-        for (const tr of state.transitions) nextIds.push(tr.target);
-        break;
-      case "subflow":
-        for (const tgt of Object.values(state.outputRoutes)) nextIds.push(tgt);
-        if (state.defaultTarget) nextIds.push(state.defaultTarget);
-        break;
-      case "terminal":
-        break;
-    }
+    const nextIds = collectStateTargets(state, { includeDisabled: true });
     for (const nextId of nextIds) {
       if (
         !isForbiddenObjectKey(nextId) &&
@@ -486,6 +372,34 @@ function enumerateRulesForCoverage(
           neverHit: true,
         });
       }
+    } else if (state.kind === "outcomeChain") {
+      for (const [idx, rule] of state.initialRules.entries()) {
+        pushRule({
+          stateId,
+          stateName,
+          ...(subflowId !== undefined ? { subflowId } : {}),
+          ruleId: rule.id,
+          ruleIndex: idx,
+          ruleLabel: rule.label?.trim() || rule.id,
+          hitByScenarioIds: [],
+          firstMatchCount: 0,
+          neverHit: true,
+        });
+      }
+      for (const [idx, tr] of state.transitions.entries()) {
+        const fromLabel = Array.isArray(tr.from) ? tr.from.join(",") : tr.from;
+        pushRule({
+          stateId,
+          stateName,
+          ...(subflowId !== undefined ? { subflowId } : {}),
+          ruleId: tr.id,
+          ruleIndex: state.initialRules.length + idx,
+          ruleLabel: tr.label?.trim() || `${fromLabel} → ${tr.to}`,
+          hitByScenarioIds: [],
+          firstMatchCount: 0,
+          neverHit: true,
+        });
+      }
     } else if (state.kind === "subflow") {
       const childDoc = resolveSubflowDocument(state.flowRef, subflows);
       if (childDoc && !visitedFlows.has(childDoc.id)) {
@@ -537,6 +451,36 @@ function extractTraceRuleHits(trace: ExecutionTrace): {
             const k = makeRuleCoverageKey(sfId, step.stateId, rt.rowId);
             matchedSet.add(k);
             if (rt.selected) selectedSet.add(k);
+          }
+        }
+      } else if (step.kind === "outcomeChain" && step.outcomeChainTrace) {
+        const oc = step.outcomeChainTrace;
+        if (oc.matchedInitialRuleId) {
+          const k = makeRuleCoverageKey(
+            sfId,
+            step.stateId,
+            oc.matchedInitialRuleId,
+          );
+          matchedSet.add(k);
+          selectedSet.add(k);
+        }
+        for (const rt of oc.initialRuleTraces) {
+          if (rt.matched || rt.selected) {
+            const k = makeRuleCoverageKey(sfId, step.stateId, rt.ruleId);
+            matchedSet.add(k);
+            if (rt.selected) selectedSet.add(k);
+          }
+        }
+        for (const hop of oc.hops) {
+          const k = makeRuleCoverageKey(sfId, step.stateId, hop.transitionId);
+          matchedSet.add(k);
+          selectedSet.add(k);
+        }
+        for (const et of oc.evaluatedTransitions) {
+          if (et.matched || et.selected) {
+            const k = makeRuleCoverageKey(sfId, step.stateId, et.transitionId);
+            matchedSet.add(k);
+            if (et.selected) selectedSet.add(k);
           }
         }
       }

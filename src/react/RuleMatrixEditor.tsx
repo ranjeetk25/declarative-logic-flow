@@ -9,7 +9,9 @@ import {
   ChevronDown,
   ExternalLink,
   GitCompare,
+  GripVertical,
   Layers,
+  Pencil,
   Plus,
   Sparkles,
   Trash2,
@@ -39,6 +41,7 @@ import {
   type StepContractSummary,
   type SubflowStateNode,
   computeLogicHash,
+  convertBranchToOutcomeChain,
   describeConditionNode,
   describeDerivedExpr,
   describeRuleAssignments,
@@ -57,8 +60,17 @@ import {
   FactDescriptionHint,
   PredicateEditor,
 } from "./ConditionBuilder";
+import { DecisionTreeLens } from "./DecisionTreeLens";
+import { LifecycleMatrixLens } from "./LifecycleMatrixLens";
 import { LogicDocumentDiff } from "./LogicDocumentDiff";
+import {
+  OutcomeChainEditor,
+  type OutcomeChainEditorProps,
+} from "./OutcomeChainEditor";
+import { PivotGrid2DLens } from "./PivotGrid2DLens";
+import { ScorecardLens } from "./ScorecardLens";
 import { SourceAnchor } from "./SourceAnchor";
+import { WaterfallAndFunnelLens } from "./WaterfallAndFunnelLens";
 import { reconcileCoverageReachability } from "./bulkSuiteWorker";
 import { formatOutputLabel, formatStateLabel } from "./displayLabels";
 import {
@@ -216,6 +228,8 @@ function formatStateKindLabel(
       return "Interactive step";
     case "subflow":
       return "Calculation step";
+    case "outcomeChain":
+      return "Outcome & Promotion Rules";
     case "terminal":
       return "Final outcome";
   }
@@ -831,6 +845,72 @@ function OutputExpressionsInput({
 // Schema-Backed Output Editor (Hides Raw JSON Behind Toggle)
 // ============================================================================
 
+type FixedDayAdjustment = Extract<DerivedExpr, { kind: "dateAdd" }> & {
+  days: { kind: "const"; value: number };
+};
+
+function isFixedDayAdjustment(expr: DerivedExpr): expr is FixedDayAdjustment {
+  return (
+    expr.kind === "dateAdd" &&
+    expr.days.kind === "const" &&
+    typeof expr.days.value === "number"
+  );
+}
+
+function DayAdjustmentInput({
+  expression,
+  label,
+  onCommit,
+}: {
+  expression: FixedDayAdjustment;
+  label: string;
+  onCommit: (next: FixedDayAdjustment) => void;
+}) {
+  const value = expression.days.value * (expression.direction ?? 1);
+  const [draft, setDraft] = React.useState<{
+    original: number;
+    text: string;
+  } | null>(null);
+  const activeDraft = draft?.original === value ? draft : null;
+  const cancelOnBlur = React.useRef(false);
+  return (
+    <Input
+      type="number"
+      step="any"
+      aria-label={label}
+      value={activeDraft?.text ?? value}
+      onChange={(event) => {
+        setDraft({ original: value, text: event.currentTarget.value });
+      }}
+      onBlur={() => {
+        const text = activeDraft?.text.trim();
+        const cancelled = cancelOnBlur.current;
+        cancelOnBlur.current = false;
+        setDraft(null);
+        if (cancelled || !text) return;
+        const next = Number(text);
+        if (Number.isFinite(next) && next !== value) {
+          onCommit({
+            ...expression,
+            direction: next < 0 ? -1 : 1,
+            days: { kind: "const", value: Math.abs(next) },
+          });
+        }
+      }}
+      onKeyDown={(event) => {
+        if (event.key !== "Enter" && event.key !== "Escape") return;
+        event.preventDefault();
+        if (event.key === "Escape") {
+          event.stopPropagation();
+          cancelOnBlur.current = true;
+        }
+        event.currentTarget.blur();
+      }}
+      className="h-8 w-20 text-xs"
+    />
+  );
+}
+
 interface SchemaBackedOutputEditorProps {
   title: string;
   doc: LogicDocument;
@@ -993,9 +1073,7 @@ function SchemaBackedOutputEditor({
                           : "How this is calculated"}
                         : {exprPlain}
                       </div>
-                    ) : expr.kind === "dateAdd" &&
-                      expr.days.kind === "const" &&
-                      typeof expr.days.value === "number" ? (
+                    ) : isFixedDayAdjustment(expr) ? (
                       <div className="flex flex-wrap items-center gap-2">
                         <Select
                           aria-label={`${label} anchor date`}
@@ -1020,22 +1098,12 @@ function SchemaBackedOutputEditor({
                           ))}
                         </Select>
                         <span className="text-muted-foreground">
-                          offset days
+                          Adjust by days
                         </span>
-                        <Input
-                          type="number"
-                          aria-label={`${label} day offset`}
-                          value={expr.days.value * (expr.direction ?? 1)}
-                          onChange={(e) => {
-                            const num = Number(e.target.value);
-                            if (!Number.isFinite(num)) return;
-                            setExprKey(key, {
-                              ...expr,
-                              direction: num < 0 ? -1 : 1,
-                              days: { kind: "const", value: Math.abs(num) },
-                            });
-                          }}
-                          className="h-8 w-20 text-xs"
+                        <DayAdjustmentInput
+                          expression={expr}
+                          label={`${label} day offset`}
+                          onCommit={(next) => setExprKey(key, next)}
                         />
                       </div>
                     ) : expr.kind === "fact" ? (
@@ -1253,7 +1321,8 @@ function SchemaBackedOutputEditor({
                 className="h-7 gap-1 px-1.5 text-xs text-muted-foreground [&[data-state=open]>svg]:rotate-180"
               >
                 <ChevronDown aria-hidden="true" className="h-3.5 w-3.5" />
-                Edit raw JSON
+                {readOnly ? "View" : "Edit"}{" "}
+                {title === "Then" ? "rule outcome" : title.toLowerCase()} JSON
               </Button>
             </CollapsibleTrigger>
             <CollapsibleContent className="mt-2 grid gap-2 md:grid-cols-2">
@@ -3262,7 +3331,7 @@ function CompositeMasterRulesView({
                           className="h-7 px-2.5 text-xs"
                           onClick={() => onSelectStep(step.stateId)}
                         >
-                          Edit step
+                          Step settings
                         </Button>
                       </div>
                     </div>
@@ -3433,6 +3502,13 @@ function DecisionTableView({
               ? "First matching rule wins"
               : `Policy: ${table.hitPolicy}`}
           </span>
+          {table.hitPolicy === "COLLECT" &&
+            table.collectMode &&
+            table.collectMode !== "overwrite" && (
+              <Badge variant="outline" className="text-[11px]">
+                {table.collectMode === "sum" ? "Sum" : "Append array"}
+              </Badge>
+            )}
         </div>
         {advancedMode && (
           <RuleViewerModeSwitch mode={viewMode} onChange={setViewMode} />
@@ -4809,6 +4885,77 @@ function DerivedExprJsonInput({
 // Branch State 3-Mode View
 // ============================================================================
 
+function BranchRuleScenarioBadge({
+  status,
+  enabled,
+  evaluated,
+}: {
+  status?: StateRuleChip["status"];
+  enabled: boolean;
+  evaluated: boolean;
+}) {
+  if (!enabled) return <Badge variant="secondary">Disabled</Badge>;
+  if (!evaluated) return null;
+  if (status === "matched") {
+    return <Badge variant="success">Applied to this scenario</Badge>;
+  }
+  return (
+    <Badge variant="outline">
+      {status === "failed" ? "Checked and skipped" : "Not reached"}
+    </Badge>
+  );
+}
+
+function BranchRuleDiagnosticBadges({
+  findings,
+}: {
+  findings: readonly StaticDiagnostic[];
+}) {
+  if (findings.length === 0) return null;
+  const errors = findings.filter(({ severity }) => severity === "error");
+  const warnings = findings.filter(({ severity }) => severity === "warn");
+  const shadowed = warnings.find(({ code }) => code === "BRANCH_SHADOWED_RULE");
+  const unreachable = warnings.find(
+    ({ code }) => code === "BRANCH_UNREACHABLE_RULE",
+  );
+  const otherWarnings = warnings.filter(
+    ({ code }) =>
+      code !== "BRANCH_SHADOWED_RULE" && code !== "BRANCH_UNREACHABLE_RULE",
+  );
+  const notes = findings.filter(({ severity }) => severity === "info");
+  const details = (group: readonly StaticDiagnostic[]) =>
+    group.map(({ message }) => message).join("\n");
+  return (
+    <>
+      {errors.length > 0 && (
+        <Badge variant="destructive" title={details(errors)}>
+          {pluralize(errors.length, "error")}
+        </Badge>
+      )}
+      {shadowed && (
+        <Badge variant="warning" title={shadowed.message}>
+          Shadowed by earlier rules
+        </Badge>
+      )}
+      {unreachable && (
+        <Badge variant="warning" title={unreachable.message}>
+          Cannot match
+        </Badge>
+      )}
+      {otherWarnings.length > 0 && (
+        <Badge variant="warning" title={details(otherWarnings)}>
+          {pluralize(otherWarnings.length, "warning")}
+        </Badge>
+      )}
+      {notes.length > 0 && (
+        <Badge variant="outline" title={details(notes)}>
+          {pluralize(notes.length, "analysis note")}
+        </Badge>
+      )}
+    </>
+  );
+}
+
 function BranchStateView({
   doc,
   stateId,
@@ -4816,6 +4963,7 @@ function BranchStateView({
   catalog,
   stateIds,
   stateLabels,
+  diagnostics,
   evaluationResult,
   advancedMode,
   readOnly,
@@ -4830,6 +4978,7 @@ function BranchStateView({
   catalog: FactCatalog;
   stateIds: readonly string[];
   stateLabels: Readonly<Record<string, string>>;
+  diagnostics: readonly StaticDiagnostic[];
   evaluationResult?: EvaluationResult | null;
   clock?: { nowIso: string; timezone: string };
   advancedMode: boolean;
@@ -4843,6 +4992,13 @@ function BranchStateView({
   const [viewMode, setViewMode] = React.useState<RuleViewMode>("plain");
   const effectiveMode: RuleViewMode = advancedMode ? viewMode : "plain";
   const pendingBranchRule = React.useRef<string | undefined>(undefined);
+  const pendingInspectorFocus = React.useRef<{
+    ruleId: string;
+    section: "when" | "then";
+  } | null>(null);
+  const [draggedRuleId, setDraggedRuleId] = React.useState<string | null>(null);
+  const [dropTargetId, setDropTargetId] = React.useState<string | null>(null);
+  const [reorderMessage, setReorderMessage] = React.useState("");
   const [openRuleIds, setOpenRuleIds] = useOpenRuleIds(
     `${doc.id}::${stateId}`,
     focusedRuleId,
@@ -4866,6 +5022,212 @@ function BranchStateView({
     () => extractTraceChipsForState(evaluationResult?.trace, stateId, state),
     [evaluationResult?.trace, stateId, state],
   );
+  const selectedRule =
+    state.rules.find((rule) => rule.id === openRuleIds.at(-1)) ??
+    state.rules[0];
+  const selectedRuleIndex = selectedRule
+    ? state.rules.indexOf(selectedRule)
+    : -1;
+  const winningRule = traceInfo.chips.find((chip) => chip.status === "matched");
+  const labelForRule = (rule: BranchRule, index: number) =>
+    rule.label ?? (advancedMode ? rule.id : `Rule ${index + 1}`);
+  const diagnosticsForRule = (ruleId: string) =>
+    diagnostics.filter(
+      (diagnostic) =>
+        diagnostic.stateId === stateId && diagnostic.ruleId === ruleId,
+    );
+
+  const selectRule = (ruleId: string) => {
+    setOpenRuleIds([ruleId]);
+    onSelectRule?.(ruleId);
+  };
+  const editRuleSection = (ruleId: string, section: "when" | "then") => {
+    pendingInspectorFocus.current = { ruleId, section };
+    selectRule(ruleId);
+  };
+  const focusRuleSection = (
+    element: HTMLDivElement | null,
+    ruleId: string,
+    section: "when" | "then",
+  ) => {
+    if (
+      element &&
+      pendingInspectorFocus.current?.ruleId === ruleId &&
+      pendingInspectorFocus.current?.section === section
+    ) {
+      pendingInspectorFocus.current = null;
+      element.focus();
+    }
+  };
+
+  const moveRule = (ruleId: string, toIndex: number) => {
+    const fromIndex = state.rules.findIndex((rule) => rule.id === ruleId);
+    const rule = state.rules[fromIndex];
+    if (
+      !rule ||
+      toIndex === fromIndex ||
+      toIndex < 0 ||
+      toIndex >= state.rules.length
+    ) {
+      return;
+    }
+    const rules = state.rules.filter((candidate) => candidate.id !== ruleId);
+    rules.splice(toIndex, 0, rule);
+    onChangeDocument(updateState(doc, stateId, { ...state, rules }));
+    selectRule(ruleId);
+    setReorderMessage(
+      `${labelForRule(rule, fromIndex)} moved to priority ${toIndex + 1}.`,
+    );
+  };
+
+  const clearDrag = () => {
+    setDraggedRuleId(null);
+    setDropTargetId(null);
+  };
+
+  const renderRuleEditor = (rule: BranchRule, index: number) => {
+    const ruleTitle = labelForRule(rule, index);
+    const ruleName = advancedMode ? rule.id : index + 1;
+    const declaredKeys = collectDeclaredOutputKeys(
+      doc,
+      rule.output,
+      rule.outputExpressions,
+      doc.logic.states[rule.target],
+    );
+    const updateRule = (patch: Partial<BranchRule>) =>
+      onChangeDocument(updateBranchRule(doc, stateId, rule.id, patch));
+    const findings = diagnosticsForRule(rule.id);
+    const wasSkipped = traceInfo.chips.some(
+      (chip) => chip.id === rule.id && chip.status === "skipped",
+    );
+    return (
+      <>
+        {wasSkipped && winningRule && (
+          <p className="rounded-md border border-border bg-muted/30 px-2.5 py-2 text-xs">
+            {winningRule.label} applied first. This rule was not reached in the
+            selected scenario.
+          </p>
+        )}
+        {findings.map(({ code, message, severity }) => (
+          <p
+            key={`${code}:${message}`}
+            className={cn(
+              "rounded-md border border-border px-2.5 py-2 text-xs",
+              severity === "error" && "border-danger/40 text-danger-foreground",
+              severity === "warn" &&
+                "border-warning/40 text-warning-foreground",
+            )}
+          >
+            {message}
+          </p>
+        ))}
+        <div className="flex flex-wrap items-end gap-2">
+          <div className="grid gap-1 text-xs text-muted-foreground">
+            <Label htmlFor={`${uid}-${rule.id}-name`}>Rule name</Label>
+            <Input
+              id={`${uid}-${rule.id}-name`}
+              aria-label={`Rule ${ruleName} label`}
+              value={rule.label ?? ""}
+              placeholder="Rule name"
+              disabled={readOnly}
+              onChange={(event) =>
+                updateRule({ label: event.target.value || undefined })
+              }
+              className="h-8 w-44 text-xs"
+            />
+          </div>
+          <div className="flex min-h-8 items-center gap-2 text-xs">
+            <Switch
+              id={`${uid}-${rule.id}-enabled`}
+              aria-label={`Enable rule ${ruleName}`}
+              checked={rule.enabled !== false}
+              disabled={readOnly}
+              onCheckedChange={(enabled) => updateRule({ enabled })}
+            />
+            <Label htmlFor={`${uid}-${rule.id}-enabled`}>Enabled</Label>
+          </div>
+          {advancedMode && (
+            <Badge variant="outline" className="mb-1 font-mono text-[11px]">
+              {rule.id}
+            </Badge>
+          )}
+        </div>
+        <div className="grid gap-1 text-xs text-muted-foreground">
+          Next step
+          <StateTargetSelect
+            ariaLabel={`Target for rule ${ruleName}`}
+            value={rule.target}
+            stateIds={stateIds}
+            stateLabels={stateLabels}
+            advancedMode={advancedMode}
+            readOnly={readOnly}
+            onChange={(target) => {
+              if (target) updateRule({ target });
+            }}
+          />
+        </div>
+        <div
+          tabIndex={readOnly ? undefined : -1}
+          ref={(element) => focusRuleSection(element, rule.id, "when")}
+          className="grid gap-1.5"
+        >
+          <h4 className="text-xs font-semibold">When</h4>
+          <ConditionBuilder
+            value={rule.when}
+            catalog={catalog}
+            derivedFacts={doc.logic.variables.derived}
+            advancedMode={advancedMode}
+            readOnly={readOnly}
+            onChange={(when) => updateRule({ when })}
+          />
+        </div>
+        <div
+          tabIndex={readOnly ? undefined : -1}
+          ref={(element) => focusRuleSection(element, rule.id, "then")}
+        >
+          <SchemaBackedOutputEditor
+            title="Then"
+            doc={doc}
+            catalog={catalog}
+            declaredKeys={declaredKeys}
+            output={rule.output}
+            outputExpressions={rule.outputExpressions}
+            advancedMode={advancedMode}
+            readOnly={readOnly}
+            onChangeOutput={(output) => updateRule({ output })}
+            onChangeOutputExpressions={(outputExpressions) =>
+              updateRule({ outputExpressions })
+            }
+          />
+        </div>
+        {advancedMode && (
+          <RawRuleJsonToggle
+            ruleKey={`br:${stateId}:${rule.id}`}
+            label={ruleTitle}
+            payload={{
+              when: rule.when,
+              output: rule.output ?? {},
+              outputExpressions: rule.outputExpressions ?? {},
+            }}
+            openKeys={rawJsonRuleIds}
+            onToggle={toggleRawJsonRule}
+          />
+        )}
+        {!readOnly && onRequestDeleteRule && (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="self-start border-danger/40 text-danger-foreground hover:bg-danger/10"
+            onClick={() => onRequestDeleteRule(rule.id, ruleTitle)}
+          >
+            <Trash2 className="size-3.5" aria-hidden="true" />
+            Delete rule
+          </Button>
+        )}
+      </>
+    );
+  };
 
   const defaultTargetNode = doc.logic.states[state.defaultTarget];
   const defaultDeclaredKeys = collectDeclaredOutputKeys(
@@ -4876,7 +5238,10 @@ function BranchStateView({
   );
 
   return (
-    <div key={stateId} className="flex flex-col gap-3">
+    <div
+      key={stateId}
+      className="flex flex-col gap-3 [container-type:inline-size]"
+    >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-xs">
           <span className="font-semibold">
@@ -4887,8 +5252,38 @@ function BranchStateView({
           </span>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {advancedMode && (
+          {advancedMode && readOnly && (
             <RuleViewerModeSwitch mode={viewMode} onChange={setViewMode} />
+          )}
+          {advancedMode && !readOnly && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              aria-pressed={viewMode === "json"}
+              onClick={() =>
+                setViewMode(viewMode === "json" ? "plain" : "json")
+              }
+            >
+              {viewMode === "json" ? "Show decision table" : "View JSON"}
+            </Button>
+          )}
+          {!readOnly && state.rules.length >= 1 && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-7 px-2.5 text-xs"
+              onClick={() =>
+                onChangeDocument(
+                  convertBranchToOutcomeChain(doc, stateId, {
+                    outcomeKey: "outcome",
+                  }),
+                )
+              }
+            >
+              Convert to Outcome Chain
+            </Button>
           )}
           {!readOnly && (
             <Button
@@ -4904,7 +5299,8 @@ function BranchStateView({
                     : undefined;
                 if (ruleId) {
                   pendingBranchRule.current = ruleId;
-                  setOpenRuleIds([...openRuleIds, ruleId]);
+                  setViewMode("plain");
+                  selectRule(ruleId);
                 }
                 onChangeDocument(nextDocument);
               }}
@@ -4916,7 +5312,9 @@ function BranchStateView({
         </div>
       </div>
 
-      <RuleChipStrip chips={traceInfo.chips} advancedMode={advancedMode} />
+      {effectiveMode === "json" && (
+        <RuleChipStrip chips={traceInfo.chips} advancedMode={advancedMode} />
+      )}
 
       {effectiveMode === "json" && advancedMode ? (
         <div className="space-y-3">
@@ -4953,6 +5351,289 @@ function BranchStateView({
             />
           )}
         </div>
+      ) : !readOnly ? (
+        <div className="grid min-w-0 gap-3 [@container(min-width:52rem)]:grid-cols-[minmax(0,1.7fr)_minmax(18rem,1fr)]">
+          <div className="min-w-0 self-start rounded-md border border-border">
+            <Table
+              aria-label="Rule priority and outcomes"
+              className="min-w-[32rem] table-fixed text-xs"
+            >
+              <TableHeader className="bg-muted/30">
+                <TableRow>
+                  <TableHead scope="col" className="w-24">
+                    Priority
+                  </TableHead>
+                  <TableHead scope="col" className="w-[36%]">
+                    When
+                  </TableHead>
+                  <TableHead scope="col">Then</TableHead>
+                  <TableHead scope="col" className="w-[22%]">
+                    Source
+                  </TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {state.rules.flatMap((rule, index) => {
+                  const groupLabel =
+                    typeof rule.meta?.group === "string" &&
+                    rule.meta.group.trim()
+                      ? rule.meta.group.trim()
+                      : null;
+                  const prevRule = index > 0 ? state.rules[index - 1] : null;
+                  const prevGroupLabel =
+                    prevRule &&
+                    typeof prevRule.meta?.group === "string" &&
+                    prevRule.meta.group.trim()
+                      ? prevRule.meta.group.trim()
+                      : null;
+                  const showBandDivider =
+                    groupLabel !== null && groupLabel !== prevGroupLabel;
+                  const title = labelForRule(rule, index);
+                  const source = getMetaSource(rule);
+                  const outcome = describeRuleOutcome({
+                    doc,
+                    catalog,
+                    staticOutput: rule.output,
+                    outputExpressions: rule.outputExpressions,
+                    targetStateId: rule.target,
+                    advancedMode,
+                  });
+                  const status = traceInfo.chips.find(
+                    (chip) => chip.id === rule.id,
+                  )?.status;
+                  const outputKeys = collectDeclaredOutputKeys(
+                    doc,
+                    rule.output,
+                    rule.outputExpressions,
+                    doc.logic.states[rule.target],
+                  );
+                  const dayAdjustments = Object.entries(
+                    rule.outputExpressions ?? {},
+                  ).flatMap(([key, expression]) =>
+                    isFixedDayAdjustment(expression) &&
+                    !isForbiddenObjectKey(key) &&
+                    !isDiagnosticOutputKey(key, outputKeys, catalog)
+                      ? [{ key, expression }]
+                      : [],
+                  );
+                  const findings = diagnosticsForRule(rule.id);
+                  const isSelected = selectedRule?.id === rule.id;
+                  const bandRow = showBandDivider ? (
+                    <TableRow
+                      key={`__band_${index}_${groupLabel}`}
+                      className="bg-muted/35 hover:bg-muted/35"
+                      data-testid="precedence-band-divider"
+                    >
+                      <TableCell
+                        colSpan={4}
+                        className="px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground"
+                      >
+                        {groupLabel}
+                      </TableCell>
+                    </TableRow>
+                  ) : null;
+                  const ruleRow = (
+                    <TableRow
+                      key={rule.id}
+                      data-state={isSelected ? "selected" : undefined}
+                      onDragOver={(event) => {
+                        if (!draggedRuleId) return;
+                        if (draggedRuleId === rule.id) {
+                          setDropTargetId(null);
+                          return;
+                        }
+                        event.preventDefault();
+                        event.dataTransfer.dropEffect = "move";
+                        setDropTargetId(rule.id);
+                      }}
+                      onDrop={(event) => {
+                        if (!draggedRuleId) return;
+                        event.preventDefault();
+                        moveRule(draggedRuleId, index);
+                        clearDrag();
+                      }}
+                      className={cn(
+                        "group",
+                        isSelected && "ring-1 ring-inset ring-primary/60",
+                        dropTargetId === rule.id &&
+                          "bg-primary/15 ring-2 ring-inset ring-primary",
+                        draggedRuleId === rule.id && "opacity-60",
+                      )}
+                    >
+                      <TableCell className="p-2 align-top">
+                        <span className="flex items-center gap-0.5">
+                          <span
+                            draggable={state.rules.length > 1}
+                            onDragStart={(event) => {
+                              event.dataTransfer.effectAllowed = "move";
+                              event.dataTransfer.setData("text/plain", rule.id);
+                              setDraggedRuleId(rule.id);
+                            }}
+                            onDragEnd={clearDrag}
+                            title="Drag to change priority"
+                            className="cursor-grab text-muted-foreground active:cursor-grabbing"
+                          >
+                            <GripVertical
+                              className="size-4"
+                              aria-hidden="true"
+                            />
+                          </span>
+                          <span className="min-w-3 text-center tabular-nums">
+                            {index + 1}
+                          </span>
+                          <Button
+                            type="button"
+                            size="icon"
+                            variant="ghost"
+                            className="size-6"
+                            aria-label={`Move ${title} earlier`}
+                            disabled={index === 0}
+                            onClick={() => moveRule(rule.id, index - 1)}
+                          >
+                            <ArrowUp className="size-3.5" aria-hidden="true" />
+                          </Button>
+                          <Button
+                            type="button"
+                            size="icon"
+                            variant="ghost"
+                            className="size-6"
+                            aria-label={`Move ${title} later`}
+                            disabled={index === state.rules.length - 1}
+                            onClick={() => moveRule(rule.id, index + 1)}
+                          >
+                            <ArrowDown
+                              className="size-3.5"
+                              aria-hidden="true"
+                            />
+                          </Button>
+                        </span>
+                      </TableCell>
+                      <TableCell className="p-2 align-top">
+                        <button
+                          type="button"
+                          aria-label={`Edit rule ${title}`}
+                          aria-pressed={isSelected}
+                          aria-controls={`${uid}-inspector`}
+                          onClick={() => editRuleSection(rule.id, "when")}
+                          ref={(element) => {
+                            if (
+                              element &&
+                              rule.id === pendingBranchRule.current
+                            ) {
+                              pendingBranchRule.current = undefined;
+                              element.focus();
+                            }
+                          }}
+                          className="grid w-full gap-1 rounded-md p-1 text-left hover:bg-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        >
+                          <span className="flex items-start gap-1.5 font-semibold">
+                            <span className="break-words">{title}</span>
+                          </span>
+                          <span className="text-muted-foreground [overflow-wrap:anywhere]">
+                            {describeConditionNode(
+                              rule.when,
+                              catalog,
+                              condOpts,
+                            )}
+                          </span>
+                          <span className="flex items-center gap-1 font-medium text-primary">
+                            <Pencil className="size-3" aria-hidden="true" />
+                            Edit rule
+                          </span>
+                        </button>
+                        <div className="flex flex-wrap gap-1 px-1">
+                          {isSelected && (
+                            <Badge variant="outline">Selected</Badge>
+                          )}
+                          <BranchRuleScenarioBadge
+                            status={status}
+                            enabled={rule.enabled !== false}
+                            evaluated={Boolean(evaluationResult)}
+                          />
+                          <BranchRuleDiagnosticBadges findings={findings} />
+                        </div>
+                      </TableCell>
+                      <TableCell className="p-2 align-top">
+                        <button
+                          type="button"
+                          aria-label={`Edit outcome for ${title}`}
+                          aria-controls={`${uid}-inspector`}
+                          onClick={() => editRuleSection(rule.id, "then")}
+                          className="w-full rounded-md p-1 text-left [overflow-wrap:anywhere] hover:bg-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        >
+                          {outcome.summarySentence}
+                        </button>
+                        {dayAdjustments.map(({ key, expression }) => (
+                          <div
+                            key={key}
+                            className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-1 px-1 text-muted-foreground"
+                          >
+                            <span>
+                              {dayAdjustments.length > 1
+                                ? formatOutputLabel(key, doc, catalog)
+                                : "Adjust by"}
+                            </span>
+                            <DayAdjustmentInput
+                              expression={expression}
+                              label={`${formatOutputLabel(key, doc, catalog)} day adjustment for ${title}`}
+                              onCommit={(next) => {
+                                onChangeDocument(
+                                  updateBranchRule(doc, stateId, rule.id, {
+                                    outputExpressions: {
+                                      ...rule.outputExpressions,
+                                      [key]: next,
+                                    },
+                                  }),
+                                );
+                                selectRule(rule.id);
+                              }}
+                            />
+                            <span>days</span>
+                          </div>
+                        ))}
+                      </TableCell>
+                      <TableCell className="p-2 align-top [overflow-wrap:anywhere]">
+                        {source ? (
+                          <SourceAnchor source={source} />
+                        ) : (
+                          <span className="text-muted-foreground">—</span>
+                        )}
+                      </TableCell>
+                    </TableRow>
+                  );
+                  return bandRow ? [bandRow, ruleRow] : [ruleRow];
+                })}
+                {state.rules.length === 0 && (
+                  <TableRow>
+                    <TableCell
+                      colSpan={4}
+                      className="p-3 text-muted-foreground"
+                    >
+                      Add a rule to define when this step should produce an
+                      outcome.
+                    </TableCell>
+                  </TableRow>
+                )}
+              </TableBody>
+            </Table>
+            <output className="sr-only">{reorderMessage}</output>
+          </div>
+          {selectedRule && (
+            <section
+              id={`${uid}-inspector`}
+              aria-labelledby={`${uid}-inspector-title`}
+              className="grid min-w-0 content-start gap-3 rounded-md border border-border bg-card p-3"
+            >
+              <h3
+                id={`${uid}-inspector-title`}
+                className="text-sm font-semibold"
+              >
+                {labelForRule(selectedRule, selectedRuleIndex)}
+              </h3>
+              {renderRuleEditor(selectedRule, selectedRuleIndex)}
+            </section>
+          )}
+        </div>
       ) : effectiveMode === "table" && advancedMode ? (
         <div className="rounded-md border border-border">
           <Table className="text-xs">
@@ -4967,7 +5648,20 @@ function BranchStateView({
               </TableRow>
             </TableHeader>
             <TableBody>
-              {state.rules.map((rule: BranchRule, idx) => {
+              {state.rules.flatMap((rule: BranchRule, idx) => {
+                const groupLabel =
+                  typeof rule.meta?.group === "string" && rule.meta.group.trim()
+                    ? rule.meta.group.trim()
+                    : null;
+                const prevRule = idx > 0 ? state.rules[idx - 1] : null;
+                const prevGroupLabel =
+                  prevRule &&
+                  typeof prevRule.meta?.group === "string" &&
+                  prevRule.meta.group.trim()
+                    ? prevRule.meta.group.trim()
+                    : null;
+                const showBandDivider =
+                  groupLabel !== null && groupLabel !== prevGroupLabel;
                 const outcome = describeRuleOutcome({
                   doc,
                   catalog,
@@ -4979,7 +5673,21 @@ function BranchStateView({
                 const ruleSource = getMetaSource(rule);
                 const ruleTitle = rule.label ?? rule.id;
                 const chip = traceInfo.chips.find((c) => c.id === rule.id);
-                return (
+                const bandRow = showBandDivider ? (
+                  <TableRow
+                    key={`__band_${idx}_${groupLabel}`}
+                    className="bg-muted/35 hover:bg-muted/35"
+                    data-testid="precedence-band-divider"
+                  >
+                    <TableCell
+                      colSpan={6}
+                      className="px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground"
+                    >
+                      {groupLabel}
+                    </TableCell>
+                  </TableRow>
+                ) : null;
+                const ruleRow = (
                   <TableRow
                     key={rule.id}
                     className={cn(
@@ -5030,28 +5738,16 @@ function BranchStateView({
                       )}
                     </TableCell>
                     <TableCell className="p-2 align-top">
-                      <Badge
-                        variant={
-                          chip?.status === "matched"
-                            ? "success"
-                            : rule.enabled === false
-                              ? "secondary"
-                              : "outline"
-                        }
-                        className="text-[10px]"
-                      >
-                        {chip
-                          ? chip.status === "matched"
-                            ? "Matched ✓"
-                            : chip.status === "skipped"
-                              ? "Skipped"
-                              : chip.status === "disabled"
-                                ? "Disabled"
-                                : "Not matched"
-                          : rule.enabled === false
-                            ? "Disabled"
-                            : "Enabled"}
-                      </Badge>
+                      <div className="flex flex-wrap gap-1">
+                        <BranchRuleScenarioBadge
+                          status={chip?.status}
+                          enabled={rule.enabled !== false}
+                          evaluated={Boolean(evaluationResult)}
+                        />
+                        <BranchRuleDiagnosticBadges
+                          findings={diagnosticsForRule(rule.id)}
+                        />
+                      </div>
                     </TableCell>
                     <TableCell className="p-2 align-top [overflow-wrap:anywhere]">
                       {describeConditionNode(rule.when, catalog, condOpts)}
@@ -5064,6 +5760,7 @@ function BranchStateView({
                     </TableCell>
                   </TableRow>
                 );
+                return bandRow ? [bandRow, ruleRow] : [ruleRow];
               })}
               <TableRow>
                 <TableCell className="p-2 align-top text-muted-foreground">
@@ -5106,7 +5803,20 @@ function BranchStateView({
           onValueChange={setOpenRuleIds}
           className="grid gap-2"
         >
-          {state.rules.map((rule, index) => {
+          {state.rules.flatMap((rule, index) => {
+            const groupLabel =
+              typeof rule.meta?.group === "string" && rule.meta.group.trim()
+                ? rule.meta.group.trim()
+                : null;
+            const prevRule = index > 0 ? state.rules[index - 1] : null;
+            const prevGroupLabel =
+              prevRule &&
+              typeof prevRule.meta?.group === "string" &&
+              prevRule.meta.group.trim()
+                ? prevRule.meta.group.trim()
+                : null;
+            const showBandDivider =
+              groupLabel !== null && groupLabel !== prevGroupLabel;
             const outcomeInfo = describeRuleOutcome({
               doc,
               catalog,
@@ -5119,16 +5829,20 @@ function BranchStateView({
             const ruleTitle =
               rule.label ?? (advancedMode ? rule.id : `Rule ${index + 1}`);
             const isMatched = traceInfo.matchedId === rule.id;
-            const ruleTargetNode = doc.logic.states[rule.target];
-            const declaredKeys = collectDeclaredOutputKeys(
-              doc,
-              rule.output,
-              rule.outputExpressions,
-              ruleTargetNode,
-            );
+            const status = traceInfo.chips.find(
+              (chip) => chip.id === rule.id,
+            )?.status;
             const whyItems = outcomeInfo.items.filter((i) => i.whyText);
-
-            return (
+            const bandHeader = showBandDivider ? (
+              <div
+                key={`__band_${index}_${groupLabel}`}
+                className="px-1 pt-1 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground"
+                data-testid="precedence-band-divider"
+              >
+                {groupLabel}
+              </div>
+            ) : null;
+            const ruleItem = (
               <AccordionItem
                 key={rule.id}
                 value={rule.id}
@@ -5173,16 +5887,14 @@ function BranchStateView({
                         </Badge>
                       )}
                       {ruleSource && <SourceAnchor source={ruleSource} />}
-                      {rule.enabled === false && (
-                        <Badge variant="secondary" className="text-[10px]">
-                          Disabled
-                        </Badge>
-                      )}
-                      {isMatched && (
-                        <Badge variant="success" className="text-[10px]">
-                          Matched ✓
-                        </Badge>
-                      )}
+                      <BranchRuleScenarioBadge
+                        status={status}
+                        enabled={rule.enabled !== false}
+                        evaluated={Boolean(evaluationResult)}
+                      />
+                      <BranchRuleDiagnosticBadges
+                        findings={diagnosticsForRule(rule.id)}
+                      />
                     </span>
                     <span className="mt-0.5 block text-muted-foreground">
                       When {describeConditionNode(rule.when, catalog, condOpts)}
@@ -5212,133 +5924,11 @@ function BranchStateView({
                   }
                   className="flex flex-col gap-2.5 border-t p-3"
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Switch
-                        aria-label={`Enable rule ${advancedMode ? rule.id : index + 1}`}
-                        checked={rule.enabled !== false}
-                        disabled={readOnly}
-                        onCheckedChange={(checked) =>
-                          onChangeDocument(
-                            updateBranchRule(doc, stateId, rule.id, {
-                              enabled: checked,
-                            }),
-                          )
-                        }
-                      />
-                      {advancedMode && (
-                        <Badge
-                          variant="outline"
-                          className="font-mono text-[11px]"
-                        >
-                          {rule.id}
-                        </Badge>
-                      )}
-                      <Input
-                        aria-label={`Rule ${advancedMode ? rule.id : index + 1} label`}
-                        value={rule.label ?? ""}
-                        placeholder="Rule label"
-                        disabled={readOnly}
-                        onChange={(e) =>
-                          onChangeDocument(
-                            updateBranchRule(doc, stateId, rule.id, {
-                              label: e.target.value || undefined,
-                            }),
-                          )
-                        }
-                        className="h-7 w-44 text-xs"
-                      />
-                      <span className="text-xs text-muted-foreground">
-                        -&gt;
-                      </span>
-                      <StateTargetSelect
-                        ariaLabel={`Target for rule ${advancedMode ? rule.id : index + 1}`}
-                        value={rule.target}
-                        stateIds={stateIds}
-                        stateLabels={stateLabels}
-                        advancedMode={advancedMode}
-                        readOnly={readOnly}
-                        onChange={(target) => {
-                          if (!target) return;
-                          onChangeDocument(
-                            updateBranchRule(doc, stateId, rule.id, { target }),
-                          );
-                        }}
-                      />
-                    </div>
-                    {!readOnly && (
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="ghost"
-                        className="h-7 px-1.5 text-destructive"
-                        aria-label={`Delete rule ${advancedMode ? rule.id : index + 1}`}
-                        title={`Delete rule ${advancedMode ? rule.id : index + 1}`}
-                        onClick={() =>
-                          onRequestDeleteRule
-                            ? onRequestDeleteRule(rule.id, ruleTitle)
-                            : onChangeDocument(
-                                removeBranchRule(doc, stateId, rule.id),
-                              )
-                        }
-                      >
-                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      </Button>
-                    )}
-                  </div>
-
-                  <ConditionBuilder
-                    value={rule.when}
-                    catalog={catalog}
-                    derivedFacts={doc.logic.variables.derived}
-                    advancedMode={advancedMode}
-                    readOnly={readOnly}
-                    onChange={(when) =>
-                      onChangeDocument(
-                        updateBranchRule(doc, stateId, rule.id, { when }),
-                      )
-                    }
-                  />
-
-                  <SchemaBackedOutputEditor
-                    title="Rule outcome"
-                    doc={doc}
-                    catalog={catalog}
-                    declaredKeys={declaredKeys}
-                    output={rule.output}
-                    outputExpressions={rule.outputExpressions}
-                    advancedMode={advancedMode}
-                    readOnly={readOnly}
-                    onChangeOutput={(output) =>
-                      onChangeDocument(
-                        updateBranchRule(doc, stateId, rule.id, { output }),
-                      )
-                    }
-                    onChangeOutputExpressions={(outputExpressions) =>
-                      onChangeDocument(
-                        updateBranchRule(doc, stateId, rule.id, {
-                          outputExpressions,
-                        }),
-                      )
-                    }
-                  />
-
-                  {advancedMode && (
-                    <RawRuleJsonToggle
-                      ruleKey={`br:${stateId}:${rule.id}`}
-                      label={ruleTitle}
-                      payload={{
-                        when: rule.when,
-                        output: rule.output ?? {},
-                        outputExpressions: rule.outputExpressions ?? {},
-                      }}
-                      openKeys={rawJsonRuleIds}
-                      onToggle={toggleRawJsonRule}
-                    />
-                  )}
+                  {renderRuleEditor(rule, index)}
                 </AccordionContent>
               </AccordionItem>
             );
+            return bandHeader ? [bandHeader, ruleItem] : [ruleItem];
           })}
         </Accordion>
       )}
@@ -5433,6 +6023,8 @@ export interface RuleMatrixEditorProps {
   focusedRuleId?: string | null;
   onSelectRule?: (ruleId: string) => void;
   readOnly?: boolean;
+  activeView?: string;
+  bulkResults?: readonly EvaluationResult[];
   className?: string;
 }
 
@@ -5458,6 +6050,8 @@ export function RuleMatrixEditor({
   focusedRuleId,
   onSelectRule,
   readOnly = false,
+  activeView,
+  bulkResults,
   className,
 }: RuleMatrixEditorProps): React.JSX.Element {
   const uid = React.useId();
@@ -5465,7 +6059,15 @@ export function RuleMatrixEditor({
   const cancelDeleteRef = React.useRef<HTMLButtonElement>(null);
   const [pendingRuleDelete, setPendingRuleDelete] =
     React.useState<PendingRuleDelete | null>(null);
+  const [lastDeletion, setLastDeletion] = React.useState<{
+    result: LogicDocument;
+    label: string;
+  } | null>(null);
   const cancelRuleDeleteRef = React.useRef<HTMLButtonElement>(null);
+  const commitDeletion = (result: LogicDocument, label: string) => {
+    setLastDeletion({ result, label });
+    onChangeDocument(result);
+  };
   const currentScopeKey = `${doc.id}::${stateId ?? ""}`;
   const [allStepsScopeKey, setAllStepsScopeKey] = React.useState<string | null>(
     null,
@@ -5530,6 +6132,67 @@ export function RuleMatrixEditor({
   const computeMap = collectComputeExpressionMap(doc);
 
   const renderStateSpecificBody = () => {
+    if (activeView === "pivotGrid2D" && state.kind === "decisionTable") {
+      const activeStep = evaluationResult?.trace.steps.find(
+        (step) => step.stateId === resolvedStateId,
+      );
+      return (
+        <PivotGrid2DLens
+          state={state}
+          catalog={catalog}
+          traceStep={activeStep}
+          onChangeState={(nextState) =>
+            onChangeDocument(updateState(doc, resolvedStateId, nextState))
+          }
+          readOnly={readOnly}
+          advancedMode={advancedMode}
+        />
+      );
+    }
+    if (activeView === "lifecycleMatrix") {
+      return (
+        <LifecycleMatrixLens
+          doc={doc}
+          evalResult={evaluationResult ?? undefined}
+          readOnly={readOnly}
+          advancedMode={advancedMode}
+        />
+      );
+    }
+    if (activeView === "scorecard") {
+      return (
+        <ScorecardLens
+          doc={doc}
+          evalResult={evaluationResult ?? undefined}
+          catalog={catalog}
+          advancedMode={advancedMode}
+        />
+      );
+    }
+    if (activeView === "waterfall" || activeView === "gatekeeperFunnel") {
+      return (
+        <WaterfallAndFunnelLens
+          doc={doc}
+          mode={activeView}
+          evalResult={evaluationResult ?? undefined}
+          bulkResults={bulkResults}
+          catalog={catalog}
+          advancedMode={advancedMode}
+        />
+      );
+    }
+    if (activeView === "decisionTree") {
+      return (
+        <DecisionTreeLens
+          doc={doc}
+          rootStateId={resolvedStateId}
+          trace={evaluationResult?.trace}
+          onSelectState={onSelectState}
+          advancedMode={advancedMode}
+        />
+      );
+    }
+
     switch (state.kind) {
       case "decisionTable":
         return (
@@ -5569,6 +6232,7 @@ export function RuleMatrixEditor({
             catalog={catalog}
             stateIds={stateIds}
             stateLabels={stateLabels}
+            diagnostics={diagnostics}
             evaluationResult={evaluationResult}
             focusedRuleId={focusedRuleId}
             onSelectRule={onSelectRule}
@@ -6396,6 +7060,27 @@ export function RuleMatrixEditor({
         );
       }
 
+      case "outcomeChain": {
+        const activeStep = evaluationResult?.trace.steps.find(
+          (step) => step.stateId === resolvedStateId,
+        );
+        return (
+          <OutcomeChainEditor
+            stateId={resolvedStateId}
+            state={state}
+            catalog={catalog}
+            trace={activeStep?.outcomeChainTrace}
+            bulkResults={bulkResults}
+            activeView={activeView as OutcomeChainEditorProps["activeView"]}
+            onChangeState={(nextState) =>
+              onChangeDocument(updateState(doc, resolvedStateId, nextState))
+            }
+            readOnly={readOnly}
+            advancedMode={advancedMode}
+          />
+        );
+      }
+
       case "terminal": {
         const declaredKeys = collectDeclaredOutputKeys(
           doc,
@@ -6538,7 +7223,7 @@ export function RuleMatrixEditor({
                           className="mr-1 h-3.5 w-3.5"
                           aria-hidden="true"
                         />
-                        Delete Step
+                        {advancedMode ? "Delete Step" : "Delete step"}
                       </Button>
                     </DialogTrigger>
                     <DialogContent
@@ -6556,7 +7241,7 @@ export function RuleMatrixEditor({
                             resolvedStateId,
                             advancedMode,
                           )}{" "}
-                          from this flow?
+                          from this flow? You can undo this change.
                         </DialogDescription>
                       </DialogHeader>
                       <DialogFooter>
@@ -6573,11 +7258,18 @@ export function RuleMatrixEditor({
                           onClick={() => {
                             const nextDoc = removeState(doc, resolvedStateId);
                             setDeleteOpen(false);
-                            onChangeDocument(nextDoc);
+                            commitDeletion(
+                              nextDoc,
+                              getStateDisplayLabel(
+                                doc,
+                                resolvedStateId,
+                                advancedMode,
+                              ),
+                            );
                             onSelectState?.(nextDoc.logic.initialState);
                           }}
                         >
-                          Delete Step
+                          Delete step
                         </Button>
                       </DialogFooter>
                     </DialogContent>
@@ -6589,7 +7281,14 @@ export function RuleMatrixEditor({
         </div>
       </CardHeader>
 
-      <CardContent className="p-3">{renderStateSpecificBody()}</CardContent>
+      <CardContent className="p-3">
+        {!readOnly && lastDeletion?.result === doc && (
+          <output className="mb-3 block rounded-md border border-border bg-muted/30 p-2.5 text-xs">
+            Removed {lastDeletion.label}. Use Undo to restore it.
+          </output>
+        )}
+        {renderStateSpecificBody()}
+      </CardContent>
 
       {!readOnly && pendingRuleDelete && (
         <Dialog
@@ -6608,6 +7307,7 @@ export function RuleMatrixEditor({
               <DialogTitle>Delete rule?</DialogTitle>
               <DialogDescription>
                 Delete &ldquo;{pendingRuleDelete.label}&rdquo; from this step?
+                You can undo this change before saving.
               </DialogDescription>
             </DialogHeader>
             <DialogFooter>
@@ -6625,20 +7325,23 @@ export function RuleMatrixEditor({
                   const target = pendingRuleDelete;
                   setPendingRuleDelete(null);
                   if (target.kind === "branchRule") {
-                    onChangeDocument(
+                    commitDeletion(
                       removeBranchRule(doc, target.stateId, target.itemId),
+                      target.label,
                     );
                   } else if (target.kind === "tableRow") {
-                    onChangeDocument(
+                    commitDeletion(
                       removeDecisionTableRow(
                         doc,
                         target.stateId,
                         target.itemId,
                       ),
+                      target.label,
                     );
                   } else {
-                    onChangeDocument(
+                    commitDeletion(
                       removeStepTransition(doc, target.stateId, target.itemId),
+                      target.label,
                     );
                   }
                 }}

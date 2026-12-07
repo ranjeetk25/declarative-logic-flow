@@ -14,6 +14,7 @@ import {
   type FactSnapshot,
   createShareableLogicDocument,
   describeRuleAssignments,
+  detectFlowPatterns,
   extractCompositeFactManifest,
   extractFactManifest,
   formatFactLabel,
@@ -21,6 +22,7 @@ import {
   parseToEpochMs,
   redactExecutionTrace,
   redactStaticDiagnostics,
+  resolveEffectiveView,
   summarizeFlowContract,
   toCalendarDateString,
 } from "../core";
@@ -44,15 +46,31 @@ import type {
   StaticDiagnostic,
 } from "../core/types";
 import { DateTimeline } from "./DateTimeline";
+import { DecisionTreeLens } from "./DecisionTreeLens";
 import { FlowCanvas } from "./FlowCanvas";
 import { FlowComposition } from "./FlowComposition";
 import { FlowPurpose } from "./FlowPurpose";
+import { LifecycleMatrixLens } from "./LifecycleMatrixLens";
+import {
+  OutcomeChainEditor,
+  type OutcomeChainEditorProps,
+  OutcomeChainJourneyBanner,
+} from "./OutcomeChainEditor";
+import { PatternViewBar } from "./PatternViewBar";
+import { PivotGrid2DLens } from "./PivotGrid2DLens";
 import { UnifiedStepOutcomeTable } from "./PlaygroundDrawer";
+import { ScorecardLens } from "./ScorecardLens";
+import { WaterfallAndFunnelLens } from "./WaterfallAndFunnelLens";
 import {
   formatExitPortLabel,
   formatOutputLabel,
   formatStateLabel,
 } from "./displayLabels";
+import {
+  getEligiblePatternViews,
+  readSessionViewOverride,
+  writeSessionViewOverride,
+} from "./patternViews";
 import {
   encodeStudioHashUrl,
   formatDeadlineCountdown,
@@ -717,8 +735,7 @@ function DataDictionary({
                 )}
                 {fact.audience === "legacy" && (
                   <Badge variant="outline" className="text-[10px]">
-                    {fact.legacyNote ??
-                      "Old system value, not shown to students"}
+                    {fact.legacyNote ?? "Internal output"}
                   </Badge>
                 )}
               </p>
@@ -1114,6 +1131,64 @@ function LiveFlow({
 
   const verifiedResult =
     result?.trace.logicHash === live.logicHash ? result : null;
+
+  const primaryOutcomeChainStateId = React.useMemo(() => {
+    if (!document) return undefined;
+    if (
+      selectedState &&
+      document.logic.states[selectedState]?.kind === "outcomeChain"
+    ) {
+      return selectedState;
+    }
+    return Object.entries(document.logic.states).find(
+      ([, state]) => state.kind === "outcomeChain",
+    )?.[0];
+  }, [document, selectedState]);
+  const patternViewStateId = selectedState ?? primaryOutcomeChainStateId;
+  const [sessionViewOverride, setSessionViewOverride] = React.useState<
+    string | null
+  >(() => readSessionViewOverride(flowId, patternViewStateId));
+  React.useEffect(() => {
+    setSessionViewOverride(readSessionViewOverride(flowId, patternViewStateId));
+  }, [flowId, patternViewStateId]);
+  const handleSelectSessionView = React.useCallback(
+    (viewId: string) => {
+      setSessionViewOverride(viewId);
+      writeSessionViewOverride(flowId, viewId, patternViewStateId);
+    },
+    [flowId, patternViewStateId],
+  );
+  const effectivePatternView = React.useMemo(() => {
+    if (!document) return null;
+    const detected = detectFlowPatterns(document);
+    const eligibleSpecs = getEligiblePatternViews(
+      document,
+      patternViewStateId,
+      detected,
+    );
+    return resolveEffectiveView({
+      doc: document,
+      stateId: patternViewStateId,
+      sessionOverride: sessionViewOverride,
+      detectedPatterns: detected,
+      eligibleViewIds: new Set(eligibleSpecs.map((spec) => spec.id)),
+    });
+  }, [document, patternViewStateId, sessionViewOverride]);
+  const activeOutcomeChainStep = React.useMemo(() => {
+    if (!verifiedResult) return undefined;
+    return (
+      verifiedResult.trace.steps.find(
+        (step) =>
+          step.stateId === selectedState && Boolean(step.outcomeChainTrace),
+      ) ??
+      verifiedResult.trace.steps.find((step) => Boolean(step.outcomeChainTrace))
+    );
+  }, [selectedState, verifiedResult]);
+  const activeOutcomeChainState = React.useMemo(() => {
+    if (!document || !activeOutcomeChainStep) return undefined;
+    const node = document.logic.states[activeOutcomeChainStep.stateId];
+    return node?.kind === "outcomeChain" ? node : undefined;
+  }, [activeOutcomeChainStep, document]);
 
   const defaultClock = React.useMemo(
     () => getRealTodayClock(document?.timezone ?? catalog.defaultTimezone),
@@ -1950,8 +2025,7 @@ function LiveFlow({
                           className="h-auto w-full justify-between px-1 py-1 text-xs text-muted-foreground hover:text-foreground"
                         >
                           <span>
-                            Legacy system values ({legacyOutcomeEntries.length})
-                            — not shown to students
+                            Technical details ({legacyOutcomeEntries.length})
                           </span>
                         </Button>
                       </CollapsibleTrigger>
@@ -1969,8 +2043,7 @@ function LiveFlow({
                                 </span>
                               )}
                               <Badge variant="outline" className="text-[10px]">
-                                {item.legacyNote ??
-                                  "Old system value, not shown to students"}
+                                {item.legacyNote ?? "Internal output"}
                               </Badge>
                             </div>
                             <span className="font-medium">
@@ -2056,6 +2129,15 @@ function LiveFlow({
                 />
               )}
 
+              {activeOutcomeChainStep?.outcomeChainTrace && (
+                <OutcomeChainJourneyBanner
+                  state={activeOutcomeChainState}
+                  trace={activeOutcomeChainStep.outcomeChainTrace}
+                  catalog={catalog}
+                  advancedMode={advancedMode}
+                />
+              )}
+
               <UnifiedStepOutcomeTable
                 rows={stepRows}
                 catalog={catalog}
@@ -2097,6 +2179,98 @@ function LiveFlow({
             <AccordionTrigger>Business rules</AccordionTrigger>
             <AccordionContent>
               <div className="grid gap-2 pt-2 text-sm">
+                {document && (
+                  <PatternViewBar
+                    doc={document}
+                    stateId={patternViewStateId}
+                    sessionOverride={sessionViewOverride}
+                    onSelectSessionView={handleSelectSessionView}
+                    readOnly
+                    advancedMode={advancedMode}
+                  />
+                )}
+                {document &&
+                  (() => {
+                    const activeLensView = effectivePatternView?.viewId;
+                    if (activeLensView === "pivotGrid2D") {
+                      const targetId =
+                        (patternViewStateId &&
+                        document.logic.states[patternViewStateId]?.kind ===
+                          "decisionTable"
+                          ? patternViewStateId
+                          : Object.entries(document.logic.states).find(
+                              ([, st]) => st.kind === "decisionTable",
+                            )?.[0]) ?? null;
+                      const dtState = targetId
+                        ? document.logic.states[targetId]
+                        : undefined;
+                      if (dtState?.kind === "decisionTable") {
+                        const dtTrace = verifiedResult?.trace.steps.find(
+                          (step) => step.stateId === targetId,
+                        );
+                        return (
+                          <PivotGrid2DLens
+                            state={dtState}
+                            catalog={catalog}
+                            traceStep={dtTrace}
+                            readOnly
+                            advancedMode={advancedMode}
+                          />
+                        );
+                      }
+                    }
+                    if (activeLensView === "lifecycleMatrix") {
+                      return (
+                        <LifecycleMatrixLens
+                          doc={document}
+                          evalResult={verifiedResult ?? undefined}
+                          onTriggerEvent={(event, currState) => {
+                            setCurrentState(currState);
+                            setEventName(event);
+                          }}
+                          readOnly
+                          advancedMode={advancedMode}
+                        />
+                      );
+                    }
+                    if (activeLensView === "scorecard") {
+                      return (
+                        <ScorecardLens
+                          doc={document}
+                          evalResult={verifiedResult ?? undefined}
+                          snapshot={activeResultSnapshot}
+                          catalog={catalog}
+                          advancedMode={advancedMode}
+                        />
+                      );
+                    }
+                    if (
+                      activeLensView === "waterfall" ||
+                      activeLensView === "gatekeeperFunnel"
+                    ) {
+                      return (
+                        <WaterfallAndFunnelLens
+                          doc={document}
+                          mode={activeLensView}
+                          evalResult={verifiedResult ?? undefined}
+                          catalog={catalog}
+                          advancedMode={advancedMode}
+                        />
+                      );
+                    }
+                    if (activeLensView === "decisionTree") {
+                      return (
+                        <DecisionTreeLens
+                          doc={document}
+                          rootStateId={patternViewStateId}
+                          trace={verifiedResult?.trace}
+                          onSelectState={setSelectedState}
+                          advancedMode={advancedMode}
+                        />
+                      );
+                    }
+                    return null;
+                  })()}
                 {explanation.description &&
                   explanation.description !== live.description && (
                     <p className="max-w-prose text-muted-foreground">
@@ -2131,6 +2305,26 @@ function LiveFlow({
                           {node.description}
                         </p>
                       )}
+                      {(() => {
+                        const rawState = document?.logic.states[node.id];
+                        if (rawState?.kind !== "outcomeChain") return null;
+                        const chainTrace = verifiedResult?.trace.steps.find(
+                          (step) => step.stateId === node.id,
+                        )?.outcomeChainTrace;
+                        return (
+                          <OutcomeChainEditor
+                            stateId={node.id}
+                            state={rawState}
+                            catalog={catalog}
+                            trace={chainTrace}
+                            activeView={
+                              effectivePatternView?.viewId as OutcomeChainEditorProps["activeView"]
+                            }
+                            readOnly
+                            advancedMode={advancedMode}
+                          />
+                        );
+                      })()}
                       {node.rules.length > 0 && (
                         <ul className="grid gap-1 text-muted-foreground">
                           {node.rules.map((rule) => {

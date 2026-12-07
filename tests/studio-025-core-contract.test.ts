@@ -501,7 +501,32 @@ describe("0.2.5 Core Contract, Prose, Ordinals, Diff & Rule-Scenario Coverage", 
         ORDER_CATALOG,
         { style: "plain" },
       ),
+    ).toBe("Manual Override Date has a valid date");
+    expect(
+      describeConditionNode(
+        { op: "isSet", fact: "db.manualOverrideDate" },
+        ORDER_CATALOG,
+        { style: "plain" },
+      ),
     ).toBe("Manual Override Date is set");
+    expect(
+      describeConditionNode(
+        { op: "isValid", fact: "req.emiDocURL" },
+        {
+          ...ORDER_CATALOG,
+          facts: {
+            ...ORDER_CATALOG.facts,
+            "req.emiDocURL": {
+              id: "req.emiDocURL",
+              namespace: "req",
+              label: "fallback.emiDocURL",
+              valueType: "string",
+            },
+          },
+        },
+        { style: "plain" },
+      ),
+    ).toBe("Fallback EMI doc URL has a valid value");
     expect(
       describeConditionNode(
         { op: "truthy", fact: "db.vipFlag" },

@@ -38,6 +38,7 @@ import {
   NOT_SET_SENTINEL,
   type ScalarPrimitive,
 } from "../core/types";
+import { enumerateOutcomeChainTargets } from "./outcomeChainCoverage";
 import {
   BulkGenerationLimitError,
   type BulkGeneratorOptions,
@@ -188,6 +189,14 @@ function scanDocumentAst(doc: LogicDocument): AstScanResult {
           if (tr.when) {
             collectConditionPredicates(tr.when, predicates);
           }
+        }
+        break;
+      case "outcomeChain":
+        for (const rule of state.initialRules) {
+          collectConditionPredicates(rule.when, predicates);
+        }
+        for (const tr of state.transitions) {
+          collectConditionPredicates(tr.when, predicates);
         }
         break;
       case "subflow":
@@ -2394,6 +2403,18 @@ function traceMatchesTargetRule(
         ) {
           return true;
         }
+        if (step.outcomeChainTrace) {
+          if (step.outcomeChainTrace.matchedInitialRuleId === targetRuleId) {
+            return true;
+          }
+          if (
+            step.outcomeChainTrace.hops.some(
+              (h) => h.transitionId === targetRuleId,
+            )
+          ) {
+            return true;
+          }
+        }
       }
       if (step.subflowTrace && walk(step.subflowTrace, false)) {
         return true;
@@ -2417,6 +2438,14 @@ function collectTraceMatchedIds(trace: ExecutionTrace): {
       }
       if (step.matchedRuleId) matchedRuleIds.push(step.matchedRuleId);
       if (step.matchedRowIds) matchedRuleIds.push(...step.matchedRowIds);
+      if (step.outcomeChainTrace) {
+        if (step.outcomeChainTrace.matchedInitialRuleId) {
+          matchedRuleIds.push(step.outcomeChainTrace.matchedInitialRuleId);
+        }
+        for (const hop of step.outcomeChainTrace.hops) {
+          matchedRuleIds.push(hop.transitionId);
+        }
+      }
       if (step.subflowTrace) walk(step.subflowTrace);
     }
   };
@@ -2427,7 +2456,7 @@ function collectTraceMatchedIds(trace: ExecutionTrace): {
 interface EnumeratedRuleTarget {
   subflowId?: string;
   stateId: string;
-  stateKind: "branch" | "decisionTable" | "step";
+  stateKind: "branch" | "decisionTable" | "step" | "outcomeChain";
   ruleId: string;
   ruleIndex: number;
   ruleLabel: string;
@@ -2645,6 +2674,30 @@ function enumerateRuleTargetsForDoc(
           enqueue(tgt, nextPath);
         }
         enqueue(state.defaultTarget, item.path);
+        break;
+      }
+      case "outcomeChain": {
+        const entries = enumerateOutcomeChainTargets({
+          subflowId,
+          stateId: item.stateId,
+          state,
+          pathConditions: item.path,
+          mapFactFn,
+          remapCondition: remapConditionFacts,
+        });
+        for (const entry of entries) {
+          out.push(entry.target);
+          if (entry.routeToState) {
+            enqueue(entry.routeToState, entry.routePath ?? item.path);
+          }
+        }
+        for (const routeTarget of Object.values(state.outputRoutes ?? {})) {
+          enqueue(routeTarget, item.path);
+        }
+        for (const outcome of state.outcomes) {
+          if (outcome.target) enqueue(outcome.target, item.path);
+        }
+        enqueue(state.next, item.path);
         break;
       }
       case "terminal":

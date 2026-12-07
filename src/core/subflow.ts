@@ -1,4 +1,5 @@
 import { computeLogicHash, isForbiddenObjectKey } from "./canonical";
+import { collectStateTargets } from "./graphTopology";
 import { createLogicDocument, extractFactManifest } from "./manifest";
 import type {
   LogicDocument,
@@ -32,29 +33,7 @@ function cloneJson<T>(value: T): T {
 }
 
 function getAllStateTargets(state: LogicStateNode): string[] {
-  switch (state.kind) {
-    case "branch":
-      return [...state.rules.map((r) => r.target), state.defaultTarget];
-    case "decisionTable": {
-      const targets: string[] = [];
-      for (const row of state.rows) {
-        if (row.target !== undefined) targets.push(row.target);
-      }
-      if (state.defaultTarget !== undefined) targets.push(state.defaultTarget);
-      return targets;
-    }
-    case "compute":
-      return [state.next];
-    case "step":
-      return state.transitions.map((t) => t.target);
-    case "subflow": {
-      const targets = Object.values(state.outputRoutes);
-      if (state.defaultTarget !== undefined) targets.push(state.defaultTarget);
-      return targets;
-    }
-    case "terminal":
-      return [];
-  }
+  return collectStateTargets(state);
 }
 
 function rewriteStateTargets(
@@ -102,6 +81,28 @@ function rewriteStateTargets(
           state.defaultTarget !== undefined
             ? mapper(state.defaultTarget)
             : undefined,
+      };
+    }
+    case "outcomeChain": {
+      let nextOutputRoutes: Record<string, string> | undefined;
+      if (state.outputRoutes) {
+        nextOutputRoutes = {};
+        for (const [outcomeId, target] of Object.entries(state.outputRoutes)) {
+          if (isForbiddenObjectKey(outcomeId)) continue;
+          nextOutputRoutes[outcomeId] = mapper(target);
+        }
+      }
+      return {
+        ...state,
+        outcomes: state.outcomes.map((outcome) =>
+          outcome.target !== undefined
+            ? { ...outcome, target: mapper(outcome.target) }
+            : outcome,
+        ),
+        ...(nextOutputRoutes !== undefined && {
+          outputRoutes: nextOutputRoutes,
+        }),
+        next: mapper(state.next),
       };
     }
     case "terminal":

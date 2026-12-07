@@ -22,6 +22,7 @@ import {
   type StaticDiagnostic,
   analyzeLogicDocument,
   buildFactUsageIndex,
+  collectStateTargets,
   extractCompositeFactManifest,
   extractFactManifest,
   flowToMermaid,
@@ -75,33 +76,7 @@ interface CheckItemStatus {
 }
 
 function getRuntimeStateTargets(state: LogicStateNode): string[] {
-  switch (state.kind) {
-    case "branch":
-      return [
-        ...state.rules
-          .filter((rule) => rule.enabled !== false)
-          .map((rule) => rule.target),
-        state.defaultTarget,
-      ];
-    case "decisionTable":
-      return [
-        ...state.rows
-          .filter((row) => row.enabled !== false)
-          .flatMap((row) => (row.target === undefined ? [] : [row.target])),
-        ...(state.defaultTarget === undefined ? [] : [state.defaultTarget]),
-      ];
-    case "compute":
-      return [state.next];
-    case "step":
-      return state.transitions.map((transition) => transition.target);
-    case "subflow":
-      return [
-        ...Object.values(state.outputRoutes),
-        ...(state.defaultTarget === undefined ? [] : [state.defaultTarget]),
-      ];
-    case "terminal":
-      return [];
-  }
+  return collectStateTargets(state, { includeDisabled: false });
 }
 
 function formatReaderRole(

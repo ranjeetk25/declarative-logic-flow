@@ -1019,6 +1019,170 @@ describe("Track C React Studio SSR rendering", () => {
     expect(predHtml).toContain("calendarDays");
   });
 
+  test("shows explicit authoring controls and scoped diagnostics for branch rules", () => {
+    const doc = updateBranchRule(
+      createFixtureDoc(),
+      "slot_gate",
+      "r_countdown",
+      {
+        meta: {
+          source:
+            "https://github.com/example/service/blob/abcdef/deadline.ts#L18",
+        },
+      },
+    );
+    const html = renderToStaticMarkup(
+      React.createElement(RuleMatrixEditor, {
+        doc,
+        stateId: "slot_gate",
+        catalog: testCatalog,
+        diagnostics: [
+          {
+            severity: "error",
+            code: "UNKNOWN_FACT",
+            stateId: "slot_gate",
+            ruleId: "r_countdown",
+            message: "Choose an existing fact",
+          },
+          {
+            severity: "error",
+            code: "UNKNOWN_FACT",
+            stateId: "another_step",
+            ruleId: "r_countdown",
+            message: "Error from another step",
+          },
+        ],
+        onChangeDocument: () => {},
+      }),
+    );
+    expect(html).toContain('aria-label="Rule priority and outcomes"');
+    expect(html).toContain('aria-label="Edit rule Countdown -5..-3d"');
+    expect(html).toContain('aria-label="Move Countdown -5..-3d earlier"');
+    expect(html).toContain('aria-label="Move Countdown -5..-3d later"');
+    expect(html).toContain(
+      'href="https://github.com/example/service/blob/abcdef/deadline.ts#L18"',
+    );
+    expect(html).toContain("Choose an existing fact");
+    expect(html).not.toContain("Error from another step");
+    const preview = renderToStaticMarkup(
+      React.createElement(RuleMatrixEditor, {
+        doc,
+        stateId: "slot_gate",
+        catalog: testCatalog,
+        readOnly: true,
+        onChangeDocument: () => {},
+      }),
+    );
+    expect(preview).toContain("Countdown -5..-3d");
+    expect(preview).not.toContain('aria-label="Edit rule Countdown -5..-3d"');
+  });
+
+  test("marks statically shadowed and unreachable rules and attributes validation errors", () => {
+    const feeUnpaid = {
+      op: "eq",
+      fact: "req.hasPaidBookingFee",
+      value: false,
+    } as const;
+    let doc = updateBranchRule(createFixtureDoc(), "slot_gate", "r_countdown", {
+      when: feeUnpaid,
+    });
+    doc = addBranchRule(doc, "slot_gate", {
+      id: "shadowed",
+      when: feeUnpaid,
+    });
+    doc = addBranchRule(doc, "slot_gate", {
+      id: "unreachable",
+      when: {
+        op: "all",
+        conditions: [feeUnpaid, { ...feeUnpaid, value: true }],
+      },
+    });
+    doc = addBranchRule(doc, "slot_gate", {
+      id: "invalid_regex",
+      enabled: false,
+      when: {
+        op: "regex",
+        fact: "db.qualifier.counsellingTier",
+        value: "(",
+      },
+    });
+    const diagnostics = analyzeLogicDocument(doc, testCatalog);
+    expect(diagnostics).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: "BRANCH_SHADOWED_RULE",
+          ruleId: "shadowed",
+        }),
+        expect.objectContaining({
+          code: "BRANCH_UNREACHABLE_RULE",
+          ruleId: "unreachable",
+        }),
+        expect.objectContaining({
+          code: "INVALID_REGEX",
+          ruleId: "invalid_regex",
+          severity: "error",
+        }),
+      ]),
+    );
+    const html = renderToStaticMarkup(
+      React.createElement(RuleMatrixEditor, {
+        doc,
+        stateId: "slot_gate",
+        focusedRuleId: "invalid_regex",
+        catalog: testCatalog,
+        diagnostics,
+        onChangeDocument: () => {},
+      }),
+    );
+    expect(html).toContain("Shadowed by earlier rules");
+    expect(html).toContain("Cannot match");
+    expect(html).toContain("1 error");
+    expect(html).toContain("Regular expression is invalid");
+  });
+
+  test("shows inline fixed-day editing and distinct scenario trace statuses", () => {
+    let doc = updateBranchRule(createFixtureDoc(), "slot_gate", "r_countdown", {
+      outputExpressions: {
+        deadline: {
+          kind: "dateAdd",
+          fact: "db.qualifier.slotTime",
+          direction: -1,
+          days: { kind: "const", value: 3 },
+          endOfDay: true,
+        },
+      },
+    });
+    doc = addBranchRule(doc, "slot_gate", { id: "winner", label: "Winner" });
+    doc = addBranchRule(doc, "slot_gate", { id: "unreached" });
+    const evaluationResult = evaluateFlow(
+      doc,
+      {
+        snapshot: { db: {}, req: { "req.hasPaidBookingFee": false } },
+        clock: { nowIso: "2026-12-03T00:00:00.000Z", timezone: "Asia/Kolkata" },
+      },
+      testCatalog,
+    );
+    const html = renderToStaticMarkup(
+      React.createElement(RuleMatrixEditor, {
+        doc,
+        stateId: "slot_gate",
+        catalog: testCatalog,
+        evaluationResult,
+        onChangeDocument: () => {},
+      }),
+    );
+    expect(html).toContain(
+      'aria-label="Deadline day adjustment for Countdown -5..-3d"',
+    );
+    expect(html).toContain('value="-3"');
+    expect(html).toContain("Applied to this scenario");
+    expect(html).toContain("Checked and skipped");
+    expect(html).toContain("Not reached");
+    expect(html).not.toContain("Shadowed by earlier rules");
+    expect(html).not.toContain("Cannot match");
+    expect(html).toContain("Edit rule");
+  });
+
   test("renders <RuleMatrixEditor /> across all 6 state node kinds", () => {
     const doc = createFixtureDoc();
     const bulk: BulkRunResult = runBulkSuite(doc, testCatalog, {

@@ -1800,6 +1800,91 @@ export function extractUnifiedStepRows(params: {
         skippedHigherPriorityRules: breakdown.skippedHigherPriority,
         bypassedLowerPriorityRules: breakdown.bypassedLowerPriority,
       });
+      return;
+    }
+
+    if (state.kind === "outcomeChain") {
+      const chainTrace = traceStep?.outcomeChainTrace;
+      const labelForOutcome = (id: string) =>
+        advancedMode
+          ? id
+          : (state.outcomes.find((o) => o.id === id)?.label ?? id);
+      const evaluated = chainTrace?.evaluatedTransitions ?? [];
+      const allEvaluatedRules: SkippedRuleDetail[] = evaluated.map(
+        (tr, tIdx) => ({
+          index: tIdx + 1,
+          id: tr.transitionId,
+          label:
+            tr.label ??
+            `${labelForOutcome(tr.evaluatedFromOutcome)} → ${labelForOutcome(tr.to)}`,
+          status: tr.selected ? "matched" : (tr.skippedReason ?? "not_matched"),
+          enabled: tr.skippedReason !== "disabled",
+          skipped: !tr.selected && Boolean(tr.skippedReason),
+          matched: tr.matched,
+          selected: tr.selected,
+          leaves: tr.leafTraces,
+          whenSummary: `${labelForOutcome(tr.evaluatedFromOutcome)} → ${labelForOutcome(tr.to)}${tr.skippedReason ? ` (${tr.skippedReason})` : ""}`,
+        }),
+      );
+      const chips: RuleChipItem[] = evaluated.map((tr, tIdx) => ({
+        index: tIdx + 1,
+        id: tr.transitionId,
+        label: tr.label ?? tr.transitionId,
+        state: tr.selected
+          ? "matched"
+          : tr.skippedReason === "disabled"
+            ? "disabled"
+            : "failed",
+      }));
+      const matchedId =
+        chainTrace?.hops.at(-1)?.transitionId ??
+        chainTrace?.matchedInitialRuleId ??
+        null;
+      const initLabel = chainTrace
+        ? labelForOutcome(chainTrace.initialOutcomeId)
+        : "";
+      const finalLabel = chainTrace
+        ? labelForOutcome(chainTrace.finalOutcomeId)
+        : "";
+      const hopCount = chainTrace?.hops.length ?? 0;
+      const transitionSummary = chainTrace
+        ? `${initLabel} → ${finalLabel} (${pluralize(hopCount, "hop")})`
+        : "Not reached";
+      const outputMeta = contractOutputsByKey.get(state.outcomeKey);
+
+      rows.push({
+        stepNumber: idx + 1,
+        stateId,
+        stepLabel: resolveFriendlyStepLabel(),
+        kind: "outcomeChain",
+        reached: Boolean(traceStep),
+        matchedRuleId: matchedId,
+        matchedRuleCode: matchedId,
+        matchedRuleLabel: transitionSummary,
+        matchedRuleIndex: null,
+        totalRuleCount: state.transitions.length,
+        ruleChipStrip: chips,
+        primaryOutputKey: state.outcomeKey,
+        primaryOutputLabel: formatOutputLabel(
+          state.outcomeKey,
+          doc,
+          catalog,
+          outputMeta?.label,
+        ),
+        primaryValue: chainTrace?.finalOutcomeId,
+        primaryIsDate: false,
+        formattedPrimaryValue: chainTrace ? finalLabel : "—",
+        countdown: null,
+        whySummary: chainTrace
+          ? `${transitionSummary} · ${chainTrace.stoppedReason}`
+          : "Not reached",
+        anchorLink: null,
+        allEvaluatedRules,
+        skippedHigherPriorityRules: allEvaluatedRules.filter(
+          (r) => !r.selected,
+        ),
+        bypassedLowerPriorityRules: [],
+      });
     }
   });
 

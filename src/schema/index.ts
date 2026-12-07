@@ -221,6 +221,7 @@ export const DecisionTableStateNodeSchema = z.object({
   label: z.string().optional(),
   description: z.string().optional(),
   hitPolicy: z.enum(["FIRST", "UNIQUE", "COLLECT", "PRIORITY"]),
+  collectMode: z.enum(["overwrite", "sum", "appendArray"]).optional(),
   inputs: z.array(z.string().min(1)),
   rows: z.array(
     z.object({
@@ -307,6 +308,85 @@ export const SubflowStateNodeSchema = z.object({
     .optional(),
 });
 
+export const OutcomeToneSchema = z.enum([
+  "neutral",
+  "info",
+  "success",
+  "warning",
+  "destructive",
+]);
+
+export const OutcomeTransitionDirectionSchema = z.enum([
+  "promote",
+  "demote",
+  "lateral",
+  "override",
+]);
+
+export const OutcomeDefSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().optional(),
+  description: z.string().optional(),
+  rank: z.number().optional(),
+  tone: OutcomeToneSchema.optional(),
+  output: z.record(z.string(), z.unknown()).optional(),
+  outputExpressions: OutputExpressionsSchema.optional(),
+  effects: z.array(DeclarativeEffectSchema).optional(),
+  target: z.string().min(1).optional(),
+});
+
+export const OutcomeDerivationRuleSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().optional(),
+  enabled: z.boolean().optional(),
+  when: ConditionNodeSchema,
+  outcomeId: z.string().min(1),
+  output: z.record(z.string(), z.unknown()).optional(),
+  outputExpressions: OutputExpressionsSchema.optional(),
+  effects: z.array(DeclarativeEffectSchema).optional(),
+});
+
+export const OutcomeStageDefSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().optional(),
+  description: z.string().optional(),
+});
+
+export const OutcomeTransitionSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().optional(),
+  enabled: z.boolean().optional(),
+  from: z.union([z.string().min(1), z.array(z.string().min(1))]),
+  to: z.string().min(1),
+  stage: z.string().min(1).optional(),
+  priority: z.number().optional(),
+  direction: OutcomeTransitionDirectionSchema.optional(),
+  onlyIfInitialIn: z.array(z.string().min(1)).optional(),
+  when: ConditionNodeSchema,
+  output: z.record(z.string(), z.unknown()).optional(),
+  outputExpressions: OutputExpressionsSchema.optional(),
+  effects: z.array(DeclarativeEffectSchema).optional(),
+});
+
+export const OutcomeChainStateNodeSchema = z.object({
+  kind: z.literal("outcomeChain"),
+  label: z.string().optional(),
+  description: z.string().optional(),
+  outcomeKey: z.string().min(1),
+  initialOutcomeKey: z.string().min(1).optional(),
+  outcomes: z.array(OutcomeDefSchema),
+  initialSource: z.enum(["rules", "existingOutcome"]).optional(),
+  initialRules: z.array(OutcomeDerivationRuleSchema),
+  defaultOutcomeId: z.string().min(1),
+  evaluationMode: z.enum(["chained", "staged"]),
+  visitPolicy: z.enum(["noRevisit", "allowRevisit"]).optional(),
+  maxHops: z.number().int().positive().optional(),
+  stages: z.array(OutcomeStageDefSchema).optional(),
+  transitions: z.array(OutcomeTransitionSchema),
+  outputRoutes: z.record(z.string(), z.string()).optional(),
+  next: z.string().min(1),
+});
+
 export const TerminalStateNodeSchema = z.object({
   kind: z.literal("terminal"),
   label: z.string().optional(),
@@ -323,6 +403,7 @@ export const LogicStateNodeSchema = z.discriminatedUnion("kind", [
   ComputeStateNodeSchema,
   StepStateNodeSchema,
   SubflowStateNodeSchema,
+  OutcomeChainStateNodeSchema,
   TerminalStateNodeSchema,
 ]);
 
@@ -385,6 +466,8 @@ const LogicDocumentShape = z.object({
     positions: z.record(z.string(), z.object({ x: z.number(), y: z.number() })),
     collapsedGroups: z.array(z.string()).optional(),
     notes: z.record(z.string(), z.string()).optional(),
+    preferredView: z.string().optional(),
+    stateViews: z.record(z.string(), z.string()).optional(),
   }),
   contract: z.object({
     logicHash: z.string().min(1),
@@ -536,6 +619,7 @@ export function getOpenAiStrictJsonSchema(): Record<string, unknown> {
             "kind",
             "label",
             "hitPolicy",
+            "collectMode",
             "inputs",
             "rows",
             "rules",
@@ -545,17 +629,35 @@ export function getOpenAiStrictJsonSchema(): Record<string, unknown> {
             "flowRef",
             "outputRoutes",
             "inputMap",
+            "outcomeKey",
+            "defaultOutcomeId",
+            "evaluationMode",
+            "next",
+            "outcomes",
+            "initialRules",
+            "stages",
+            "transitions",
           ],
           properties: {
             id: { type: "string" },
             kind: {
               type: "string",
-              enum: ["branch", "decisionTable", "terminal", "subflow"],
+              enum: [
+                "branch",
+                "decisionTable",
+                "terminal",
+                "subflow",
+                "outcomeChain",
+              ],
             },
             label: { type: ["string", "null"] },
             hitPolicy: {
               type: ["string", "null"],
               enum: ["FIRST", "UNIQUE", "COLLECT", "PRIORITY", null],
+            },
+            collectMode: {
+              type: ["string", "null"],
+              enum: ["overwrite", "sum", "appendArray", null],
             },
             inputs: { type: ["array", "null"], items: { type: "string" } },
             rows: {
@@ -619,6 +721,102 @@ export function getOpenAiStrictJsonSchema(): Record<string, unknown> {
             inputMap: {
               type: ["array", "null"],
               items: stringKvPair,
+            },
+            outcomeKey: { type: ["string", "null"] },
+            defaultOutcomeId: { type: ["string", "null"] },
+            evaluationMode: {
+              type: ["string", "null"],
+              enum: ["chained", "staged", null],
+            },
+            next: { type: ["string", "null"] },
+            outcomes: {
+              type: ["array", "null"],
+              items: {
+                type: "object",
+                additionalProperties: false,
+                required: ["id", "label", "rank", "tone", "output"],
+                properties: {
+                  id: { type: "string" },
+                  label: { type: ["string", "null"] },
+                  rank: { type: ["number", "null"] },
+                  tone: {
+                    type: ["string", "null"],
+                    enum: [
+                      "neutral",
+                      "info",
+                      "success",
+                      "warning",
+                      "destructive",
+                      null,
+                    ],
+                  },
+                  output: { type: ["array", "null"], items: kvPair },
+                },
+              },
+            },
+            initialRules: {
+              type: ["array", "null"],
+              items: {
+                type: "object",
+                additionalProperties: false,
+                required: [
+                  "id",
+                  "label",
+                  "combinator",
+                  "conditions",
+                  "outcomeId",
+                  "output",
+                ],
+                properties: {
+                  id: { type: "string" },
+                  label: { type: ["string", "null"] },
+                  combinator: { type: "string", enum: ["all", "anyGroup"] },
+                  conditions: { type: "array", items: predicate },
+                  outcomeId: { type: "string" },
+                  output: { type: ["array", "null"], items: kvPair },
+                },
+              },
+            },
+            stages: {
+              type: ["array", "null"],
+              items: {
+                type: "object",
+                additionalProperties: false,
+                required: ["id", "label"],
+                properties: {
+                  id: { type: "string" },
+                  label: { type: ["string", "null"] },
+                },
+              },
+            },
+            transitions: {
+              type: ["array", "null"],
+              items: {
+                type: "object",
+                additionalProperties: false,
+                required: [
+                  "id",
+                  "label",
+                  "from",
+                  "to",
+                  "stage",
+                  "priority",
+                  "combinator",
+                  "conditions",
+                  "output",
+                ],
+                properties: {
+                  id: { type: "string" },
+                  label: { type: ["string", "null"] },
+                  from: { type: "array", items: { type: "string" } },
+                  to: { type: "string" },
+                  stage: { type: ["string", "null"] },
+                  priority: { type: ["number", "null"] },
+                  combinator: { type: "string", enum: ["all", "anyGroup"] },
+                  conditions: { type: "array", items: predicate },
+                  output: { type: ["array", "null"], items: kvPair },
+                },
+              },
             },
           },
         },

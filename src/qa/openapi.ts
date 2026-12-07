@@ -1,3 +1,4 @@
+import { isForbiddenObjectKey } from "../core/canonical";
 import type { FactCatalog, FactDef } from "../core/catalog";
 import { extractFactManifest } from "../core/manifest";
 import type { LogicDocument } from "../core/types";
@@ -92,20 +93,33 @@ function inferJsonValueType(value: unknown): string {
   }
 }
 
+function recordOutputKeyType(
+  target: Map<string, Set<string>>,
+  key: string,
+  type?: string,
+): void {
+  if (isForbiddenObjectKey(key)) return;
+  let types = target.get(key);
+  if (!types) {
+    types = new Set<string>();
+    target.set(key, types);
+  }
+  if (type !== undefined) {
+    types.add(type);
+  }
+}
+
 function recordOutputMap(
   target: Map<string, Set<string>>,
   output: Readonly<Record<string, unknown>> | undefined,
 ): void {
   if (!output) return;
   for (const [key, value] of Object.entries(output)) {
-    let types = target.get(key);
-    if (!types) {
-      types = new Set<string>();
-      target.set(key, types);
-    }
-    if (value !== undefined) {
-      types.add(inferJsonValueType(value));
-    }
+    recordOutputKeyType(
+      target,
+      key,
+      value !== undefined ? inferJsonValueType(value) : undefined,
+    );
   }
 }
 
@@ -117,9 +131,7 @@ function collectOutcomeProperties(
   for (const portSpec of Object.values(doc.interface.exitPorts)) {
     if (!portSpec.outputKeys) continue;
     for (const key of portSpec.outputKeys) {
-      if (!keyTypes.has(key)) {
-        keyTypes.set(key, new Set<string>());
-      }
+      recordOutputKeyType(keyTypes, key);
     }
   }
 
@@ -145,6 +157,23 @@ function collectOutcomeProperties(
           recordOutputMap(keyTypes, tr.output);
         }
         recordOutputMap(keyTypes, state.defaultOutput);
+        break;
+      case "outcomeChain":
+        if (state.outcomeKey) {
+          recordOutputKeyType(keyTypes, state.outcomeKey, "string");
+        }
+        if (state.initialOutcomeKey) {
+          recordOutputKeyType(keyTypes, state.initialOutcomeKey, "string");
+        }
+        for (const outcome of state.outcomes) {
+          recordOutputMap(keyTypes, outcome.output);
+        }
+        for (const rule of state.initialRules) {
+          recordOutputMap(keyTypes, rule.output);
+        }
+        for (const tr of state.transitions) {
+          recordOutputMap(keyTypes, tr.output);
+        }
         break;
       case "compute":
       case "subflow":

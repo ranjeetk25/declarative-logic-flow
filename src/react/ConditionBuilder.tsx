@@ -112,8 +112,9 @@ function getPlainOperatorLabel(
     case "any":
       return "Any value";
     case "isSet":
-    case "isValid":
       return "is set";
+    case "isValid":
+      return valueType === "date" ? "has a valid date" : "has a valid value";
     case "truthy":
       return valueType === "boolean" ? "is Yes" : "is provided";
     case "falsy":
@@ -231,7 +232,11 @@ interface CatalogFactOption {
 }
 
 function resolveHumanFactGroup(id: string, def?: FactDef): string {
-  if (def?.group) return def.group;
+  if (def?.group) {
+    return /^[\w]+(?:\.[\w]+)+$/.test(def.group)
+      ? humanizeIdentifier(def.group)
+      : def.group;
+  }
   const parts = id.split(".");
   if (parts[0] === "db") {
     return parts.length >= 3 && parts[1]
@@ -895,15 +900,11 @@ export function PredicateEditor({
       case "isNotSet":
       case "isEmpty":
       case "isNotEmpty":
-        return (
+        return advancedMode ? (
           <Badge variant="outline" className="text-[11px]">
-            {advancedMode
-              ? value.op === "any"
-                ? "Matches any value"
-                : `Operator: ${value.op}`
-              : getPlainOperatorLabel(value.op, factDef?.valueType)}
+            {value.op === "any" ? "Matches any value" : `Operator: ${value.op}`}
           </Badge>
-        );
+        ) : null;
 
       case "eq":
       case "neq": {

@@ -8,7 +8,15 @@ import {
   humanizeIdentifier,
   isSensitiveFact,
 } from "./catalog";
+import { collectStateTargets } from "./graphTopology";
 import { extractCompositeFactManifest, extractFactManifest } from "./manifest";
+import {
+  type ExplainedRule,
+  type OutcomeChainExplainDeps,
+  diffOutcomeChainState,
+  explainOutcomeChainRules,
+  getMetaGroup,
+} from "./outcomeChainExplain";
 import { resolveSubflowDocument } from "./subflow";
 import {
   type ConditionNode,
@@ -46,7 +54,7 @@ export function formatExitPortLabel(
       ? ports[portId]?.description?.trim()
       : undefined;
   if (description) return description;
-  if (portId === "resolved") return "Rule matched";
+  if (portId === "resolved") return "A rule matched";
   if (portId === "none") return "No rule applies";
   return humanizeIdentifier(portId);
 }
@@ -67,10 +75,9 @@ export function formatStateLabel(
   if (advancedMode) return stateId;
   if (state?.kind === "terminal")
     return formatExitPortLabel(state.exitPort, doc);
-  if (state?.kind === "branch" && stateId === "pick")
-    return "Choose a matching rule";
+  if (state?.kind === "branch" && stateId === "pick") return "Check rules";
   if (state?.kind === "compute" && stateId === "calculate")
-    return "Prepare default values";
+    return "Calculate starting values";
   return humanizeIdentifier(stateId);
 }
 
@@ -94,7 +101,17 @@ export interface SemanticDiffChange {
     | "rule_removed"
     | "rule_reordered"
     | "rule_when_changed"
-    | "rule_then_changed";
+    | "rule_then_changed"
+    | "outcome_added"
+    | "outcome_removed"
+    | "outcome_changed"
+    | "initial_rule_added"
+    | "initial_rule_removed"
+    | "initial_rule_changed"
+    | "transition_added"
+    | "transition_removed"
+    | "transition_when_changed"
+    | "transition_changed";
   stateId?: string;
   ruleId?: string;
   summary: string;
@@ -142,11 +159,7 @@ function resolvePlainSubject(
   factId: string | undefined,
   catalog?: FactCatalog,
 ): string {
-  if (!factId) return "Today";
-  const fact = resolveFactDef(factId, catalog);
-  const rawLabel = fact?.label?.trim();
-  if (rawLabel && rawLabel !== factId) return rawLabel;
-  return formatFactLabel(factId, catalog);
+  return factId ? formatFactLabel(factId, catalog) : "Today";
 }
 
 /**
@@ -248,8 +261,9 @@ function describeConditionNodePlain(
     case "any":
       return "Always";
     case "isSet":
-    case "isValid":
       return `${subject} is set`;
+    case "isValid":
+      return `${subject} has a valid ${fact?.valueType === "date" ? "date" : "value"}`;
     case "isNotSet":
       return `${subject} is not set`;
     case "truthy":
@@ -414,28 +428,33 @@ export function describeConditionNode(
   }
 }
 
-interface ExplainedRule {
-  id: string;
-  label?: string;
-  when: string;
-  target?: string;
-  disabled?: boolean;
+function getOutcomeChainExplainDeps(): OutcomeChainExplainDeps {
+  return {
+    describeConditionNode,
+    describeRuleAssignments,
+    describeRuleThenSentence,
+  };
 }
 
 function explainRules(
   state: LogicStateNode,
   catalog?: FactCatalog,
+  doc?: LogicDocument,
 ): ExplainedRule[] {
   switch (state.kind) {
     case "branch":
       return [
-        ...state.rules.map(({ id, label, when, target, enabled }) => ({
-          id,
-          label,
-          when: describeConditionNode(when, catalog),
-          target,
-          disabled: enabled === false,
-        })),
+        ...state.rules.map(({ id, label, when, target, enabled, meta }) => {
+          const group = getMetaGroup(meta);
+          return {
+            id,
+            label,
+            ...(group ? { group } : {}),
+            when: describeConditionNode(when, catalog),
+            target,
+            disabled: enabled === false,
+          };
+        }),
         { id: "default", when: "Otherwise", target: state.defaultTarget },
       ];
     case "decisionTable":
@@ -482,6 +501,13 @@ function explainRules(
           ? [{ id: "default", when: "Otherwise", target: state.defaultTarget }]
           : []),
       ];
+    case "outcomeChain":
+      return explainOutcomeChainRules(
+        state,
+        getOutcomeChainExplainDeps(),
+        catalog,
+        doc,
+      );
     case "terminal":
       return [{ id: "exit", when: `Finish with ${state.exitPort}` }];
   }
@@ -512,14 +538,18 @@ export function explainLogicDocument(
               .join(" and ")
           : item.message,
       })),
-    nodes: Object.entries(document.logic.states).map(([id, state]) => ({
-      id,
-      label: state.label ?? id,
-      kind: state.kind,
-      description: state.description,
-      stubEnabled: state.kind === "subflow" && state.stub?.enabled === true,
-      rules: explainRules(state, catalog),
-    })),
+    nodes: Object.entries(document.logic.states).map(([id, state]) => {
+      const group = getMetaGroup(state.meta);
+      return {
+        id,
+        label: state.label ?? id,
+        kind: state.kind,
+        description: state.description,
+        ...(group ? { group } : {}),
+        stubEnabled: state.kind === "subflow" && state.stub?.enabled === true,
+        rules: explainRules(state, catalog, document),
+      };
+    }),
   };
 }
 
@@ -567,6 +597,27 @@ function indexDocument(document: LogicDocument) {
       for (const [exit, destination] of Object.entries(state.outputRoutes)) {
         edges.set(`${id}/exit:${exit}`, destination);
       }
+    }
+    if (state.kind === "outcomeChain") {
+      for (const rule of state.initialRules) {
+        rules.set(`${id}/initial:${rule.id}`, rule);
+      }
+      for (const tr of state.transitions) {
+        rules.set(`${id}/transition:${tr.id}`, tr);
+      }
+      for (const outcome of state.outcomes) {
+        if (outcome.target) {
+          edges.set(`${id}/outcome:${outcome.id}`, outcome.target);
+        }
+      }
+      for (const [outcomeId, destination] of Object.entries(
+        state.outputRoutes ?? {},
+      )) {
+        if (!isForbiddenObjectKey(outcomeId)) {
+          edges.set(`${id}/route:${outcomeId}`, destination);
+        }
+      }
+      edges.set(`${id}/next`, state.next);
     }
   }
   const manifest = extractFactManifest(document);
@@ -773,31 +824,7 @@ function getOrderedStateIds(doc: LogicDocument): string[] {
     ordered.push(id);
     const state = states[id];
     if (!state) continue;
-    const nextIds: string[] = [];
-    switch (state.kind) {
-      case "branch":
-        for (const r of state.rules) nextIds.push(r.target);
-        nextIds.push(state.defaultTarget);
-        break;
-      case "decisionTable":
-        for (const r of state.rows) {
-          if (r.target) nextIds.push(r.target);
-        }
-        if (state.defaultTarget) nextIds.push(state.defaultTarget);
-        break;
-      case "compute":
-        nextIds.push(state.next);
-        break;
-      case "step":
-        for (const t of state.transitions) nextIds.push(t.target);
-        break;
-      case "subflow":
-        for (const t of Object.values(state.outputRoutes)) nextIds.push(t);
-        if (state.defaultTarget) nextIds.push(state.defaultTarget);
-        break;
-      case "terminal":
-        break;
-    }
+    const nextIds = collectStateTargets(state);
     for (const target of nextIds) {
       if (
         !isForbiddenObjectKey(target) &&
@@ -873,6 +900,20 @@ function collectDirectStateOutputs(state: LogicStateNode): StateOutputInfo {
     case "subflow":
       recordBlock(state.stub?.outcome, undefined);
       break;
+    case "outcomeChain":
+      for (const k of [state.outcomeKey, state.initialOutcomeKey]) {
+        if (k && !isForbiddenObjectKey(k) && !seen.has(k)) {
+          seen.add(k);
+          keys.push(k);
+        }
+      }
+      for (const o of state.outcomes)
+        recordBlock(o.output, o.outputExpressions);
+      for (const r of state.initialRules)
+        recordBlock(r.output, r.outputExpressions);
+      for (const t of state.transitions)
+        recordBlock(t.output, t.outputExpressions);
+      break;
     case "compute":
       break;
   }
@@ -906,6 +947,9 @@ function countDocRules(
         }
         break;
       }
+      case "outcomeChain":
+        total += state.initialRules.length + state.transitions.length;
+        break;
       case "compute":
       case "terminal":
         break;
@@ -1168,6 +1212,12 @@ function summarizeFlowContractInternal(
       if (acc.staticVal === undefined && directOut.staticByKey.has(key)) {
         acc.staticVal = directOut.staticByKey.get(key);
       }
+      if (
+        state.kind === "outcomeChain" &&
+        (key === state.outcomeKey || key === state.initialOutcomeKey)
+      ) {
+        acc.valueType ??= "string";
+      }
     }
 
     const routes: Record<string, string> = {};
@@ -1195,6 +1245,18 @@ function summarizeFlowContractInternal(
       case "step":
         ruleCount = state.transitions.length;
         for (const t of state.transitions) routes[t.id] = t.target;
+        break;
+      case "outcomeChain":
+        ruleCount = state.initialRules.length + state.transitions.length;
+        for (const o of state.outcomes) {
+          if (o.target !== undefined) routes[o.id] = o.target;
+        }
+        for (const [outcomeId, target] of Object.entries(
+          state.outputRoutes ?? {},
+        )) {
+          if (!isForbiddenObjectKey(outcomeId)) routes[outcomeId] = target;
+        }
+        defaultTarget = state.next;
         break;
       case "terminal":
         break;
@@ -1836,6 +1898,8 @@ function describeStateActionSummary(
       )
         .map(([port, tgt]) => `${port} -> ${tgt}`)
         .join(", ")}`;
+    case "outcomeChain":
+      return `Outcome "${state.outcomeKey}": ${state.outcomes.length} outcomes, ${state.transitions.length} transitions -> ${state.next}`;
     case "terminal":
       return `Exit ${state.exitPort}: ${describeRuleThenSentence(
         {
@@ -2305,6 +2369,24 @@ export function computeSemanticFlowDiff(
       continue;
     }
 
+    if (
+      prevState.kind === "outcomeChain" &&
+      nextState.kind === "outcomeChain"
+    ) {
+      diffOutcomeChainState({
+        stateId,
+        stateLabel,
+        prevState,
+        nextState,
+        prevDoc,
+        nextDoc,
+        deps: getOutcomeChainExplainDeps(),
+        catalog,
+        changes,
+      });
+      continue;
+    }
+
     // Rule-bearing states: branch, decisionTable, step
     if (
       prevState.kind === "decisionTable" &&
@@ -2321,6 +2403,18 @@ export function computeSemanticFlowDiff(
           summary: `Decision table "${stateLabel}" hit policy or columns updated`,
           before: `${prevState.hitPolicy} (${prevState.inputs.join(", ")})`,
           after: `${nextState.hitPolicy} (${nextState.inputs.join(", ")})`,
+        });
+      }
+      if (
+        (prevState.collectMode ?? "overwrite") !==
+        (nextState.collectMode ?? "overwrite")
+      ) {
+        changes.push({
+          kind: "state_changed",
+          stateId,
+          summary: `Decision table "${stateLabel}" collect mode updated`,
+          before: prevState.collectMode ?? "overwrite",
+          after: nextState.collectMode ?? "overwrite",
         });
       }
     }

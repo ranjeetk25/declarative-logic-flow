@@ -34,6 +34,14 @@ function extractMatchedRuleIds(steps: readonly StateTraceStep[]): string[] {
     if (step.matchedRowIds) {
       ids.push(...step.matchedRowIds);
     }
+    if (step.outcomeChainTrace) {
+      if (step.outcomeChainTrace.matchedInitialRuleId) {
+        ids.push(step.outcomeChainTrace.matchedInitialRuleId);
+      }
+      for (const hop of step.outcomeChainTrace.hops) {
+        ids.push(hop.transitionId);
+      }
+    }
   }
   return ids;
 }
@@ -95,6 +103,22 @@ function diffById<T extends { id: string }>(
   return { added, removed, modified };
 }
 
+function pushIdDiff(
+  details: string[],
+  label: string,
+  diff: { added: string[]; removed: string[]; modified: string[] },
+): void {
+  if (diff.added.length > 0) {
+    details.push(`added ${label} [${diff.added.join(", ")}]`);
+  }
+  if (diff.removed.length > 0) {
+    details.push(`removed ${label} [${diff.removed.join(", ")}]`);
+  }
+  if (diff.modified.length > 0) {
+    details.push(`modified ${label} [${diff.modified.join(", ")}]`);
+  }
+}
+
 function describeStateModification(
   stateId: string,
   prev: LogicStateNode,
@@ -110,16 +134,7 @@ function describeStateModification(
   switch (curr.kind) {
     case "branch": {
       const p = prev as Extract<LogicStateNode, { kind: "branch" }>;
-      const ruleDiff = diffById(p.rules, curr.rules);
-      if (ruleDiff.added.length > 0) {
-        details.push(`added rules [${ruleDiff.added.join(", ")}]`);
-      }
-      if (ruleDiff.removed.length > 0) {
-        details.push(`removed rules [${ruleDiff.removed.join(", ")}]`);
-      }
-      if (ruleDiff.modified.length > 0) {
-        details.push(`modified rules [${ruleDiff.modified.join(", ")}]`);
-      }
+      pushIdDiff(details, "rules", diffById(p.rules, curr.rules));
       if (p.defaultTarget !== curr.defaultTarget) {
         details.push(
           `defaultTarget \`${p.defaultTarget}\` -> \`${curr.defaultTarget}\``,
@@ -141,16 +156,7 @@ function describeStateModification(
       if (canonicalizeJson(p.inputs) !== canonicalizeJson(curr.inputs)) {
         details.push("inputs changed");
       }
-      const rowDiff = diffById(p.rows, curr.rows);
-      if (rowDiff.added.length > 0) {
-        details.push(`added rows [${rowDiff.added.join(", ")}]`);
-      }
-      if (rowDiff.removed.length > 0) {
-        details.push(`removed rows [${rowDiff.removed.join(", ")}]`);
-      }
-      if (rowDiff.modified.length > 0) {
-        details.push(`modified rows [${rowDiff.modified.join(", ")}]`);
-      }
+      pushIdDiff(details, "rows", diffById(p.rows, curr.rows));
       if (p.defaultTarget !== curr.defaultTarget) {
         details.push(
           `defaultTarget \`${p.defaultTarget ?? "(none)"}\` -> \`${curr.defaultTarget ?? "(none)"}\``,
@@ -160,16 +166,11 @@ function describeStateModification(
     }
     case "step": {
       const p = prev as Extract<LogicStateNode, { kind: "step" }>;
-      const trDiff = diffById(p.transitions, curr.transitions);
-      if (trDiff.added.length > 0) {
-        details.push(`added transitions [${trDiff.added.join(", ")}]`);
-      }
-      if (trDiff.removed.length > 0) {
-        details.push(`removed transitions [${trDiff.removed.join(", ")}]`);
-      }
-      if (trDiff.modified.length > 0) {
-        details.push(`modified transitions [${trDiff.modified.join(", ")}]`);
-      }
+      pushIdDiff(
+        details,
+        "transitions",
+        diffById(p.transitions, curr.transitions),
+      );
       if (p.screen !== curr.screen) {
         details.push(
           `screen \`${p.screen ?? "(none)"}\` -> \`${curr.screen ?? "(none)"}\``,
@@ -179,20 +180,64 @@ function describeStateModification(
     }
     case "compute": {
       const p = prev as Extract<LogicStateNode, { kind: "compute" }>;
-      const assignDiff = diffById(p.assignments, curr.assignments);
-      if (assignDiff.added.length > 0) {
-        details.push(`added assignments [${assignDiff.added.join(", ")}]`);
+      pushIdDiff(
+        details,
+        "assignments",
+        diffById(p.assignments, curr.assignments),
+      );
+      if (p.next !== curr.next) {
+        details.push(`next \`${p.next}\` -> \`${curr.next}\``);
       }
-      if (assignDiff.removed.length > 0) {
-        details.push(`removed assignments [${assignDiff.removed.join(", ")}]`);
-      }
-      if (assignDiff.modified.length > 0) {
+      break;
+    }
+    case "outcomeChain": {
+      const p = prev as Extract<LogicStateNode, { kind: "outcomeChain" }>;
+      if (p.outcomeKey !== curr.outcomeKey) {
         details.push(
-          `modified assignments [${assignDiff.modified.join(", ")}]`,
+          `outcomeKey \`${p.outcomeKey}\` -> \`${curr.outcomeKey}\``,
+        );
+      }
+      if (p.initialOutcomeKey !== curr.initialOutcomeKey) {
+        details.push(
+          `initialOutcomeKey \`${p.initialOutcomeKey ?? "(none)"}\` -> \`${curr.initialOutcomeKey ?? "(none)"}\``,
+        );
+      }
+      if (p.defaultOutcomeId !== curr.defaultOutcomeId) {
+        details.push(
+          `defaultOutcomeId \`${p.defaultOutcomeId}\` -> \`${curr.defaultOutcomeId}\``,
+        );
+      }
+      if (p.evaluationMode !== curr.evaluationMode) {
+        details.push(
+          `evaluationMode \`${p.evaluationMode}\` -> \`${curr.evaluationMode}\``,
+        );
+      }
+      if (p.visitPolicy !== curr.visitPolicy) {
+        details.push(
+          `visitPolicy \`${p.visitPolicy ?? "(none)"}\` -> \`${curr.visitPolicy ?? "(none)"}\``,
         );
       }
       if (p.next !== curr.next) {
         details.push(`next \`${p.next}\` -> \`${curr.next}\``);
+      }
+      pushIdDiff(details, "outcomes", diffById(p.outcomes, curr.outcomes));
+      pushIdDiff(
+        details,
+        "initialRules",
+        diffById(p.initialRules, curr.initialRules),
+      );
+      pushIdDiff(
+        details,
+        "transitions",
+        diffById(p.transitions, curr.transitions),
+      );
+      if (
+        canonicalizeJson(p.outputRoutes) !== canonicalizeJson(curr.outputRoutes)
+      ) {
+        details.push("outputRoutes updated");
+      }
+      if (canonicalizeJson(p.stages) !== canonicalizeJson(curr.stages)) {
+        details.push("stages updated");
       }
       break;
     }

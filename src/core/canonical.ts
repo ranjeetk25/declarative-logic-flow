@@ -66,6 +66,16 @@ export function isForbiddenObjectKey(key: string): boolean {
   return FORBIDDEN_OBJECT_KEYS.has(key);
 }
 
+function stripAstMapMeta(prop: unknown): Record<string, unknown> {
+  const mapSrc = prop as Record<string, unknown>;
+  const mapOut: Record<string, unknown> = {};
+  for (const mapKey of Object.keys(mapSrc)) {
+    if (isForbiddenObjectKey(mapKey)) continue;
+    mapOut[mapKey] = stripAstNodeMeta(mapSrc[mapKey]);
+  }
+  return mapOut;
+}
+
 function stripObjectMeta(
   value: unknown,
   nestedAstKeys?: ReadonlySet<string>,
@@ -80,7 +90,7 @@ function stripObjectMeta(
   const src = value as Record<string, unknown>;
   const out: Record<string, unknown> = {};
   for (const key of Object.keys(src)) {
-    if (key === "meta") continue;
+    if (key === "meta" || isForbiddenObjectKey(key)) continue;
     const prop = src[key];
     if (nestedAstKeys?.has(key)) {
       out[key] = stripAstNodeMeta(prop);
@@ -90,12 +100,7 @@ function stripObjectMeta(
       typeof prop === "object" &&
       !Array.isArray(prop)
     ) {
-      const mapSrc = prop as Record<string, unknown>;
-      const mapOut: Record<string, unknown> = {};
-      for (const mapKey of Object.keys(mapSrc)) {
-        mapOut[mapKey] = stripAstNodeMeta(mapSrc[mapKey]);
-      }
-      out[key] = mapOut;
+      out[key] = stripAstMapMeta(prop);
     } else {
       out[key] = prop;
     }
@@ -111,7 +116,7 @@ function stripAstNodeMeta(node: unknown): unknown {
   const src = node as Record<string, unknown>;
   const out: Record<string, unknown> = {};
   for (const key of Object.keys(src)) {
-    if (key === "meta") continue;
+    if (key === "meta" || isForbiddenObjectKey(key)) continue;
     const prop = src[key];
     if (key === "conditions" || key === "inputs" || key === "terms") {
       out[key] = Array.isArray(prop)
@@ -140,7 +145,7 @@ function stripRuleLikeMeta(item: unknown): unknown {
   const src = item as Record<string, unknown>;
   const out: Record<string, unknown> = {};
   for (const key of Object.keys(src)) {
-    if (key === "meta") continue;
+    if (key === "meta" || isForbiddenObjectKey(key)) continue;
     const prop = src[key];
     if (AST_VALUE_KEYS.has(key)) {
       out[key] = stripAstNodeMeta(prop);
@@ -150,12 +155,7 @@ function stripRuleLikeMeta(item: unknown): unknown {
       typeof prop === "object" &&
       !Array.isArray(prop)
     ) {
-      const mapSrc = prop as Record<string, unknown>;
-      const mapOut: Record<string, unknown> = {};
-      for (const mapKey of Object.keys(mapSrc)) {
-        mapOut[mapKey] = stripAstNodeMeta(mapSrc[mapKey]);
-      }
-      out[key] = mapOut;
+      out[key] = stripAstMapMeta(prop);
     } else if (
       (key === "effects" || key === "defaultEffects") &&
       Array.isArray(prop)
@@ -175,13 +175,16 @@ function stripStateNodeMeta(state: unknown): unknown {
   const src = state as Record<string, unknown>;
   const out: Record<string, unknown> = {};
   for (const key of Object.keys(src)) {
-    if (key === "meta") continue;
+    if (key === "meta" || isForbiddenObjectKey(key)) continue;
     const prop = src[key];
     if (
       (key === "rules" ||
         key === "rows" ||
         key === "transitions" ||
-        key === "assignments") &&
+        key === "assignments" ||
+        key === "outcomes" ||
+        key === "initialRules" ||
+        key === "stages") &&
       Array.isArray(prop)
     ) {
       out[key] = prop.map((item) => stripRuleLikeMeta(item));
@@ -196,12 +199,7 @@ function stripStateNodeMeta(state: unknown): unknown {
       typeof prop === "object" &&
       !Array.isArray(prop)
     ) {
-      const mapSrc = prop as Record<string, unknown>;
-      const mapOut: Record<string, unknown> = {};
-      for (const mapKey of Object.keys(mapSrc)) {
-        mapOut[mapKey] = stripAstNodeMeta(mapSrc[mapKey]);
-      }
-      out[key] = mapOut;
+      out[key] = stripAstMapMeta(prop);
     } else if (key === "flowRef" || key === "stub") {
       out[key] = stripObjectMeta(prop);
     } else {
@@ -220,7 +218,7 @@ export function stripLogicGraphMeta(logic: LogicGraph): unknown {
   const src = logic as unknown as Record<string, unknown>;
   const out: Record<string, unknown> = {};
   for (const key of Object.keys(src)) {
-    if (key === "meta") continue;
+    if (key === "meta" || isForbiddenObjectKey(key)) continue;
     const prop = src[key];
     if (
       key === "states" &&
@@ -231,6 +229,7 @@ export function stripLogicGraphMeta(logic: LogicGraph): unknown {
       const statesSrc = prop as Record<string, unknown>;
       const statesOut: Record<string, unknown> = {};
       for (const stateId of Object.keys(statesSrc)) {
+        if (isForbiddenObjectKey(stateId)) continue;
         statesOut[stateId] = stripStateNodeMeta(statesSrc[stateId]);
       }
       out.states = statesOut;

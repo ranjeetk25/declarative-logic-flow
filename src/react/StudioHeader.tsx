@@ -36,7 +36,7 @@ import {
 } from "./studioState";
 import type { StudioLensView } from "./types";
 import { Alert, AlertDescription, AlertTitle } from "./ui/alert";
-import { Badge } from "./ui/badge";
+import { Badge, badgeVariants } from "./ui/badge";
 import { Button } from "./ui/button";
 import { cn } from "./ui/cn";
 import {
@@ -55,6 +55,7 @@ import {
 } from "./ui/dropdown-menu";
 import { Input } from "./ui/input";
 import { Label } from "./ui/label";
+import { Popover, PopoverContent, PopoverTrigger } from "./ui/popover";
 import { Select } from "./ui/select";
 import { Switch } from "./ui/switch";
 import { Textarea } from "./ui/textarea";
@@ -114,6 +115,10 @@ export interface StudioHeaderProps {
   onLensViewChange?: (view: StudioLensView) => void;
   editMode?: boolean;
   onEditModeChange?: (next: boolean) => void;
+  editTarget?: string;
+  draftChangeCount?: number;
+  draftReview?: React.ReactNode;
+  saveAction?: "save" | "download";
   writable?: boolean;
   breadcrumbs?: ReadonlyArray<{
     id: string;
@@ -151,6 +156,10 @@ export function StudioHeader({
   onLensViewChange,
   editMode = false,
   onEditModeChange,
+  editTarget,
+  draftChangeCount,
+  draftReview,
+  saveAction = "save",
   writable = true,
   breadcrumbs,
   onBack,
@@ -165,6 +174,15 @@ export function StudioHeader({
   const isExplainLens = activeLens === "explain";
   const isLogicLens = activeLens === "logic";
   const canShowAuthoringChrome = isLogicLens && !readOnly;
+  const isEditingHere = canShowAuthoringChrome && editMode;
+  const hasUnsavedChanges = (draftChangeCount ?? 0) > 0;
+  const showDraftStatus =
+    hasUnsavedChanges ||
+    (isLogicLens && writable && draftChangeCount !== undefined);
+  const canSave =
+    Boolean(onSave) &&
+    writable &&
+    (canShowAuthoringChrome || hasUnsavedChanges);
 
   const [shareOpen, setShareOpen] = React.useState(false);
   const [shareUrl, setShareUrl] = React.useState<string>("");
@@ -175,12 +193,22 @@ export function StudioHeader({
   const [qaPackPreview, setQaPackPreview] =
     React.useState<QaAutomationPack | null>(null);
   const [saving, setSaving] = React.useState(false);
+  const saveDisabled =
+    saving || (saveAction === "save" && draftChangeCount === 0);
+  const savingRef = React.useRef(false);
+  const [historyMessage, setHistoryMessage] = React.useState<{
+    text: string;
+    sequence: number;
+  } | null>(null);
   const [publishing, setPublishing] = React.useState(false);
   const [actionMessage, setActionMessage] = React.useState<{
     kind: "success" | "destructive";
     title: string;
     description?: string;
+    successfulSave?: boolean;
   } | null>(null);
+  const visibleActionMessage =
+    hasUnsavedChanges && actionMessage?.successfulSave ? null : actionMessage;
 
   const timezone = doc.timezone ?? catalog.defaultTimezone ?? "UTC";
 
@@ -264,21 +292,43 @@ export function StudioHeader({
   };
 
   const handleSave = async () => {
-    if (!onSave || readOnly || saving) return;
+    if (!onSave || !canSave || saveDisabled || savingRef.current) return;
+    savingRef.current = true;
     setSaving(true);
     setActionMessage(null);
     try {
       await onSave(doc);
-      setActionMessage({ kind: "success", title: "Flow document saved" });
+      setActionMessage({
+        kind: "success",
+        title:
+          saveAction === "save"
+            ? "Flow document saved"
+            : "Flow JSON downloaded",
+        successfulSave: saveAction === "save",
+      });
     } catch (err) {
       setActionMessage({
         kind: "destructive",
-        title: "Could not save flow document",
+        title:
+          saveAction === "save"
+            ? "Could not save flow document"
+            : "Could not download flow JSON",
         description: err instanceof Error ? err.message : String(err),
       });
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
+  };
+
+  const handleHistoryAction = (action: "undo" | "redo") => {
+    const apply = action === "undo" ? onUndo : onRedo;
+    apply();
+    setActionMessage(null);
+    setHistoryMessage((previous) => ({
+      text: action === "undo" ? "Last edit undone" : "Edit redone",
+      sequence: (previous?.sequence ?? 0) + 1,
+    }));
   };
 
   const handlePublish = async () => {
@@ -302,7 +352,8 @@ export function StudioHeader({
   return (
     <header
       className={cn(
-        "flex flex-col gap-2 rounded-lg border border-border bg-card px-3 py-2.5",
+        "flex flex-col gap-2 rounded-lg border bg-card px-3 py-2.5",
+        isEditingHere ? "border-info/60 ring-1 ring-info/20" : "border-border",
         className,
       )}
     >
@@ -459,7 +510,7 @@ export function StudioHeader({
             </DialogContent>
           </Dialog>
 
-          {readOnly && (
+          {readOnly && (!showDraftStatus || !writable) && (
             <Badge
               variant="secondary"
               className="min-h-7 gap-1 px-2 text-[11px]"
@@ -552,7 +603,14 @@ export function StudioHeader({
           )}
 
           {isLogicLens && writable && onEditModeChange && (
-            <div className="flex h-8 items-center gap-2 rounded-md border border-border bg-muted/30 px-2.5">
+            <div
+              className={cn(
+                "flex h-8 items-center gap-2 rounded-md border px-2.5",
+                isEditingHere
+                  ? "border-info/60 bg-info/[0.15] text-info-foreground"
+                  : "border-border bg-muted/30 text-foreground",
+              )}
+            >
               <Switch
                 id={`${uid}-edit-switch`}
                 checked={editMode}
@@ -561,10 +619,10 @@ export function StudioHeader({
               />
               <Label
                 htmlFor={`${uid}-edit-switch`}
-                className="flex cursor-pointer select-none items-center gap-1 text-xs font-medium text-foreground"
+                className="flex cursor-pointer select-none items-center gap-1 text-xs font-medium"
               >
                 <Pencil aria-hidden="true" className="h-3 w-3" />
-                Edit
+                {editMode ? "Editing" : "Edit"}
               </Label>
             </div>
           )}
@@ -576,6 +634,7 @@ export function StudioHeader({
                 checked={isAdvanced}
                 onCheckedChange={handleToggleAdvanced}
                 aria-label="Advanced"
+                aria-describedby={`${uid}-advanced-description`}
               />
               <Label
                 htmlFor={`${uid}-advanced-switch`}
@@ -583,6 +642,30 @@ export function StudioHeader({
               >
                 Advanced
               </Label>
+              <span id={`${uid}-advanced-description`} className="sr-only">
+                Show technical details such as internal IDs and calculation
+                settings.
+              </span>
+              <Popover>
+                <PopoverTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="-mr-1 h-6 w-6 p-0 text-muted-foreground"
+                    aria-label="What Advanced shows"
+                  >
+                    <Info aria-hidden="true" className="h-3.5 w-3.5" />
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent align="end" className="w-64 p-3 text-xs">
+                  <p className="font-medium">Advanced view</p>
+                  <p className="mt-1 text-muted-foreground">
+                    Shows internal IDs, calculation settings, and QA exports.
+                    This changes what Studio displays.
+                  </p>
+                </PopoverContent>
+              </Popover>
             </div>
           )}
 
@@ -637,7 +720,7 @@ export function StudioHeader({
                 variant="outline"
                 className="h-8 w-8 p-0"
                 disabled={!canUndo}
-                onClick={onUndo}
+                onClick={() => handleHistoryAction("undo")}
                 aria-label="Undo"
                 title="Undo"
               >
@@ -649,7 +732,7 @@ export function StudioHeader({
                 variant="outline"
                 className="h-8 w-8 p-0"
                 disabled={!canRedo}
-                onClick={onRedo}
+                onClick={() => handleHistoryAction("redo")}
                 aria-label="Redo"
                 title="Redo"
               >
@@ -704,18 +787,36 @@ export function StudioHeader({
             </DropdownMenuContent>
           </DropdownMenu>
 
-          {onSave && canShowAuthoringChrome && (
+          {canSave && (
             <Button
               type="button"
               size="sm"
-              variant="secondary"
+              variant={
+                hasUnsavedChanges && saveAction === "save"
+                  ? "default"
+                  : "secondary"
+              }
               className="h-8 px-3 text-xs"
-              disabled={saving}
+              disabled={saveDisabled}
               onClick={() => void handleSave()}
-              title="Save flow document"
+              title={
+                saveAction === "download"
+                  ? "Download flow JSON"
+                  : editTarget
+                    ? `Save ${editTarget}`
+                    : "Save flow document"
+              }
             >
-              <Save aria-hidden="true" className="mr-1 h-3.5 w-3.5" />
-              {saving ? "Saving..." : "Save"}
+              {saveAction === "download" ? (
+                <Download aria-hidden="true" className="mr-1 h-3.5 w-3.5" />
+              ) : (
+                <Save aria-hidden="true" className="mr-1 h-3.5 w-3.5" />
+              )}
+              {saveAction === "download"
+                ? "Download JSON"
+                : saving
+                  ? "Saving…"
+                  : "Save"}
             </Button>
           )}
 
@@ -735,21 +836,113 @@ export function StudioHeader({
         </div>
       </div>
 
-      {actionMessage && (
-        <Alert
-          variant={actionMessage.kind}
-          role={actionMessage.kind === "success" ? "status" : "alert"}
+      {showDraftStatus && (
+        <div
+          className={cn(
+            "flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 rounded-md border px-2.5 py-2 text-xs",
+            isEditingHere
+              ? "border-info/50 bg-info/[0.15]"
+              : "border-border bg-muted/25",
+          )}
         >
-          {actionMessage.kind === "success" ? (
+          <span
+            className={cn(
+              "inline-flex items-center gap-1.5 font-semibold",
+              isEditingHere && "text-info-foreground",
+            )}
+          >
+            {isEditingHere && (
+              <Pencil aria-hidden="true" className="size-3.5" />
+            )}
+            {isEditingHere ? "Editing rules" : "Preview"}
+          </span>
+          {editTarget ? (
+            <span className="flex min-w-0 flex-wrap items-baseline gap-x-1.5">
+              <span className="text-muted-foreground">
+                {saveAction === "save" && onSave ? "Saves to" : "File"}
+              </span>
+              <span className="break-all font-mono">{editTarget}</span>
+            </span>
+          ) : (
+            <span className="min-w-0 break-all text-muted-foreground">
+              {doc.name}
+            </span>
+          )}
+          <output
+            aria-live="polite"
+            className={cn(
+              "inline-flex items-center gap-1.5",
+              hasUnsavedChanges
+                ? badgeVariants({ variant: "warning" })
+                : "text-muted-foreground",
+            )}
+          >
+            {hasUnsavedChanges ? (
+              <>
+                <span
+                  aria-hidden="true"
+                  className="size-1.5 rounded-full bg-current"
+                />
+                {pluralize(draftChangeCount ?? 0, "unsaved change")}
+              </>
+            ) : (
+              "No unsaved changes"
+            )}
+          </output>
+          <span aria-live="polite" className="sr-only">
+            {historyMessage && (
+              <span key={historyMessage.sequence}>{historyMessage.text}</span>
+            )}
+          </span>
+          {historyMessage && (
+            <span aria-hidden="true" className="text-muted-foreground">
+              {historyMessage.text}
+            </span>
+          )}
+          {hasUnsavedChanges && draftReview && (
+            <Dialog>
+              <DialogTrigger asChild>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="ml-auto h-8"
+                >
+                  Review changes
+                </Button>
+              </DialogTrigger>
+              <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-3xl">
+                <DialogHeader>
+                  <DialogTitle>Review unsaved changes</DialogTitle>
+                  <DialogDescription>
+                    Compare this draft with the saved version of{" "}
+                    {editTarget ?? doc.name}.
+                  </DialogDescription>
+                </DialogHeader>
+                {draftReview}
+              </DialogContent>
+            </Dialog>
+          )}
+        </div>
+      )}
+
+      {visibleActionMessage && (
+        <Alert
+          variant={visibleActionMessage.kind}
+          role={visibleActionMessage.kind === "success" ? "status" : "alert"}
+        >
+          {visibleActionMessage.kind === "success" ? (
             <CircleCheck aria-hidden="true" />
           ) : (
             <CircleAlert aria-hidden="true" />
           )}
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div className="min-w-0 break-words">
-              <AlertTitle>{actionMessage.title}</AlertTitle>
-              {actionMessage.description && (
-                <AlertDescription>{actionMessage.description}</AlertDescription>
+              <AlertTitle>{visibleActionMessage.title}</AlertTitle>
+              {visibleActionMessage.description && (
+                <AlertDescription>
+                  {visibleActionMessage.description}
+                </AlertDescription>
               )}
             </div>
             <Button

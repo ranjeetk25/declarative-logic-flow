@@ -387,11 +387,11 @@ test("prefers authored labels and gives generic state IDs contextual labels", ()
       },
     },
   };
-  expect(formatStateLabel("pick", doc)).toBe("Choose a matching rule");
+  expect(formatStateLabel("pick", doc)).toBe("Check rules");
   expect(formatStateLabel("resolved", doc)).toBe("Fulfilment approved");
   expect(formatStateLabel("none", doc)).toBe("No rule applies");
   expect(formatExitPortLabel("resolved", doc)).toBe("Dispatch is ready");
-  expect(formatExitPortLabel("resolved", fixture)).toBe("Rule matched");
+  expect(formatExitPortLabel("resolved", fixture)).toBe("A rule matched");
   expect(formatOutputLabel("emiUrl", doc, fulfillmentCatalog, "Override")).toBe(
     "Authorised EMI link",
   );
@@ -899,6 +899,22 @@ describe("Track 4: Graph Viewport/Minimap, ReadOnly, Step Terminology, Rule Accu
     expect(simpleHtml).toContain("2nd Friday");
     expect(simpleHtml).not.toContain("2th Friday");
 
+    const embeddedHtml = renderToStaticMarkup(
+      React.createElement(FlowCanvas, {
+        doc,
+        catalog: fulfillmentCatalog,
+        selectedStateId: "calc_batch_date",
+        onSelectState: () => {},
+        onChangeDocument: () => {},
+        fitContainer: true,
+      }),
+    );
+    expect(embeddedHtml).toContain("h-full min-h-0");
+    expect(embeddedHtml).not.toContain("min-h-[520px]");
+    expect(embeddedHtml).not.toContain("min-h-[380px]");
+    expect(embeddedHtml).toContain("Browse steps");
+    expect(embeddedHtml).toMatch(/<details class="[^"]+">/);
+
     // LogicLiveViewer wraps FlowCanvas with full height and uses describeRuleAssignments for 2nd Friday
     const liveHtml = renderToStaticMarkup(
       React.createElement(LogicLiveViewer, {
@@ -1078,7 +1094,7 @@ describe("Track 4: Graph Viewport/Minimap, ReadOnly, Step Terminology, Rule Accu
         onChange: () => {},
       }),
     );
-    expect(plainIsValidHtml).toContain("is set");
+    expect(plainIsValidHtml).toContain("has a valid date");
     expect(plainIsValidHtml).not.toContain("Operator: isValid");
 
     const plainInHtml = renderToStaticMarkup(

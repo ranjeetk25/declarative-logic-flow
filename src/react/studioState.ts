@@ -440,6 +440,18 @@ export function createDefaultStateNode(
         outputRoutes: {},
         defaultTarget: fallbackTarget,
       };
+    case "outcomeChain":
+      return {
+        kind: "outcomeChain",
+        label: "Outcome Chain",
+        outcomeKey: "outcome",
+        outcomes: [{ id: "default", label: "Default", rank: 1 }],
+        initialRules: [],
+        defaultOutcomeId: "default",
+        evaluationMode: "chained",
+        transitions: [],
+        next: fallbackTarget,
+      };
     case "terminal":
       return {
         kind: "terminal",
@@ -498,6 +510,21 @@ function rewriteTargetsInNode(
           state.defaultTarget !== undefined
             ? mapper(state.defaultTarget)
             : undefined,
+      };
+    }
+    case "outcomeChain": {
+      const nextRoutes: Record<string, string> | undefined = state.outputRoutes
+        ? Object.fromEntries(
+            Object.entries(state.outputRoutes).map(([k, v]) => [k, mapper(v)]),
+          )
+        : undefined;
+      return {
+        ...state,
+        outcomes: state.outcomes.map((o) =>
+          o.target !== undefined ? { ...o, target: mapper(o.target) } : o,
+        ),
+        ...(nextRoutes ? { outputRoutes: nextRoutes } : {}),
+        next: mapper(state.next),
       };
     }
     case "terminal":
@@ -829,6 +856,8 @@ export function connectStates(
           },
         };
       }
+      case "outcomeChain":
+        return { ...state, next: targetId };
       case "terminal":
         return state;
     }
@@ -1662,6 +1691,45 @@ export function extractGraphEdges(doc: LogicDocument): GraphEdgeDescriptor[] {
           });
         }
         break;
+      case "outcomeChain": {
+        const routedOutcomeIds = new Set<string>();
+        for (const [outcomeId, target] of Object.entries(
+          state.outputRoutes ?? {},
+        )) {
+          if (isForbiddenObjectKey(outcomeId) || !target) continue;
+          routedOutcomeIds.add(outcomeId);
+          edges.push({
+            id: `${sourceId}__route_${outcomeId}__${target}`,
+            source: sourceId,
+            target,
+            label: outcomeId,
+            kind: "outcomeChain",
+          });
+        }
+        for (const outcomeDef of state.outcomes) {
+          if (!outcomeDef.target || routedOutcomeIds.has(outcomeDef.id)) {
+            continue;
+          }
+          edges.push({
+            id: `${sourceId}__outcome_${outcomeDef.id}__${outcomeDef.target}`,
+            source: sourceId,
+            target: outcomeDef.target,
+            label: outcomeDef.label ?? outcomeDef.id,
+            kind: "outcomeChain",
+          });
+        }
+        if (state.next) {
+          edges.push({
+            id: `${sourceId}__next__${state.next}`,
+            source: sourceId,
+            target: state.next,
+            label: "next",
+            isDefault: true,
+            kind: "outcomeChain",
+          });
+        }
+        break;
+      }
       case "terminal":
         break;
     }

@@ -47,6 +47,7 @@ import {
   describeRuleAssignments,
   describeRuleThenSentence,
   detectDuplicateFlowNames,
+  detectFlowPatterns,
   diffLogicDocuments,
   evaluateFlow,
   extractCompositeFactManifest,
@@ -55,6 +56,7 @@ import {
   formatOutputValueDisplay,
   humanizeIdentifier,
   parseToEpochMs,
+  resolveEffectiveView,
   resolveSubflowDocument,
   summarizeFlowContract,
   toCalendarDateString,
@@ -65,12 +67,22 @@ import { FlowCanvas } from "./FlowCanvas";
 import { FlowComposition } from "./FlowComposition";
 import { FlowPurpose } from "./FlowPurpose";
 import { LogicDocumentDiff } from "./LogicDocumentDiff";
+import { OutcomeChainJourneyBanner } from "./OutcomeChainEditor";
+import { PatternViewBar } from "./PatternViewBar";
 import { PlaygroundDrawer, shiftIsoByDays } from "./PlaygroundDrawer";
 import { RuleMatrixEditor } from "./RuleMatrixEditor";
 import { SourceAnchor } from "./SourceAnchor";
 import { StudioHeader } from "./StudioHeader";
 import { StudioReleaseControls } from "./StudioReleaseControls";
+import { StudioScenarioChanges } from "./StudioScenarioChanges";
 import { formatOutputLabel, formatStateLabel } from "./displayLabels";
+import {
+  getEligiblePatternViews,
+  readSessionViewOverride,
+  setDocumentDefaultView,
+  writeSessionViewOverride,
+} from "./patternViews";
+import { getStudioDraftChanges } from "./studioDraft";
 import {
   type StudioHistoryState,
   type StudioSearchItem,
@@ -610,11 +622,22 @@ function parseJsonRecordToSnapshot(
 export function LogicStudio({
   value,
   baselineDocument,
+  editTarget,
+  parentPreviewDocument,
+  parentPreviewScenario,
+  previewSubflows,
+  previewBaselineSubflows,
+  workspaceHasDrafts = false,
+  workspaceHasSavedChanges = false,
+  initialWorkspaceScenario,
+  focusRulesOnOpen,
+  onWorkspaceScenarioChange,
   onChange,
   catalog,
   availableSubflows,
   subflows,
   onOpenSubflow,
+  openSubflowsInWorkspace = false,
   onCreateSubflow,
   onLoadRealSnapshot,
   onVerifyApiParity,
@@ -756,12 +779,47 @@ export function LogicStudio({
     !isEditMode ||
     activeLens !== "logic" ||
     navStack.length > 0;
+  const priorityBranchId = React.useMemo(() => {
+    const states = Object.entries(activeDoc.logic.states);
+    const branches = states.filter(([, state]) => state.kind === "branch");
+    return branches.length === 1 &&
+      states.filter(([, state]) => state.kind === "terminal").length <= 2 &&
+      states.every(([, state]) =>
+        ["branch", "compute", "terminal"].includes(state.kind),
+      )
+      ? branches[0]?.[0]
+      : undefined;
+  }, [activeDoc.logic.states]);
+  const linearComposition = React.useMemo(() => {
+    const { initialState, states } = activeDoc.logic;
+    const visited = new Set<string>();
+    let current = initialState;
+    while (!visited.has(current)) {
+      const state = states[current];
+      if (state?.kind === "terminal") {
+        return (
+          visited.size > 0 && visited.size + 1 === Object.keys(states).length
+        );
+      }
+      if (state?.kind !== "subflow") return false;
+      const targets = new Set(Object.values(state.outputRoutes));
+      if (state.defaultTarget) targets.add(state.defaultTarget);
+      if (targets.size !== 1) return false;
+      const next = targets.values().next().value;
+      if (!next) return false;
+      visited.add(current);
+      current = next;
+    }
+    return false;
+  }, [activeDoc.logic]);
+  const graphAvailable =
+    !priorityBranchId && (!linearComposition || isAdvanced);
 
   const initialStateId =
     initialUrlState.step &&
     Object.hasOwn(activeDoc.logic.states, initialUrlState.step)
       ? initialUrlState.step
-      : defaultStateSelectionForDoc(activeDoc);
+      : (priorityBranchId ?? defaultStateSelectionForDoc(activeDoc));
   const [selectedStateId, setSelectedStateId] = React.useState<string | null>(
     initialStateId,
   );
@@ -772,12 +830,20 @@ export function LogicStudio({
     initialUrlState.rule,
   );
 
-  const [view, setView] = React.useState<DraftViewId>(
-    () => initialUrlState.tab ?? "overview",
+  const [view, setView] = React.useState<DraftViewId>(() =>
+    priorityBranchId && !initialUrlState.tab && openSubflowsInWorkspace
+      ? "rules"
+      : (initialUrlState.tab ?? "overview"),
   );
   const [graphOpened, setGraphOpened] = React.useState<boolean>(
     () => initialUrlState.tab === "graph",
   );
+  React.useEffect(() => {
+    if (graphAvailable || view !== "graph") return;
+    const fallback = priorityBranchId ? "rules" : "overview";
+    setView(fallback);
+    writeStudioUrlState({ tab: fallback, step: priorityBranchId });
+  }, [graphAvailable, priorityBranchId, view]);
   React.useEffect(() => {
     const handlePopState = () => {
       const urlState = readStudioUrlState();
@@ -829,7 +895,7 @@ export function LogicStudio({
     liveParityResult?.target === parityTargetKey ? liveParityResult : undefined;
 
   const [inspectorWidth, setInspectorWidth] = React.useState(35);
-  const [graphHeight, setGraphHeight] = React.useState(600);
+  const [graphHeight, setGraphHeight] = React.useState(700);
   const splitRef = React.useRef<HTMLDivElement>(null);
   const resizeStartRef = React.useRef<{ y: number; height: number } | null>(
     null,
@@ -837,6 +903,12 @@ export function LogicStudio({
   const clamp = (val: number, min: number, max: number) =>
     Math.max(min, Math.min(max, val));
   const rulesButtonRef = React.useRef<HTMLButtonElement>(null);
+  React.useEffect(() => {
+    if (!focusRulesOnOpen) return;
+    const rules = rulesButtonRef.current;
+    rules?.focus({ preventScroll: true });
+    rules?.scrollIntoView({ block: "nearest" });
+  }, [focusRulesOnOpen]);
 
   // Lifted Clock, Scenario, Snapshot, Baseline, Validation & Evaluation State
   const docTimezone = normalizeTimezoneForDisplay(
@@ -856,20 +928,41 @@ export function LogicStudio({
     return getRealTodayClock(docTimezone);
   }, [initialUrlState.now, docTimezone]);
 
+  const workspaceClock = initialWorkspaceScenario && {
+    nowIso: initialWorkspaceScenario.clock.nowIso,
+    timezone: initialWorkspaceScenario.clock.timezone ?? docTimezone,
+  };
   const [clock, setClock] = React.useState<{
     nowIso: string;
     timezone: string;
-  }>(() => initialResolvedClock);
+  }>(() => workspaceClock ?? initialResolvedClock);
 
   const initialScenarioRef = React.useRef<ScenarioInitResult | null>(null);
   if (initialScenarioRef.current === null) {
-    initialScenarioRef.current = initializeScenarioForDoc({
-      doc: activeDoc,
-      catalog,
-      subflows,
-      clock: initialResolvedClock,
-      preferredKey: initialUrlState.scenario,
-    });
+    initialScenarioRef.current =
+      initialWorkspaceScenario && workspaceClock
+        ? {
+            snapshot: initialWorkspaceScenario.snapshot,
+            baselineSnapshot: initialWorkspaceScenario.snapshot,
+            baselineLabel: initialWorkspaceScenario.label,
+            activeScenarioKey: "workspace",
+            pendingScenarioClock: null,
+            evaluationResult: safeEvaluateFlow(
+              activeDoc,
+              initialWorkspaceScenario.snapshot,
+              workspaceClock,
+              catalog,
+              subflows,
+              initialWorkspaceScenario,
+            ),
+          }
+        : initializeScenarioForDoc({
+            doc: activeDoc,
+            catalog,
+            subflows,
+            clock: initialResolvedClock,
+            preferredKey: initialUrlState.scenario,
+          });
   }
   const initialScenario = initialScenarioRef.current;
 
@@ -886,7 +979,25 @@ export function LogicStudio({
   );
   const scenarioVector = activeScenarioKey.startsWith("vector:")
     ? activeDoc.contract.conformanceVectors[Number(activeScenarioKey.slice(7))]
-    : undefined;
+    : activeScenarioKey === "workspace"
+      ? initialWorkspaceScenario
+      : undefined;
+  React.useEffect(() => {
+    onWorkspaceScenarioChange?.({
+      snapshot,
+      clock,
+      label: activeScenarioKey ? baselineLabel : "Custom inputs",
+      currentState: scenarioVector?.currentState,
+      event: scenarioVector?.event,
+    });
+  }, [
+    activeScenarioKey,
+    baselineLabel,
+    clock,
+    onWorkspaceScenarioChange,
+    scenarioVector,
+    snapshot,
+  ]);
   const [pendingScenarioClock, setPendingScenarioClock] =
     React.useState<PendingScenarioClock | null>(
       () => initialScenario.pendingScenarioClock,
@@ -903,6 +1014,64 @@ export function LogicStudio({
     );
   const [bulkResult, setBulkResult] = React.useState<BulkRunResult | null>(
     null,
+  );
+  const [sessionViewOverride, setSessionViewOverride] = React.useState<
+    string | null
+  >(() => readSessionViewOverride(activeDoc.id, initialStateId ?? undefined));
+  React.useEffect(() => {
+    setSessionViewOverride(
+      readSessionViewOverride(activeDoc.id, selectedStateId ?? undefined),
+    );
+  }, [activeDoc.id, selectedStateId]);
+  const handleSelectSessionView = React.useCallback(
+    (viewId: string) => {
+      setSessionViewOverride(viewId);
+      writeSessionViewOverride(
+        activeDoc.id,
+        viewId,
+        selectedStateId ?? undefined,
+      );
+    },
+    [activeDoc.id, selectedStateId],
+  );
+  const detectedFlowPatterns = React.useMemo(
+    () => detectFlowPatterns(activeDoc),
+    [activeDoc],
+  );
+  const effectivePatternView = React.useMemo(() => {
+    const eligibleSpecs = getEligiblePatternViews(
+      activeDoc,
+      selectedStateId ?? undefined,
+      detectedFlowPatterns,
+    );
+    return resolveEffectiveView({
+      doc: activeDoc,
+      stateId: selectedStateId ?? undefined,
+      sessionOverride: sessionViewOverride,
+      detectedPatterns: detectedFlowPatterns,
+      eligibleViewIds: new Set(eligibleSpecs.map((spec) => spec.id)),
+    });
+  }, [activeDoc, selectedStateId, sessionViewOverride, detectedFlowPatterns]);
+  const activeOutcomeChainStep = React.useMemo(() => {
+    if (validationState.hasInvalidInputs || !evaluationResult) return undefined;
+    return (
+      evaluationResult.trace.steps.find(
+        (step) =>
+          step.stateId === selectedStateId && Boolean(step.outcomeChainTrace),
+      ) ??
+      evaluationResult.trace.steps.find((step) =>
+        Boolean(step.outcomeChainTrace),
+      )
+    );
+  }, [evaluationResult, selectedStateId, validationState.hasInvalidInputs]);
+  const activeOutcomeChainState = React.useMemo(() => {
+    if (!activeOutcomeChainStep) return undefined;
+    const node = activeDoc.logic.states[activeOutcomeChainStep.stateId];
+    return node?.kind === "outcomeChain" ? node : undefined;
+  }, [activeDoc.logic.states, activeOutcomeChainStep]);
+  const bulkEvaluationResults = React.useMemo(
+    () => bulkResult?.cases.map((c) => c.result),
+    [bulkResult],
   );
 
   // Sync external `value` updates without reverting local edits in uncontrolled or async controlled hosts
@@ -1290,6 +1459,10 @@ export function LogicStudio({
 
   const handleOpenSubflow = React.useCallback(
     (flowId: string, version?: string) => {
+      if (onOpenSubflow && openSubflowsInWorkspace) {
+        onOpenSubflow(flowId, version);
+        return;
+      }
       const resolved = subflows
         ? resolveSubflowDocument({ flowId, version }, subflows)
         : undefined;
@@ -1300,7 +1473,7 @@ export function LogicStudio({
       }
       onOpenSubflow?.(flowId, version);
     },
-    [subflows, enterChildDoc, onOpenSubflow],
+    [subflows, enterChildDoc, onOpenSubflow, openSubflowsInWorkspace],
   );
 
   const handleNavigateBack = React.useCallback(() => {
@@ -1425,6 +1598,17 @@ export function LogicStudio({
         setPendingScenarioClock(null);
         return;
       }
+      if (nextKey === "workspace" && initialWorkspaceScenario) {
+        setSnapshot(initialWorkspaceScenario.snapshot);
+        setBaselineSnapshot(initialWorkspaceScenario.snapshot);
+        setBaselineLabel(initialWorkspaceScenario.label);
+        setClock({
+          nowIso: initialWorkspaceScenario.clock.nowIso,
+          timezone: initialWorkspaceScenario.clock.timezone ?? docTimezone,
+        });
+        setPendingScenarioClock(null);
+        return;
+      }
 
       if (nextKey.startsWith("vector:")) {
         const idx = Number(nextKey.slice(7));
@@ -1472,7 +1656,14 @@ export function LogicStudio({
         }
       }
     },
-    [activeDoc, catalog, subflows, clock, docTimezone],
+    [
+      activeDoc,
+      catalog,
+      subflows,
+      clock,
+      docTimezone,
+      initialWorkspaceScenario,
+    ],
   );
 
   const handleValidationChange = React.useCallback((next: ValidationState) => {
@@ -1651,11 +1842,29 @@ export function LogicStudio({
   const baselineDoc = release?.activeDocument ?? baselineDocument ?? value;
   const baselineDocForDiff =
     baselineDoc.id === activeDoc.id ? baselineDoc : activeDoc;
-
   const semanticDiffChanges = React.useMemo(
     () => computeSemanticFlowDiff(baselineDocForDiff, activeDoc, catalog),
     [baselineDocForDiff, activeDoc, catalog],
   );
+  const draftChanges = React.useMemo(
+    () =>
+      baselineDocument && navStack.length === 0 && !release
+        ? getStudioDraftChanges(
+            baselineDocForDiff,
+            activeDoc,
+            semanticDiffChanges,
+          )
+        : undefined,
+    [
+      activeDoc,
+      baselineDocument,
+      baselineDocForDiff,
+      navStack.length,
+      release,
+      semanticDiffChanges,
+    ],
+  );
+  const draftChangeCount = draftChanges?.length;
 
   const structuralDiff = React.useMemo(
     () => diffLogicDocuments(baselineDocForDiff, activeDoc),
@@ -2258,6 +2467,17 @@ export function LogicStudio({
       <StudioHeader
         doc={activeDoc}
         catalog={catalog}
+        editTarget={navStack.length === 0 ? editTarget : undefined}
+        draftChangeCount={draftChangeCount}
+        draftReview={
+          draftChangeCount ? (
+            <LogicDocumentDiff
+              diff={structuralDiff}
+              semanticChanges={draftChanges}
+              compact
+            />
+          ) : undefined
+        }
         canUndo={navStack.length === 0 && canUndo(history)}
         canRedo={navStack.length === 0 && canRedo(history)}
         errorCount={errorCount}
@@ -2285,7 +2505,16 @@ export function LogicStudio({
         lensView={activeLens}
         onLensViewChange={handleLensViewChange}
         editMode={isEditMode}
-        onEditModeChange={handleEditModeChange}
+        onEditModeChange={(next) => {
+          handleEditModeChange(next);
+          if (next && view === "overview") {
+            switchView("rules");
+            const firstBranch = Object.entries(activeDoc.logic.states).find(
+              ([, state]) => state.kind === "branch",
+            );
+            if (firstBranch) handleSelectSingleState(firstBranch[0]);
+          }
+        }}
         writable={!hostReadOnly}
         breadcrumbs={breadcrumbs}
         onBack={navStack.length > 0 ? handleNavigateBack : undefined}
@@ -2330,6 +2559,11 @@ export function LogicStudio({
                   searchPlaceholder="Search scenarios…"
                   className="h-8 max-w-[65vw]"
                 >
+                  {initialWorkspaceScenario && (
+                    <option value="workspace">
+                      {initialWorkspaceScenario.label}
+                    </option>
+                  )}
                   {activeDoc.contract.conformanceVectors.map((vec, index) => (
                     <option key={vec.id} value={`vector:${index}`}>
                       {vec.description?.trim() || vec.id}
@@ -3457,6 +3691,34 @@ export function LogicStudio({
         </section>
       )}
 
+      {activeLens === "logic" &&
+        draftChangeCount !== undefined &&
+        (parentPreviewDocument ||
+          workspaceHasDrafts ||
+          workspaceHasSavedChanges ||
+          (view === "rules" && draftChangeCount > 0)) && (
+          <StudioScenarioChanges
+            baseline={baselineDocForDiff}
+            draft={activeDoc}
+            dirty={draftChangeCount > 0 || workspaceHasDrafts}
+            parent={parentPreviewDocument}
+            aggregatePreview={
+              !parentPreviewDocument &&
+              (workspaceHasDrafts || workspaceHasSavedChanges)
+            }
+            parentScenario={parentPreviewScenario}
+            previewBaselineSubflows={previewBaselineSubflows}
+            previewSubflows={previewSubflows}
+            catalog={catalog}
+            subflows={subflows}
+            snapshot={snapshot}
+            clock={clock}
+            scenario={scenarioVector}
+            invalidInputs={
+              !parentPreviewScenario && validationState.hasInvalidInputs
+            }
+          />
+        )}
       {activeLens === "logic" && (
         <Tabs
           value={view}
@@ -3473,7 +3735,9 @@ export function LogicStudio({
                 aria-label="Draft views"
                 className="h-auto min-h-9 w-max flex-nowrap justify-start"
               >
-                {DRAFT_VIEWS.map(({ id, label, icon: Icon }) => (
+                {DRAFT_VIEWS.filter(
+                  ({ id }) => id !== "graph" || graphAvailable,
+                ).map(({ id, label, icon: Icon }) => (
                   <TabsTrigger
                     key={id}
                     ref={id === "rules" ? rulesButtonRef : undefined}
@@ -3481,7 +3745,7 @@ export function LogicStudio({
                     className="min-h-8 shrink-0 gap-1.5 px-2.5"
                   >
                     <Icon aria-hidden="true" className="size-3.5" />
-                    {label}
+                    {id === "overview" && linearComposition ? "Steps" : label}
                     {id === "diagnostics" && diagnostics.length > 0 && (
                       <span className="rounded bg-background px-1 tabular-nums text-muted-foreground">
                         {diagnostics.length}
@@ -3491,36 +3755,40 @@ export function LogicStudio({
                 ))}
               </TabsList>
             </div>
-            {view === "rules" && stateEntries.length > 0 && (
-              <div className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
-                <span>{isAdvanced ? "State" : "Step"}</span>
-                <Select
-                  aria-label={isAdvanced ? "Select a state" : "Select a step"}
-                  value={
-                    selectedStateId ??
-                    (compositeActive ? "__all__" : activeDoc.logic.initialState)
-                  }
-                  onChange={(event) =>
-                    handleSelectSingleState(
-                      event.target.value === "__all__"
-                        ? null
-                        : event.target.value,
-                    )
-                  }
-                  searchable
-                  className="h-8 min-w-0 max-w-[55vw]"
-                >
-                  {compositeActive && (
-                    <option value="__all__">All steps</option>
-                  )}
-                  {stateEntries.map(([id]) => (
-                    <option key={id} value={id}>
-                      {formatStateLabel(id, activeDoc, isAdvanced)}
-                    </option>
-                  ))}
-                </Select>
-              </div>
-            )}
+            {view === "rules" &&
+              stateEntries.length > 0 &&
+              (!priorityBranchId || isAdvanced) && (
+                <div className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
+                  <span>{isAdvanced ? "State" : "Step"}</span>
+                  <Select
+                    aria-label={isAdvanced ? "Select a state" : "Select a step"}
+                    value={
+                      selectedStateId ??
+                      (compositeActive
+                        ? "__all__"
+                        : activeDoc.logic.initialState)
+                    }
+                    onChange={(event) =>
+                      handleSelectSingleState(
+                        event.target.value === "__all__"
+                          ? null
+                          : event.target.value,
+                      )
+                    }
+                    searchable
+                    className="h-8 min-w-0 max-w-[55vw]"
+                  >
+                    {compositeActive && (
+                      <option value="__all__">All steps</option>
+                    )}
+                    {stateEntries.map(([id]) => (
+                      <option key={id} value={id}>
+                        {formatStateLabel(id, activeDoc, isAdvanced)}
+                      </option>
+                    ))}
+                  </Select>
+                </div>
+              )}
           </div>
 
           <TabsContent value={view} className="mt-0 min-w-0">
@@ -3534,7 +3802,8 @@ export function LogicStudio({
                     className="min-h-8"
                     onClick={() => switchView("rules")}
                   >
-                    <ListChecks aria-hidden="true" /> Inspect rules
+                    <ListChecks aria-hidden="true" />{" "}
+                    {effectiveReadOnly ? "View rules" : "Edit rules"}
                   </Button>
                   <Button
                     type="button"
@@ -3617,7 +3886,7 @@ export function LogicStudio({
                   "flex flex-col gap-3 lg:flex-row lg:items-start lg:gap-0",
               )}
             >
-              {graphOpened && (
+              {graphOpened && graphAvailable && (
                 <div
                   hidden={view !== "graph"}
                   className={cn(
@@ -3651,6 +3920,7 @@ export function LogicStudio({
                       onClearSpotlight={() => setSpotlightFactId(null)}
                       advancedMode={isAdvanced}
                       isVisible={view === "graph"}
+                      fitContainer
                       className="h-full min-w-0 flex-1"
                     />
                   </div>
@@ -3694,7 +3964,7 @@ export function LogicStudio({
                     onPointerCancel={() => {
                       resizeStartRef.current = null;
                     }}
-                    onDoubleClick={() => setGraphHeight(600)}
+                    onDoubleClick={() => setGraphHeight(700)}
                     onKeyDown={(event) => {
                       if (
                         event.key === "ArrowUp" ||
@@ -3787,6 +4057,33 @@ export function LogicStudio({
                   } as React.CSSProperties
                 }
               >
+                <div className="mb-2 flex flex-col gap-2">
+                  <PatternViewBar
+                    doc={activeDoc}
+                    stateId={selectedStateId ?? undefined}
+                    sessionOverride={sessionViewOverride}
+                    onSelectSessionView={handleSelectSessionView}
+                    onSetDefaultView={(viewId) =>
+                      commitDocument(
+                        setDocumentDefaultView(
+                          activeDoc,
+                          viewId,
+                          selectedStateId ?? undefined,
+                        ),
+                      )
+                    }
+                    readOnly={effectiveReadOnly}
+                    advancedMode={isAdvanced}
+                  />
+                  {activeOutcomeChainStep?.outcomeChainTrace && (
+                    <OutcomeChainJourneyBanner
+                      state={activeOutcomeChainState}
+                      trace={activeOutcomeChainStep.outcomeChainTrace}
+                      catalog={catalog}
+                      advancedMode={isAdvanced}
+                    />
+                  )}
+                </div>
                 <RuleMatrixEditor
                   doc={activeDoc}
                   stateId={selectedStateId}
@@ -3812,6 +4109,8 @@ export function LogicStudio({
                   onOpenSubflow={handleOpenSubflow}
                   onSelectState={handleSelectSingleState}
                   readOnly={effectiveReadOnly}
+                  activeView={effectivePatternView.viewId}
+                  bulkResults={bulkEvaluationResults}
                 />
               </div>
             </div>

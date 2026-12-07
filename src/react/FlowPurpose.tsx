@@ -3,8 +3,8 @@ import * as React from "react";
 import {
   type FactCatalog,
   type LogicDocument,
-  type LogicStateNode,
   type OutputFieldSummary,
+  collectStateTargets,
   computeLogicHash,
   formatFactLabel,
   humanizeIdentifier,
@@ -36,36 +36,6 @@ export interface FlowPurposeProps {
   readOnly?: boolean;
   onRepinSubflow?: (stateId: string, newHash: string) => void;
   onSelectState?: (stateId: string) => void;
-}
-
-function stateTargets(state: LogicStateNode): string[] {
-  switch (state.kind) {
-    case "branch":
-      return [
-        ...state.rules
-          .filter((rule) => rule.enabled !== false)
-          .map((rule) => rule.target),
-        state.defaultTarget,
-      ];
-    case "decisionTable":
-      return [
-        ...state.rows
-          .filter((row) => row.enabled !== false)
-          .flatMap((row) => (row.target === undefined ? [] : [row.target])),
-        ...(state.defaultTarget === undefined ? [] : [state.defaultTarget]),
-      ];
-    case "compute":
-      return [state.next];
-    case "step":
-      return state.transitions.map((transition) => transition.target);
-    case "subflow":
-      return [
-        ...Object.values(state.outputRoutes),
-        ...(state.defaultTarget === undefined ? [] : [state.defaultTarget]),
-      ];
-    case "terminal":
-      return [];
-  }
 }
 
 function inferPrimaryOutputNoun(
@@ -110,7 +80,7 @@ export function FlowPurpose({
       const node = states[id];
       if (!node) continue;
       reachable.add(id);
-      pending.push(...stateTargets(node));
+      pending.push(...collectStateTargets(node, { includeDisabled: false }));
     }
 
     const endings: Array<{ label: string; port: string }> = [];
@@ -178,7 +148,7 @@ export function FlowPurpose({
   const outputNoun = inferPrimaryOutputNoun(summary.primaryOutputs);
   const outputSummaryLabel =
     advancedMode && summary.legacyOutputs.length > 0
-      ? `${pluralize(summary.primaryOutputs.length, outputNoun)} + ${pluralize(summary.legacyOutputs.length, "legacy system value")} (internal only)`
+      ? `${pluralize(summary.primaryOutputs.length, outputNoun)} + ${pluralize(summary.legacyOutputs.length, "technical detail")}`
       : pluralize(summary.primaryOutputs.length, outputNoun);
 
   const previewCount = 4;
@@ -354,8 +324,7 @@ export function FlowPurpose({
                 (advancedMode ? (
                   <div className="space-y-1.5 rounded-md border border-border bg-muted/30 p-2 text-xs">
                     <div className="font-medium text-muted-foreground">
-                      Legacy system values ({summary.legacyOutputs.length}) —
-                      internal only
+                      Technical details ({summary.legacyOutputs.length})
                     </div>
                     <ul className="space-y-1.5">
                       {summary.legacyOutputs.map((out) => (
@@ -368,8 +337,7 @@ export function FlowPurpose({
                             {out.key}
                           </span>
                           <Badge variant="warning" className="text-[10px]">
-                            {out.legacyNote ??
-                              "Legacy system value (internal only)"}
+                            {out.legacyNote ?? "Internal output"}
                           </Badge>
                         </li>
                       ))}
@@ -384,8 +352,7 @@ export function FlowPurpose({
                         className="h-8 gap-1 px-2 text-left text-xs text-muted-foreground hover:text-foreground [&[data-state=open]>svg]:rotate-180"
                       >
                         <span className="truncate">
-                          Legacy system values ({summary.legacyOutputs.length})
-                          — internal only
+                          Technical details ({summary.legacyOutputs.length})
                         </span>
                         <ChevronDown
                           aria-hidden="true"
@@ -404,8 +371,7 @@ export function FlowPurpose({
                               {out.label}
                             </span>
                             <Badge variant="outline" className="text-[10px]">
-                              {out.legacyNote ??
-                                "Legacy system value (internal only)"}
+                              {out.legacyNote ?? "Internal output"}
                             </Badge>
                           </li>
                         ))}
