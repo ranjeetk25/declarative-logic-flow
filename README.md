@@ -1,14 +1,46 @@
 # `declarative-logic-flow`
 
+[![CI](https://github.com/ranjeetk25/declarative-logic-flow/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ranjeetk25/declarative-logic-flow/actions/workflows/ci.yml)
+[![npm](https://img.shields.io/npm/v/declarative-logic-flow)](https://www.npmjs.com/package/declarative-logic-flow)
+[![Docs](https://img.shields.io/badge/docs-oss.ranjeetkumar.org-blue)](https://oss.ranjeetkumar.org/logic-flow/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+
 Portable, declarative state-flow & decision-matrix engine with MySQL 8 JSON adapters, shadcn/ui visual studio, bulk property/combinatorial testing, QA spec exporters, and cross-app MCP + OAuth 2.1 + OpenAPI 3.1 AI authoring (ChatGPT, Claude, and Gemini).
 
-## Try the deadline flow
+**Full Documentation & API Reference:** <https://oss.ranjeetkumar.org/logic-flow/>
+
+## Install
 
 ```sh
-npm install declarative-logic-flow
-cd node_modules/declarative-logic-flow
-node dist/cli.js test examples/deadline.flow.json --catalog examples/deadline.catalog.json
-node dist/cli.js studio examples/deadline.flow.json --catalog examples/deadline.catalog.json
+bun add declarative-logic-flow zod
+# or
+npm install declarative-logic-flow zod
+```
+
+## Quick start
+
+```ts
+import { evaluateFlowWithOutput, defineFactCatalog } from "declarative-logic-flow/core";
+import { LogicDocumentSchema } from "declarative-logic-flow/schema";
+import { z } from "zod";
+import flowJson from "./examples/deadline.flow.json";
+import catalogJson from "./examples/deadline.catalog.json";
+
+const flow = LogicDocumentSchema.parse(flowJson);
+const catalog = defineFactCatalog(catalogJson);
+const outcome = z.object({ rule: z.enum(["MIT", "FALLBACK"]), deadline: z.string().nullable() });
+
+const result = evaluateFlowWithOutput(flow, {
+  snapshot: { db: {}, req: { applicationAt: "2026-11-25 23:30:00", deadlineDays: "5" } },
+  clock: { nowIso: "2026-12-01T00:00:00Z" },
+}, outcome, catalog);
+```
+
+## Try the deadline flow with the CLI
+
+```sh
+npx logic-flow test node_modules/declarative-logic-flow/examples/deadline.flow.json --catalog node_modules/declarative-logic-flow/examples/deadline.catalog.json
+npx logic-flow studio node_modules/declarative-logic-flow/examples/deadline.flow.json --catalog node_modules/declarative-logic-flow/examples/deadline.catalog.json
 ```
 
 Open the loopback URL printed by Studio. Select **Select fee deadline** on the canvas to see each rule's conditions and computed output. **Save** downloads the edited JSON. The CLI ships the browser bundle and styles.
@@ -161,4 +193,14 @@ bun run typecheck
 bun run lint
 bun test
 bun run build
+bun run verify:pack
 ```
+
+- Documentation & API Reference: <https://oss.ranjeetkumar.org/logic-flow/>
+- Contributing: [CONTRIBUTING.md](CONTRIBUTING.md)
+- Security: [SECURITY.md](SECURITY.md)
+- Changelog: [CHANGELOG.md](CHANGELOG.md)
+
+## License
+
+[MIT](./LICENSE) © 2026 Masai School

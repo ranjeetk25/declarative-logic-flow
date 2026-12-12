@@ -1,0 +1,23 @@
+{
+  "$schema": "https://typedoc.org/schema.json",
+  "entryPoints": [
+    "src/index.ts",
+    "src/core/index.ts",
+    "src/schema/index.ts",
+    "src/contract/index.ts",
+    "src/mysql/index.ts",
+    "src/connector/index.ts",
+    "src/qa/index.ts",
+    "src/react/index.ts",
+    "src/mcp/index.ts"
+  ],
+  "tsconfig": "tsconfig.json",
+  "plugin": ["typedoc-plugin-markdown"],
+  "out": "docs/api",
+  "readme": "none",
+  "skipErrorChecking": true,
+  "excludePrivate": true,
+  "excludeInternal": true,
+  "hidePageHeader": true,
+  "useCodeBlocks": true
+}

@@ -3,6 +3,31 @@
   "version": "0.2.6",
   "description": "Portable declarative state-flow and decision-matrix engine with MySQL JSON adapters, shadcn/ui visual studio, bulk contract testing, QA spec export, and cross-app MCP/AI authoring.",
   "license": "MIT",
+  "author": "Masai School",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ranjeetk25/declarative-logic-flow.git"
+  },
+  "homepage": "https://oss.ranjeetkumar.org/logic-flow/",
+  "bugs": {
+    "url": "https://github.com/ranjeetk25/declarative-logic-flow/issues"
+  },
+  "keywords": [
+    "logic-flow",
+    "state-machine",
+    "decision-table",
+    "rule-engine",
+    "workflow",
+    "zod",
+    "mysql",
+    "mcp",
+    "react",
+    "typescript"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
   "type": "module",
   "packageManager": "bun@1.4.5",
   "engines": {
@@ -64,7 +89,11 @@
     "typecheck": "tsgo --noEmit && tsgo -p tsconfig.core.json --noEmit",
     "lint": "biome check src tests",
     "build": "tsup && bun run build:studio",
-    "build:studio": "esbuild src/studio/client.tsx --bundle --minify --define:global=globalThis --outfile=dist/studio/studio.js && tailwindcss --config src/studio/tailwind.config.cjs --input src/studio/studio.css --output dist/studio/studio.css --minify"
+    "build:studio": "esbuild src/studio/client.tsx --bundle --minify --define:global=globalThis --outfile=dist/studio/studio.js && tailwindcss --config src/studio/tailwind.config.cjs --input src/studio/studio.css --output dist/studio/studio.css --minify",
+    "docs:api": "typedoc",
+    "verify:pack": "bun run build && publint && attw --pack --profile esm-only",
+    "changeset": "changeset",
+    "version": "changeset version && bun install --lockfile-only"
   },
   "dependencies": {
     "fast-check": "^3.23.2",
@@ -153,7 +182,9 @@
     "esbuild": "^0.28.2"
   },
   "devDependencies": {
+    "@arethetypeswrong/cli": "^0.18.5",
     "@biomejs/biome": "^1.9.4",
+    "@changesets/cli": "^3.2.0",
     "@modelcontextprotocol/ext-apps": "^2.0.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@radix-ui/react-accordion": "^1.3.1",
@@ -184,6 +215,7 @@
     "esbuild": "^0.28.2",
     "lucide-react": "^0.456.0",
     "mysql2": "^3.24.6",
+    "publint": "^0.3.25",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "sonner": "^2.0.8",
@@ -191,6 +223,8 @@
     "tailwindcss": "^3.4.17",
     "tailwindcss-animate": "^1.0.7",
     "tsup": "^8.5.1",
+    "typedoc": "^0.28.20",
+    "typedoc-plugin-markdown": "^4.14.1",
     "typescript": "^5.6.2"
   }
 }
